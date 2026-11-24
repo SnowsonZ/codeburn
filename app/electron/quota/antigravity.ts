@@ -323,11 +323,13 @@ const readOfficialCli = createAntigravityCliReader()
 
 /** Probe the local servers first, then start a new official CLI read if needed. */
 export async function fetchAntigravityQuotaWithCli(
-  { cli = readOfficialCli, ...deps }: Partial<AntigravityDeps> & { cli?: typeof readOfficialCli } = {},
+  { cli = readOfficialCli, joinCurrentCliRead = false, ...deps }: Partial<AntigravityDeps> & {
+    cli?: typeof readOfficialCli; joinCurrentCliRead?: boolean
+  } = {},
 ): Promise<QuotaProvider> {
   const direct = await fetchAntigravityQuota(deps)
   if (direct.connection === 'connected' || deps.signal?.aborted) return direct
-  const windows = await cli(deps.signal)
+  const windows = await cli(deps.signal, joinCurrentCliRead)
   if (windows === null || deps.signal?.aborted) return empty('transientFailure')
   if (!windows.length) return direct
   const details = [...windows].sort((a, b) => b.percent - a.percent)

@@ -151,13 +151,12 @@ type Options = { executable: () => Promise<string | null>; run: Run; timeoutMs: 
 
 export function createAntigravityCliReader({
   executable = installedExecutable, run = runCli, timeoutMs = ATTEMPT_TIMEOUT_MS,
-}: Partial<Options> = {}): (signal?: AbortSignal) => Promise<QuotaWindow[] | null> {
-  let inFlight = false
-  return async parent => {
-    // An empty array means the supported CLI is absent. A pending or failed
-    // read is retryable and says nothing about whether the user is signed in.
-    if (inFlight || parent?.aborted) return null
-    inFlight = true
+}: Partial<Options> = {}): (signal?: AbortSignal, joinCurrentRead?: boolean) => Promise<QuotaWindow[] | null> {
+  let inFlight: Promise<QuotaWindow[] | null> | null = null
+  return async (parent, joinCurrentRead = false) => {
+    // Widgets require a read owned by their current round. Plans can wait for
+    // the same read-only command if a round admitted it first.
+    if (parent?.aborted || (inFlight && !joinCurrentRead)) return null
     const deadline = new AbortController()
     const timer = setTimeout(() => deadline.abort(), timeoutMs)
     const signal = parent ? AbortSignal.any([parent, deadline.signal]) : deadline.signal
@@ -167,25 +166,34 @@ export function createAntigravityCliReader({
       if (signal.aborted) cancel()
       else signal.addEventListener('abort', cancel, { once: true })
     })
-    const attempt = (async () => {
-      try {
-        const file = await executable()
-        signal.throwIfAborted()
-        if (!file || !supportsUsage(await run(file, ['--version'], signal))) return []
-        signal.throwIfAborted()
-        const output = await run(file, [...USAGE_ARGS], signal)
-        signal.throwIfAborted()
-        if (Buffer.byteLength(output) > MAX_OUTPUT_BYTES) return null
-        const windows = decodeAntigravityCliUsage(JSON.parse(output))
-        return windows.length > 0 ? windows : null
-      } catch {
-        return null
-      } finally {
-        // Keep admission closed until a cancelled process has actually exited.
-        inFlight = false
-      }
-    })()
     try {
+      const existingRead = inFlight
+      if (existingRead) {
+        const windows = await Promise.race([existingRead, cancelled])
+        if (signal.aborted) return null
+        if (windows !== null || inFlight) return windows
+        // A cancelled or failed owner did not produce fresh quota. Use the
+        // time left in the Plans request for its own read.
+      }
+      const attempt = (async () => {
+        try {
+          const file = await executable()
+          signal.throwIfAborted()
+          if (!file || !supportsUsage(await run(file, ['--version'], signal))) return []
+          signal.throwIfAborted()
+          const output = await run(file, [...USAGE_ARGS], signal)
+          signal.throwIfAborted()
+          if (Buffer.byteLength(output) > MAX_OUTPUT_BYTES) return null
+          const windows = decodeAntigravityCliUsage(JSON.parse(output))
+          return windows.length > 0 ? windows : null
+        } catch {
+          return null
+        }
+      })().finally(() => {
+        // Keep admission closed until a cancelled process has actually exited.
+        inFlight = null
+      })
+      inFlight = attempt
       const windows = await Promise.race([attempt, cancelled])
       return signal.aborted ? null : windows
     } finally {

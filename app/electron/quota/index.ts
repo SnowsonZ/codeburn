@@ -43,7 +43,7 @@ const defaultDeps: QuotaDeps = {
   codex: fetchCodexQuota,
   gemini: fetchGeminiQuota,
   copilot: fetchCopilotQuota,
-  antigravity: async ({ signal }) => ({ quota: await fetchAntigravityQuotaWithCli({ signal }) }),
+  antigravity: async ({ signal }) => ({ quota: await fetchAntigravityQuotaWithCli({ signal, joinCurrentCliRead: true }) }),
   kimi: fetchKimiQuota,
   zcode: options => fetchZcodeQuota({
     ...options,

@@ -103,29 +103,30 @@ describe('official Antigravity CLI output', () => {
 })
 
 describe('desktop Antigravity fallback', () => {
-  it('shows a retryable status while a widget owns the CLI and recovers on the next read', async () => {
+  it('lets Plans use a validated read already started by a widget', async () => {
     let enter!: () => void
     let finish!: (text: string) => void
     const entered = new Promise<void>(resolve => { enter = resolve })
-    const cli = createAntigravityCliReader({
-      executable: async () => agy,
-      run: async (_file, args) => {
-        if (args[0] === '--version') return '1.5.14'
-        enter()
-        return new Promise(resolve => { finish = resolve })
-      },
+    const run = vi.fn(async (_file: string, args: string[]) => {
+      if (args[0] === '--version') return '1.5.16'
+      enter()
+      return new Promise<string>(resolve => { finish = resolve })
     })
+    const cli = createAntigravityCliReader({ executable: async () => agy, run })
     const widget = cli()
     await entered
-    const busy = await fetchAntigravityQuotaWithCli({ ...direct, cli })
+    const cancelledPlans = new AbortController()
+    const cancelledRead = cli(cancelledPlans.signal, true)
+    cancelledPlans.abort()
+    expect(await cancelledRead).toBeNull()
+
+    const plansReader = vi.fn(cli)
+    const plans = fetchAntigravityQuotaWithCli({ ...direct, cli: plansReader, joinCurrentCliRead: true })
+    await vi.waitFor(() => expect(plansReader).toHaveBeenCalledOnce())
     finish(stdout)
-    await widget
-    expect(busy.connection).toBe('transientFailure')
-    const previousFinish = finish
-    const retry = fetchAntigravityQuotaWithCli({ ...direct, cli })
-    await vi.waitFor(() => expect(finish).not.toBe(previousFinish))
-    finish(stdout)
-    expect((await retry).connection).toBe('connected')
+    expect(await widget).toHaveLength(4)
+    expect(await plans).toMatchObject({ connection: 'connected', source: 'antigravity-cli' })
+    expect(run.mock.calls.map(([, args]) => args)).toEqual([['--version'], hardenedArgs])
   })
 
   it('prefers usable CSRF-protected legacy windows and recovers on discovery failure', async () => {
