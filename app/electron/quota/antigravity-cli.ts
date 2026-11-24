@@ -143,8 +143,8 @@ const runCli: Run = (file, args, signal) => {
 }
 
 function supportsUsage(stdout: string): boolean {
-  // The read-only flags and zero-turn response were verified on 1.5.14 and 1.5.15.
-  return /^(?:(?:agy|Antigravity CLI)(?: version)?[ :]+)?v?1\.5\.(?:14|15)$/i.test(stdout.trim())
+  // The read-only flags and zero-turn response were verified on 1.5.14 through 1.5.16.
+  return /^(?:(?:agy|Antigravity CLI)(?: version)?[ :]+)?v?1\.5\.1[4-6]$/i.test(stdout.trim())
 }
 
 type Options = { executable: () => Promise<string | null>; run: Run; timeoutMs: number }
