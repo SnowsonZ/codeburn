@@ -649,7 +649,7 @@ private struct WidgetCard: View {
             Spacer(minLength: 0)
             GeometryReader { geometry in
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(usage.rankedAgents, id: \.id) { row in
+                    ForEach(usage.rankedAgents, id: \.id.rawValue) { row in
                         HStack(spacing: 4) {
                             quotaLogo("provider-" + row.id.rawValue, fallback: "terminal", size: 10)
                                 .foregroundStyle(finish.ink)
@@ -825,7 +825,7 @@ private struct WidgetCard: View {
             quotaTable(quota)
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(quota.agents, id: \.id) { row in
+                ForEach(quota.agents, id: \.id.rawValue) { row in
                     if row.id != quota.agents.first?.id { Spacer(minLength: 2) }
                     if let window = row.preferredWindow(atCommit: parseDate(quota.updatedAt)) {
                         let expired = !window.isActive(at: entry.date)
@@ -884,7 +884,7 @@ private struct WidgetCard: View {
                     quotaColumnHeading(.weekly, column: column, metrics: metrics)
                 }
                 .frame(height: metrics.headingHeight)
-                ForEach(accounts, id: \.id) { account in
+                ForEach(accounts, id: \.id.rawValue) { account in
                     accountQuotaRows(account, metrics: metrics, column: column, gap: gap)
                 }
                 if let antigravity, models.isEmpty {
