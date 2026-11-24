@@ -2,7 +2,7 @@
 
 基于 CodeBurn Desktop 0.9.28 的 Apple Silicon 桌面构建。在 Plans 页的 ZCode 卡片可以连接国内 BigModel 个人 GLM Coding Plan，查看接口实际返回的 5 小时和每周用量窗口。
 
-1. 打开 `app/release/mac-arm64/CodeBurn BigModel.app`。
+1. 打开 `app/release/mac-arm64/CodeBurn.app`。
 2. 在 **Plans → ZCode → 设置 BigModel 额度** 输入 BigModel 个人编程套餐的 API Key，选择 **验证并保存**。
 3. 以后在同一窗口刷新额度。更换 Key 时，应用会先验证新 Key。可以用 **移除 Key** 删除本地保存值。
 
@@ -34,7 +34,7 @@ npm --prefix app run package:bigmodel
 npm --prefix app run package:widgets
 ```
 
-产物为 `app/release-widgets/mac-arm64/CodeBurn BigModel.app`。
+产物为 `app/release-widgets/mac-arm64/CodeBurn.app`。
 
 ## iPhone 小组件
 

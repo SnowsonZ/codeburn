@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const appDir = fileURLToPath(new URL('..', import.meta.url))
 const sources = path.join(appDir, '..', 'mac', 'Widgets')
-const application = path.join(appDir, 'release-widgets', 'mac-arm64', 'CodeBurn BigModel.app')
+const application = path.join(appDir, 'release-widgets', 'mac-arm64', 'CodeBurn.app')
 const hostInfo = path.join(application, 'Contents', 'Info.plist')
 const pluginDir = path.join(application, 'Contents', 'PlugIns')
 const name = 'CodeBurnWidgets'
@@ -38,7 +38,6 @@ try {
   rmSync(destination, { recursive: true, force: true })
   cpSync(extension, destination, { recursive: true })
   run('/usr/bin/plutil', ['-replace', 'CFBundleVersion', '-string', buildVersion, hostInfo])
-  run('/usr/bin/plutil', ['-replace', 'CFBundleDisplayName', '-string', 'CodeBurn', hostInfo])
 
   // Seal the new nested extension without re-signing Electron's helpers.
   run('/usr/bin/codesign', [
