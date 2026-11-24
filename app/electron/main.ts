@@ -204,7 +204,7 @@ export function createApplicationMenuTemplate(isDev = Boolean(process.env.VITE_D
 
   if (process.platform === 'darwin') {
     template.push({
-      label: app.name,
+      label: 'CodeBurn',
       submenu: [
         { role: 'about' },
         { type: 'separator' },

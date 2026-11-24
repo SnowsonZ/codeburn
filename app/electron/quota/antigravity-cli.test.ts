@@ -206,7 +206,10 @@ describe('desktop Antigravity fallback', () => {
       [agy, ['--version']],
       [agy, hardenedArgs],
     ])
-    for (const version of ['1.1.11', '1.5.12', '1.5.13', '1.5.15', '2.0.0', '1.5.14-rc.1']) {
+    run.mockClear().mockResolvedValueOnce('1.5.15').mockResolvedValueOnce(stdout)
+    expect((await fetchAntigravityQuotaWithCli({ ...direct, cli })).connection).toBe('connected')
+    expect(run.mock.calls.map(([, args]) => args)).toEqual([['--version'], hardenedArgs])
+    for (const version of ['1.1.11', '1.5.12', '1.5.13', '1.5.16', '2.0.0', '1.5.14-rc.1']) {
       run.mockClear().mockResolvedValue(version)
       expect((await fetchAntigravityQuotaWithCli({ ...direct, cli })).connection).toBe('disconnected')
       expect(run.mock.calls.map(([, args]) => args)).toEqual([['--version']])

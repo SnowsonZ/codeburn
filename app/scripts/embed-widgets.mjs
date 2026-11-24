@@ -38,6 +38,7 @@ try {
   rmSync(destination, { recursive: true, force: true })
   cpSync(extension, destination, { recursive: true })
   run('/usr/bin/plutil', ['-replace', 'CFBundleVersion', '-string', buildVersion, hostInfo])
+  run('/usr/bin/plutil', ['-replace', 'CFBundleDisplayName', '-string', 'CodeBurn', hostInfo])
 
   // Seal the new nested extension without re-signing Electron's helpers.
   run('/usr/bin/codesign', [
