@@ -65,7 +65,8 @@ export function decodeAntigravityCliUsage(value: unknown): QuotaWindow[] {
       windows.push({
         label: [groupName, bucketName, windowName].join(' · '),
         percent: 1 - remaining,
-        resetsAt: Number.isFinite(epoch) ? new Date(epoch).toISOString() : null,
+        // The CLI uses the Unix epoch when it has no scheduled reset.
+        resetsAt: Number.isFinite(epoch) && epoch !== 0 ? new Date(epoch).toISOString() : null,
       })
     }
   }

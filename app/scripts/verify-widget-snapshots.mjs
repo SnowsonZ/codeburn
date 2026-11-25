@@ -299,7 +299,9 @@ test('widget retries Antigravity with a new official command and commits all thr
   }
   assert.deepEqual(calls, Array.from({ length: 4 }, () => ['--version', '/usage']).flat())
 
-  output = officialUsage
+  const withUnscheduledReset = structuredClone(antigravityCliUsage)
+  withUnscheduledReset.command.data.groups[0].buckets[1].reset_time = '1970-01-01T00:00:00Z'
+  output = JSON.stringify(withUnscheduledReset)
   const desktop = await fetchAntigravityQuotaWithCli(deps)
   assert.equal(desktop.source, 'antigravity-cli')
   assert.equal(desktop.details.length, 4)
@@ -319,6 +321,7 @@ test('widget retries Antigravity with a new official command and commits all thr
   assert.deepEqual(snapshot.usage.agents.map(row => row.tokens), [500, 501, 502])
   assert.deepEqual(snapshot.quota.agents.map(row => row.windows.map(window => window.percent)), [[0.25], [0.5], [1, 0.5, 0.25, 0]])
   assert.equal(snapshot.quota.agents[2].windows[0].resetsAt, '2026-11-24T12:00:00.000Z')
+  assert.equal(snapshot.quota.agents[2].windows.find(row => row.percent === 0).resetsAt, null)
   assert.equal(calls.length, 12)
   recovered()
 
