@@ -101,7 +101,10 @@ function isWaiting(quota: QuotaProvider): boolean {
 export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['provider'], QuotaKnown>, now: number): QuotaProvider[] {
   const out: QuotaProvider[] = []
   const seen = new Set<QuotaProvider['provider']>()
+  // Drop retired rows even if they came from a persisted pre-retirement report.
+  known.delete('antigravity')
   for (const provider of raw) {
+    if (provider.provider === 'antigravity') continue
     seen.add(provider.provider)
     const prev = known.get(provider.provider)
     if (provider.connection === 'connected') {
@@ -176,7 +179,7 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
   const [bigModelRevision, setBigModelRevision] = useState(0)
   const lastForced = useRef(`${userRefreshToken}:${reconnectNonce}`)
   const disabledProviders = readDisabledProviders()
-  const quotaMemoKey = `quota|${[...disabledProviders].sort().join(',')}`
+  const quotaMemoKey = `quota-without-agy-v1|${[...disabledProviders].sort().join(',')}`
   const quota = usePolled<QuotaProvider[]>(() => {
     const key = `${userRefreshToken}:${reconnectNonce}`
     const force = key !== lastForced.current
