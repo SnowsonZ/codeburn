@@ -12,7 +12,6 @@ import { filterProjectsByClaudeConfigSource, parseAllSessions } from '../parser.
 import { discoverClaudeConfigSources, getClaudeConfigDirs, type ClaudeConfigSource } from '../providers/claude.js'
 import { buildPeriodData } from '../usage-aggregator.js'
 import { recordClaudePlan } from '../claude-identity.js'
-import { fetchAntigravityQuota } from './antigravity.js'
 import { fetchClaudeQuota } from './claude.js'
 import { fetchClinePassQuota } from './clinepass.js'
 import { fetchCodexQuota } from './codex.js'
@@ -84,7 +83,6 @@ const READERS: { id: ProviderName; name: string; read: ProviderReader }[] = [
   { id: 'codex', name: 'Codex', read: async signal => (await fetchCodexQuota({ signal })).quota },
   { id: 'gemini', name: 'Gemini', read: async signal => (await fetchGeminiQuota({ signal })).quota },
   { id: 'copilot', name: 'GitHub Copilot', read: async signal => (await fetchCopilotQuota({ signal })).quota },
-  { id: 'antigravity', name: 'Antigravity', read: () => fetchAntigravityQuota() },
   { id: 'kimi', name: 'Kimi', read: async signal => (await fetchKimiQuota({ signal })).quota },
   { id: 'cursor', name: 'Cursor', read: async signal => (await fetchCursorQuota({ signal, allowKeychain: true })).quota },
   { id: 'zai', name: 'Z.ai', read: async signal => (await fetchZaiQuota({ signal })).quota },

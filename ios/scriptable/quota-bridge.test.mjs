@@ -34,13 +34,14 @@ test('private endpoint projects only quota fields and fails closed without a usa
 
     const updatedAt = '2026-11-20T01:00:00.000Z'
     const agents = ['codex', 'zcode', 'antigravity']
+    const quotaAgents = ['codex', 'zcode']
     const generation = {
       version: 1, updatedAt, usage: {
         sessions: ['example'], updatedAt, day: '2026-11-20',
         agents: agents.map((id, i) => ({ id, tokens: i ? 0 : 500, input: i ? 0 : 400, cached: i ? 0 : 350, extra: 'discard' })),
         days: Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-${14 + i}`, tokens: i === 6 ? 500 : 0, extra: 'discard' })),
       },
-      quota: { updatedAt, agents: agents.map((id, i) => ({
+      quota: { updatedAt, agents: quotaAgents.map((id, i) => ({
         id, extra: 'discard',
         windows: [{ label: 'Weekly', percent: [0.56, 0, 1][i], resetsAt: null, extra: 'discard' }],
       })) },
@@ -57,6 +58,8 @@ test('private endpoint projects only quota fields and fails closed without a usa
     await save({ ...generation, usage: { ...generation.usage, agents: generation.usage.agents.map((agent, i) => ({ ...agent, cached: i ? 0 : null })) } })
     assert.equal((await fetch(snapshotUrl, { headers })).status, 503)
 
+    await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, { ...generation.quota.agents[0], id: "antigravity" }] } })
+    assert.equal((await fetch(snapshotUrl, { headers })).status, 503)
     await save(generation)
     const response = await fetch(url, { headers })
     assert.equal(response.status, 200)
@@ -64,7 +67,7 @@ test('private endpoint projects only quota fields and fails closed without a usa
     const quota = await response.json()
     assert.deepEqual(quota, {
       version: 1, updatedAt,
-      agents: agents.map((id, i) => ({ id, stale: false, windows: [{ label: 'Weekly', percent: [0.56, 0, 1][i], resetsAt: null }] })),
+      agents: quotaAgents.map((id, i) => ({ id, stale: false, windows: [{ label: 'Weekly', percent: [0.56, 0, 1][i], resetsAt: null }] })),
     })
     const usageResponse = await fetch(usageUrl, { headers })
     assert.equal(usageResponse.status, 200)

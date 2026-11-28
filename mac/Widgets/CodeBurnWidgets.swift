@@ -177,12 +177,13 @@ private struct Snapshot: Decodable {
     let quota: QuotaSnapshot?
 
     var isComplete: Bool {
+        let quotaAgents: Set<Agent> = [.codex, .zcode]
         guard version == 1, let updatedAt, parseDate(updatedAt) != nil,
               let usage, let quota, usage.updatedAt == updatedAt, quota.updatedAt == updatedAt,
               usage.agents.count == Agent.allCases.count,
-              quota.agents.count == Agent.allCases.count,
+              quota.agents.count == quotaAgents.count,
               Set(usage.agents.map(\.id)) == Set(Agent.allCases),
-              Set(quota.agents.map(\.id)) == Set(Agent.allCases),
+              Set(quota.agents.map(\.id)) == quotaAgents,
               usage.days.count == 7, usage.days.last?.day == usage.day,
               Set(usage.days.map(\.day)).count == 7 else { return false }
         return usage.days.allSatisfy { row in
@@ -192,7 +193,7 @@ private struct Snapshot: Decodable {
             guard let tokens = row.tokens, let input = row.input, let cached = row.cached else { return false }
             return cached >= 0 && cached <= input && input <= tokens
         } && quota.agents.allSatisfy { row in
-            row.stale != true && !row.windows.isEmpty && row.windows.count <= (row.id == .antigravity ? 24 : 2) &&
+            row.stale != true && !row.windows.isEmpty && row.windows.count <= 2 &&
                 Set(row.windows.map(\.label)).count == row.windows.count && row.windows.allSatisfy { window in
                     window.label.utf16.count <= 120 && window.percent.isFinite &&
                         (0...1).contains(window.percent) && (window.resetsAt == nil || parseDate(window.resetsAt) != nil)
@@ -233,13 +234,6 @@ private struct Snapshot: Decodable {
             QuotaAgent(id: .zcode, windows: [
                 QuotaWindow(label: "Weekly", percent: 0.66, resetsAt: nil),
                 QuotaWindow(label: "5-hour", percent: 0.01, resetsAt: nil),
-            ]),
-            QuotaAgent(id: .antigravity, windows: [
-                QuotaWindow(label: "Claude and GPT models · Five Hour Limit Remaining", percent: 1, resetsAt: nil),
-                QuotaWindow(label: "Claude and GPT models · Weekly Limit Remaining", percent: 0.69, resetsAt: nil),
-                QuotaWindow(label: "Gemini 4 Argon · Gemini 4 Argon Weekly Limit Remaining", percent: 0.68, resetsAt: nil),
-                QuotaWindow(label: "Gemini Models · Five Hour Limit Remaining", percent: 0.24, resetsAt: nil),
-                QuotaWindow(label: "Gemini Models · Weekly Limit Remaining", percent: 0.25, resetsAt: nil),
             ]),
         ]
         return .init(version: 1, updatedAt: updated, usage: .init(day: dayKey(now), updatedAt: updated, agents: agents, days: week),

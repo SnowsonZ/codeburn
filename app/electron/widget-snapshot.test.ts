@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { makeWidgetUsage, makeWidgetQuota, startWidgetSnapshots, WIDGET_AGENTS, WIDGET_EXTENSION_ID } from './widget-snapshot'
+import { makeWidgetUsage, makeWidgetQuota, startWidgetSnapshots, WIDGET_AGENTS, WIDGET_QUOTA_AGENTS, WIDGET_EXTENSION_ID } from './widget-snapshot'
 import type { QuotaProvider } from './quota/types'
 
 const now = new Date(2026, 10, 20, 12)
@@ -48,7 +48,7 @@ describe('desktop widget usage snapshot', () => {
 })
 
 describe('desktop widget quota snapshot', () => {
-  it('retains the complete five-hour and weekly buckets for each Antigravity model group', () => {
+  it('never emits an Antigravity quota row even if one is passed', () => {
     const windows = [
       { label: 'Claude and GPT models · Five Hour Limit Remaining', percent: 1, resetsAt: null },
       { label: 'Claude and GPT models · Weekly Limit Remaining', percent: 0.69, resetsAt: null },
@@ -60,7 +60,7 @@ describe('desktop widget quota snapshot', () => {
       provider: 'antigravity', connection: 'connected', primary: windows[0]!,
       details: windows, planLabel: null, footerLines: [],
     }
-    expect(makeWidgetQuota([row], now).agents.find(agent => agent.id === 'antigravity')?.windows).toEqual(windows)
+    expect(makeWidgetQuota([row], now).agents.map(agent => agent.id)).toEqual(WIDGET_QUOTA_AGENTS)
   })
 
   it('keeps the last known Codex quota across temporary failures and clears it on disconnect', () => {
@@ -82,7 +82,7 @@ describe('desktop widget quota snapshot', () => {
       .toEqual({ id: 'codex', windows: [weekly] })
   })
 
-  it('includes published windows only for the three agents and retains reset time', () => {
+  it('includes published windows only for quota-enabled agents and retains reset time', () => {
     const weekly = { label: 'Weekly', percent: 0.45, resetsAt: '2026-11-22T00:00:00Z' }
     const session = { label: '5-hour', percent: 0.76, resetsAt: null }
     const rows = [
@@ -91,10 +91,9 @@ describe('desktop widget quota snapshot', () => {
       { provider: 'claude', connection: 'connected', primary: weekly, details: [weekly] },
     ] as QuotaProvider[]
     const snapshot = makeWidgetQuota(rows, now)
-    expect(snapshot.agents.map(row => row.id)).toEqual(WIDGET_AGENTS)
+    expect(snapshot.agents.map(row => row.id)).toEqual(WIDGET_QUOTA_AGENTS)
     expect(snapshot.agents[1]).toEqual({ id: 'zcode', windows: [weekly, session] })
     expect(snapshot.agents[0]?.windows).toEqual([])
-    expect(snapshot.agents[2]).toEqual({ id: 'antigravity', windows: [session], stale: true })
   })
 })
 
@@ -104,7 +103,7 @@ it('writes numerical snapshots using the widget’s own sandbox container', asyn
   const destination = path.join(container, 'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
   await mkdir(container, { recursive: true })
   const readUsage = vi.fn(async (_args: string[]) => report())
-  const readQuota = vi.fn(async () => WIDGET_AGENTS.map(provider => ({
+  const readQuota = vi.fn(async () => WIDGET_QUOTA_AGENTS.map(provider => ({
     provider, connection: 'connected' as const,
     primary: { label: 'Weekly', percent: 0, resetsAt: null }, details: [],
     planLabel: null, footerLines: [],
@@ -115,7 +114,7 @@ it('writes numerical snapshots using the widget’s own sandbox container', asyn
       const snapshot = JSON.parse(await readFile(destination, 'utf8'))
       expect(snapshot.version).toBe(1)
       expect(snapshot.usage.agents).toEqual(WIDGET_AGENTS.map(id => ({ id, tokens: 0, input: 0, cached: 0 })))
-      expect(snapshot.quota.agents).toEqual(WIDGET_AGENTS.map(id => ({
+      expect(snapshot.quota.agents).toEqual(WIDGET_QUOTA_AGENTS.map(id => ({
         id, windows: [{ label: 'Weekly', percent: 0, resetsAt: null }],
       })))
       expect(snapshot.updatedAt).toBe(snapshot.usage.updatedAt)

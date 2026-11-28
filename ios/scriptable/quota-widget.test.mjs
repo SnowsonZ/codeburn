@@ -187,6 +187,7 @@ test('system dark uses walnut in both the widget and its in-app preview', () => 
   assert.equal(colors('dark', false, true).finish, 'dark')
 })
 const agentIds = ['codex', 'zcode', 'antigravity']
+const quotaAgentIds = ['codex', 'zcode']
 const oldStamp = '2026-11-20T15:00:00.000Z'
 const newStamp = '2026-11-20T16:00:00.000Z'
 const newerStamp = '2026-11-20T17:00:00.000Z'
@@ -200,7 +201,7 @@ function fixture(updatedAt, total = 1) {
       days: Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-${14 + i}`, tokens: i === 6 ? 3 * total : 0 })),
     },
     quota: {
-      updatedAt, agents: agentIds.map(id => ({ id, windows: [{ label: 'Weekly', percent: total / 10, resetsAt: null }] })),
+      updatedAt, agents: quotaAgentIds.map(id => ({ id, windows: [{ label: 'Weekly', percent: total / 10, resetsAt: null }] })),
     },
   }
 }
@@ -226,7 +227,7 @@ function client(settings, diskFiles = new Map()) {
     }
   }
   const api = runInNewContext('(() => {' + functions + '; return { loadData, isCompleteSnapshot } })()',
-    { agentIds, settings, FileManager: { local: () => disk }, Request })
+    { agentIds, quotaAgentIds, settings, FileManager: { local: () => disk }, Request })
   return { api, pending, urls, diskFiles }
 }
 const settings = { endpoint: 'https://host.ts.net/codeburn-quota', accessKey: 'not-a-secret' }
@@ -235,6 +236,9 @@ const ok = body => ({ code: 200, body })
 test('coherent shared widgets reject legacy and partial generations and retain last-known whole generation', async () => {
   const c = client(settings)
   assert(c.api.isCompleteSnapshot(fixture(oldStamp, 0)))
+  const oldContract = fixture(oldStamp)
+  oldContract.quota.agents.push({ ...oldContract.quota.agents[0], id: "antigravity" })
+  assert.equal(c.api.isCompleteSnapshot(oldContract), false)
   assert.equal(c.api.isCompleteSnapshot({ ...fixture(oldStamp), updatedAt: undefined }), false)
   const missing = fixture(newStamp)
   missing.usage.agents[1].cached = null

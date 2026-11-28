@@ -35,6 +35,7 @@ const palette = automatic ? Object.fromEntries(Object.keys(paint).map(role => [
   role, Color.dynamic(paint[role], new Color(finishes[systemDarkFinish][role])),
 ])) : paint
 const agentIds = ['codex', 'zcode', 'antigravity']
+const quotaAgentIds = ['codex', 'zcode']
 const agentColors = ['#06b6d4', '#4387fb', '#d946ef']
 const coverColors = light ? ['#dcd4c8','#d2c9bc','#d9cdc0','#cfc4b4','#d7ccbe','#cec6ba']
   : walnut ? ['#b88d60','#af805a','#c6a586','#c89454','#ae917e','#c7a78b']
@@ -393,9 +394,9 @@ function validDay(value) {
   return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === value
 }
 
-function agentRows(rows) {
-  return Array.isArray(rows) && rows.length === agentIds.length &&
-    agentIds.every(id => rows.filter(row => row?.id === id).length === 1)
+function agentRows(rows, expected = agentIds) {
+  return Array.isArray(rows) && rows.length === expected.length &&
+    expected.every(id => rows.filter(row => row?.id === id).length === 1)
 }
 
 function isCompleteSnapshot(value) {
@@ -408,9 +409,9 @@ function isCompleteSnapshot(value) {
     Array.isArray(usage.days) && usage.days.length === 7 && usage.days.at(-1)?.day === usage.day &&
     new Set(usage.days.map(row => row?.day)).size === 7 &&
     usage.days.every(row => validDay(row?.day) && knownCount(row.tokens)) &&
-    agentRows(quota.agents) && quota.agents.every(row => row.stale !== true &&
+    agentRows(quota.agents, quotaAgentIds) && quota.agents.every(row => row.stale !== true &&
       Array.isArray(row.windows) && row.windows.length > 0 &&
-      row.windows.length <= (row.id === 'antigravity' ? 24 : 2) &&
+      row.windows.length <= 2 &&
       new Set(row.windows.map(window => window?.label)).size === row.windows.length &&
       row.windows.every(window => typeof window?.label === 'string' && window.label.length <= 120 &&
         Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1 &&

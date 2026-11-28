@@ -6,6 +6,7 @@ import type { QuotaProvider, QuotaWindow } from './quota/types'
 
 export const WIDGET_EXTENSION_ID = 'local.codeburn.bigmodel.widgets'
 export const WIDGET_AGENTS = ['codex', 'zcode', 'antigravity'] as const
+export const WIDGET_QUOTA_AGENTS = ['codex', 'zcode'] as const
 const PROBE_INTERVAL_MS = 30_000
 const SNAPSHOT_INTERVAL_MS = 5 * 60_000
 const ROUND_TIMEOUT_MS = 15 * 60_000
@@ -120,7 +121,7 @@ export function makeWidgetUsage(reports: readonly unknown[], now: Date): WidgetU
 export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previous?: WidgetQuota | null): WidgetQuota {
   return {
     updatedAt: now.toISOString(),
-    agents: WIDGET_AGENTS.map(id => {
+    agents: WIDGET_QUOTA_AGENTS.map(id => {
       const row = rows.find(entry => entry.provider === id)
       const retrying = row?.connection === 'transientFailure' || row?.connection === 'stale'
       const reported = row && (row.connection === 'connected' || retrying)
@@ -134,7 +135,7 @@ export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previ
         && Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1)
       const unique = new Map(valid.map(window => [window.label, window]))
       const windows = [...unique.values()]
-        .slice(0, id === 'antigravity' ? 24 : 2)
+        .slice(0, 2)
         .map(window => ({
           label: window.label.slice(0, 120),
           percent: window.percent,
@@ -146,11 +147,11 @@ export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previ
 }
 
 function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: WidgetDiagnostic): WidgetQuota | null {
-  if (rows.length !== WIDGET_AGENTS.length) {
+  if (rows.length !== WIDGET_QUOTA_AGENTS.length) {
     reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_providers' })
     return null
   }
-  if (WIDGET_AGENTS.some(id => {
+  if (WIDGET_QUOTA_AGENTS.some(id => {
     const matches = rows.filter(row => row?.provider === id)
     if (matches.length !== 1) {
       reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_providers' })

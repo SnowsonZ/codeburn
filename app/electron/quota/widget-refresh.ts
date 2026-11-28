@@ -2,14 +2,13 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { readBigModelApiKey } from '../bigmodel-key'
-import { reportWidgetDiagnostic, type WidgetDiagnostic } from '../widget-snapshot'
-import { fetchAntigravityQuotaWithCli } from './antigravity'
+import { reportWidgetDiagnostic, WIDGET_QUOTA_AGENTS, type WidgetDiagnostic } from '../widget-snapshot'
 import { fetchCodexQuota } from './codex'
 import { readSecureFile } from './security'
 import type { QuotaProvider } from './types'
 import { fetchZcodeQuota } from './zcode'
 
-const providers = ['codex', 'zcode', 'antigravity'] as const
+const providers = WIDGET_QUOTA_AGENTS
 type Provider = typeof providers[number]
 type Result = { quota: QuotaProvider; retryAfterSeconds?: number }
 type Options = {
@@ -20,22 +19,12 @@ type Options = {
   diagnostic?: WidgetDiagnostic
 }
 
-export async function pollWidgetAntigravityQuota(
-  signal: AbortSignal, deps?: Parameters<typeof fetchAntigravityQuotaWithCli>[0],
-): Promise<Result> {
-  // This attempt owns the direct probe and any CLI execution. Keep the source
-  // tag on Plans rows so the widget's freshness checks reject those rows.
-  const { source: _source, ...quota } = await fetchAntigravityQuotaWithCli({ ...deps, signal })
-  return { quota }
-}
-
 const defaults: Options = {
   poll: {
     // Background Codex auth may renew normally, but does not request keychain access.
     // The provider only shares the credential grant; this quota read is new.
     codex: signal => fetchCodexQuota({ signal }),
     zcode: signal => fetchZcodeQuota({ signal, readBigModelApiKey: process.platform === 'darwin' ? readBigModelApiKey : undefined }),
-    antigravity: pollWidgetAntigravityQuota,
   },
   readBackoff: async () => {
     const state = await readSecureFile(path.join(os.homedir(), '.codeburn', 'quota-backoff.json'), 16 * 1024)

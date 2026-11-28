@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const agentIds = ['codex', 'zcode', 'antigravity']
+const quotaAgentIds = ['codex', 'zcode']
 const snapshotPath = join(homedir(), 'Library', 'Containers', 'local.codeburn.bigmodel.widgets', 'Data',
   'Library', 'Application Support', 'CodeBurn Widgets', 'snapshot.json')
 const maxSnapshotBytes = 32 * 1024
@@ -43,13 +44,13 @@ function isoDate(value) {
 
 function quotaFields(quota) {
   if (!isDate(quota?.updatedAt) || !Array.isArray(quota.agents)) return null
-  const agents = agentIds.map(id => {
+  const agents = quotaAgentIds.map(id => {
     const row = quota.agents.find(entry => entry?.id === id)
     const windows = Array.isArray(row?.windows) ? row.windows : []
     return {
       id,
       stale: row?.stale === true,
-      windows: windows.slice(0, id === 'antigravity' ? 24 : 2).filter(window =>
+      windows: windows.slice(0, 2).filter(window =>
         typeof window?.label === 'string' && window.label.length <= 120 &&
         Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1 &&
         (window.resetsAt === null || isDate(window.resetsAt))
@@ -85,10 +86,9 @@ function committedSnapshot(snapshot) {
   const usage = usageFields(snapshot.usage)
   const quota = quotaFields(snapshot.quota)
   if (!usage || !quota || !agentIds.every(id =>
-    snapshot.usage.agents.filter(row => row?.id === id).length === 1 &&
-    snapshot.quota.agents.filter(row => row?.id === id).length === 1
-  ) || snapshot.usage.agents.length !== agentIds.length ||
-      snapshot.quota.agents.length !== agentIds.length ||
+    snapshot.usage.agents.filter(row => row?.id === id).length === 1
+  ) || !quotaAgentIds.every(id => snapshot.quota.agents.filter(row => row?.id === id).length === 1) || snapshot.usage.agents.length !== agentIds.length ||
+      snapshot.quota.agents.length !== quotaAgentIds.length ||
       usage.agents.some(row => row.tokens === null || row.input === null || row.cached === null ||
         row.cached > row.input || row.input > row.tokens) ||
       quota.agents.some(row => row.stale || row.windows.length === 0 ||
