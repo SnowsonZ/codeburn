@@ -271,7 +271,9 @@ function quotaCell(parent, width, rowHeight, valueSize, window, now, label) {
     view.addSpacer(5)
     cassetteWidth -= labelWidth + 5
   }
-  const numberWidth = Math.max(26, Math.ceil(valueSize * 2.45 + 7))
+  const numberSize = Math.min(12, valueSize)
+  // Budget for three monospaced digits, the percent sign, and side padding.
+  const numberWidth = Math.max(34, Math.ceil(numberSize * 3.1 + 10))
   const height = Math.min(rowHeight - 1, Math.round(valueSize * 1.4))
   const cassette = slot(view, cassetteWidth, height)
   cassette.spacing = 0
@@ -286,8 +288,10 @@ function quotaCell(parent, width, rowHeight, valueSize, window, now, label) {
   }
   slot(cassette, 1, Math.max(1, height - 6)).backgroundColor = palette.rule
   const value = slot(cassette, numberWidth, height)
+  value.setPadding(0, 2, 0, 2)
   value.addSpacer()
-  text(value, amount, Font.semiboldMonospacedSystemFont(valueSize), expired ? palette.secondary : palette.primary)
+  const readout = text(value, amount, Font.semiboldMonospacedSystemFont(numberSize), expired ? palette.secondary : palette.primary)
+  readout.minimumScaleFactor = 0.65
   value.addSpacer()
 }
 

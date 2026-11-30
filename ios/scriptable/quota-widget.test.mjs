@@ -92,12 +92,16 @@ test('the medium cassette fits both 100% and the expired indicator inside the ou
     palette: { cassetteWell: 'cassette' },
     Font: new Proxy({}, { get: () => size => size }),
     slot(parent, width, height) {
-      const child = { width, height, children: [], addSpacer() {} }
+      const child = { width, height, children: [], setPadding() {}, addSpacer() {} }
       parent.children.push(child)
       return child
     },
     bar(parent, width) { parent.children.push({ width }) },
-    text(parent, value) { parent.children.push({ value }) },
+    text(parent, value, font) {
+      const label = { value, font }
+      parent.children.push(label)
+      return label
+    },
   })
   for (const [resetsAt, expectedLabel] of [[null, undefined], ['2026-11-20T08:00:00Z', '已过期']]) {
     const root = { children: [] }
@@ -105,7 +109,12 @@ test('the medium cassette fits both 100% and the expired indicator inside the ou
     const cassette = root.children[0].children[0]
     assert.equal(cassette.backgroundColor, 'cassette')
     assert.equal(cassette.children.reduce((sum, child) => sum + child.width, 0), cassette.width)
-    assert.equal(cassette.children.at(-1).children[0].value, '100%')
+    const readout = cassette.children.at(-1)
+    const percentage = readout.children[0]
+    assert.equal(percentage.value, '100%')
+    assert.equal(percentage.font, 12)
+    assert(readout.width >= 4 * percentage.font * 0.7 + 8)
+    assert.equal(percentage.minimumScaleFactor, 0.65)
     if (expectedLabel) assert.equal(cassette.children[1].children[0].value, expectedLabel)
   }
 })
@@ -320,13 +329,13 @@ test('Scriptable keeps the snapshot-selected bucket, numerical value and bar aft
   ] }
   const output = []
   const barValues = []
-  const stack = { addSpacer() {} }
+  const stack = { setPadding() {}, addSpacer() {} }
   const render = runInNewContext('(() => {'
     + script.slice(script.indexOf('function quotaExpired('), script.indexOf('function rule('))
     + script.slice(script.indexOf('function smallQuota('), script.indexOf('function todayPanel('))
     + '; return { quotaCell, smallQuota } })()', {
     slot: () => stack, horizontal: () => stack, identity() {}, bar: (_s, _w, _h, value) => barValues.push(value),
-    text: (_s, value) => output.push(value),
+    text: (_s, value) => { output.push(value); return {} },
     palette: { secondary: 'secondary', primary: 'primary' },
     Font: { mediumSystemFont() {}, semiboldMonospacedSystemFont() {} },
   })
