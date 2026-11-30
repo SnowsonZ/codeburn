@@ -86,6 +86,30 @@ test('automatic cards all put the same grain layer over the dynamic gradient', (
   }
 })
 
+test('the medium cassette fits both 100% and the expired indicator inside the outline', () => {
+  const code = script.slice(script.indexOf('function quotaExpired('), script.indexOf('function rule('))
+  const quotaCell = runInNewContext(code + '; quotaCell', {
+    palette: { cassetteWell: 'cassette' },
+    Font: new Proxy({}, { get: () => size => size }),
+    slot(parent, width, height) {
+      const child = { width, height, children: [], addSpacer() {} }
+      parent.children.push(child)
+      return child
+    },
+    bar(parent, width) { parent.children.push({ width }) },
+    text(parent, value) { parent.children.push({ value }) },
+  })
+  for (const [resetsAt, expectedLabel] of [[null, undefined], ['2026-11-20T08:00:00Z', '已过期']]) {
+    const root = { children: [] }
+    quotaCell(root, 106, 22, 15, { percent: 0, resetsAt }, Date.parse('2026-11-20T09:00:00Z'))
+    const cassette = root.children[0].children[0]
+    assert.equal(cassette.backgroundColor, 'cassette')
+    assert.equal(cassette.children.reduce((sum, child) => sum + child.width, 0), cassette.width)
+    assert.equal(cassette.children.at(-1).children[0].value, '100%')
+    if (expectedLabel) assert.equal(cassette.children[1].children[0].value, expectedLabel)
+  }
+})
+
 test('Antigravity groups recognize the same full period suffixes as Mac', () => {
   const source = script.slice(script.indexOf('function gravityRows('), script.indexOf('function bar('))
   const gravityRows = runInNewContext(source + '; gravityRows')

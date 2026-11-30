@@ -190,32 +190,27 @@ function gravityRows(agent) {
 
 function bar(parent, width, height, remaining, detailed) {
   const view = slot(parent, width, height)
-  view.cornerRadius = detailed ? 3 : height / 2
-  view.backgroundColor = detailed ? palette.cassetteWell : palette.used
-  if (detailed) {
-    view.borderWidth = 0.65
-    view.borderColor = remaining === 0 ? palette.eject : palette.rule
-  }
-  if (remaining === 0) {
-    if (detailed && width >= 28) {
-      view.addSpacer()
-      text(view, '耗尽', Font.semiboldSystemFont(Math.min(10, height * 0.72)), palette.eject)
-      view.addSpacer()
+  if (!detailed) {
+    view.cornerRadius = height / 2
+    view.backgroundColor = palette.used
+    if (remaining > 0) {
+      const fill = slot(view, width * remaining, height)
+      fill.backgroundColor = palette.accent
+      fill.cornerRadius = height / 2
     }
     return
   }
-  const tint = palette.accent
-  if (!detailed) {
-    const fill = slot(view, Math.max(1, width * remaining), height)
-    fill.backgroundColor = tint
-    fill.cornerRadius = height / 2
+  if (remaining === 0) {
+    view.addSpacer()
+    text(view, '耗尽', Font.semiboldSystemFont(Math.min(8, height * 0.58)), palette.eject)
+    view.addSpacer()
     return
   }
   const canvas = new DrawContext()
   canvas.opaque = false
   canvas.respectScreenScale = true
   canvas.size = new Size(width, height)
-  const side = Math.min(height - 3, width * 0.19)
+  const side = Math.max(0, Math.min(11, height - 3, width * 0.14))
   const left = side / 2 + 3
   const right = width - left
   const centerY = height / 2
@@ -260,36 +255,40 @@ function compactQuotaWindow(agent, updatedAt) {
   return windows[0] ?? agent.windows[0]
 }
 
-const quotaValueGap = 5
-
-function quotaValueWidth(valueSize) {
-  // Reserve four monospaced characters plus a small inset for 100%.
-  return Math.ceil(valueSize * 3.1 + 3)
-}
-
 function quotaCell(parent, width, rowHeight, valueSize, window, now, label) {
   const view = slot(parent, width, rowHeight)
+  view.spacing = 0
   if (!window) return
   const expired = quotaExpired(window, now)
-  const amount = `${Math.round((1 - window.percent) * 100)}%`
-  const numberWidth = quotaValueWidth(valueSize)
-  const oldWidth = expired ? 30 : 0
-  let barWidth = width - numberWidth - quotaValueGap - oldWidth
+  const remaining = Math.max(0, 1 - window.percent)
+  const amount = `${Math.round(remaining * 100)}%`
+  let cassetteWidth = width
   if (label) {
     const labelWidth = Math.min(78, Math.floor(width * 0.32))
     const labelSlot = slot(view, labelWidth, rowHeight)
     text(labelSlot, label === 'Session' ? '会话' : label, Font.mediumSystemFont(Math.min(10, valueSize)), palette.secondary)
     labelSlot.addSpacer()
-    barWidth -= labelWidth + quotaValueGap
-    view.addSpacer(quotaValueGap)
+    view.addSpacer(5)
+    cassetteWidth -= labelWidth + 5
   }
-  const barHeight = Math.min(rowHeight - 2, Math.round(valueSize * 1.17))
-  bar(view, Math.max(2, barWidth), barHeight, Math.max(0, 1 - window.percent), true)
-  view.addSpacer(quotaValueGap)
-  if (expired) text(slot(view, oldWidth, rowHeight), '已过期', Font.mediumSystemFont(8), palette.secondary)
-  const value = slot(view, numberWidth, rowHeight)
+  const numberWidth = Math.max(26, Math.ceil(valueSize * 2.45 + 7))
+  const height = Math.min(rowHeight - 1, Math.round(valueSize * 1.4))
+  const cassette = slot(view, cassetteWidth, height)
+  cassette.spacing = 0
+  cassette.cornerRadius = 4
+  cassette.backgroundColor = palette.cassetteWell
+  cassette.borderWidth = 0.65
+  cassette.borderColor = remaining === 0 ? palette.eject : palette.rule
+  const expiredWidth = expired ? 25 : 0
+  bar(cassette, Math.max(2, cassetteWidth - numberWidth - expiredWidth - 1), height, remaining, true)
+  if (expired) {
+    text(slot(cassette, expiredWidth, height), '已过期', Font.mediumSystemFont(7), palette.secondary)
+  }
+  slot(cassette, 1, Math.max(1, height - 6)).backgroundColor = palette.rule
+  const value = slot(cassette, numberWidth, height)
   value.addSpacer()
   text(value, amount, Font.semiboldMonospacedSystemFont(valueSize), expired ? palette.secondary : palette.primary)
+  value.addSpacer()
 }
 
 function rule(parent, width) {
@@ -311,7 +310,7 @@ function quotaRows(agents, capacity) {
 
 function quotaTable(widget, quota, now, width, tableBudget, large) {
   const identityWidth = large ? 48 : 38
-  const gapWidth = large ? 10 : 7
+  const gapWidth = large ? 13 : 10
   const column = Math.floor((width - identityWidth - 2 * gapWidth) / 2)
   const span = column * 2 + gapWidth
   const headerHeight = large ? 17 : 12
@@ -324,35 +323,35 @@ function quotaTable(widget, quota, now, width, tableBudget, large) {
     return
   }
   const pitch = Math.floor(rowBudget / rows.length)
-  const gap = large && pitch >= 24 ? 4 : pitch >= 16 ? 2 : 1
+  const sparse = rows.length <= 2 && !rows.some(row => row.rule || row.group)
+  const gap = sparse && pitch >= 31 ? 5 : large && pitch >= 24 ? 4 : pitch >= 16 ? 2 : 1
   const gapsHeight = gap * (rows.length - 1)
   const dividerCount = rows.filter(row => row.rule).length
   const dividerHeight = Math.min(large ? 24 : 12, pitch - gap)
   const dataRows = rows.length - dividerCount
-  const rowHeight = Math.min(large ? 43 : 24, Math.floor(
+  const rowHeight = Math.min(large ? 38 : 28, Math.floor(
     (rowBudget - gapsHeight - dividerCount * dividerHeight) / Math.max(1, dataRows),
   ))
-  const valueSize = Math.min(large ? 18 : 13, rowHeight - 1.5)
+  const valueSize = Math.min(16, Math.max(7, Math.floor(rowHeight * 0.76)))
+  const tableHeight = headerHeight + headerGap + dataRows * rowHeight +
+    dividerCount * dividerHeight + gapsHeight
+  if (sparse) widget.addSpacer(Math.max(0, Math.floor((tableBudget - tableHeight) / 2)))
 
   // Fit a fixed-height table to the card, without stretchable row gaps.
   const table = widget.addStack()
   table.layoutVertically()
   table.spacing = 0
-  table.size = new Size(width, headerHeight + headerGap + dataRows * rowHeight +
-    dividerCount * dividerHeight + gapsHeight)
+  table.size = new Size(width, tableHeight)
   const headers = slot(table, width, headerHeight)
   const identityHeading = slot(headers, identityWidth, headerHeight)
   if (hidden && !dividerCount) text(identityHeading, `+${hidden}`, Font.mediumSystemFont(9), palette.secondary)
   headers.addSpacer(gapWidth)
   const periods = ['5 小时', '每周']
-  const valueSpace = quotaValueWidth(valueSize) + quotaValueGap
   for (const title of periods) {
     const heading = slot(headers, column, headerHeight)
-    const tapeHeading = slot(heading, Math.max(2, column - valueSpace), headerHeight)
-    tapeHeading.addSpacer()
-    text(tapeHeading, title, Font.mediumSystemFont(large ? 11 : 9), palette.secondary)
-    tapeHeading.addSpacer()
-    heading.addSpacer(valueSpace)
+    heading.addSpacer()
+    text(heading, title, Font.mediumSystemFont(large ? 11 : 9), palette.secondary)
+    heading.addSpacer()
     if (title === periods[0]) headers.addSpacer(gapWidth)
   }
   table.addSpacer(headerGap)
