@@ -544,7 +544,7 @@ function tokenAmount(parent, count, numberSize, unitSize, labelSize = 0) {
     line.addSpacer(3)
     const caption = horizontal(line)
     caption.setPadding(0, 0, Math.round((numberSize - labelSize) * 0.20), 0)
-    text(caption, 'Tokens', Font.mediumSystemFont(labelSize), palette.secondary)
+    text(caption, 'tok', Font.mediumSystemFont(labelSize), palette.secondary)
   }
 }
 

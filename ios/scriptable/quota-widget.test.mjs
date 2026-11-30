@@ -161,7 +161,7 @@ test('Antigravity model guides share the provider icon center and use two fixed 
   }
 })
 
-test('both usage totals share one baseline and use smaller plural Tokens', () => {
+test('both usage totals share one baseline and use the smaller tok label', () => {
   const functions = script.slice(script.indexOf('function tokenParts('), script.indexOf('function hitRate('))
   const palette = { primary: 'number', secondary: 'caption', accent: 'accent' }
   const font = size => ({ size })
@@ -185,7 +185,7 @@ test('both usage totals share one baseline and use smaller plural Tokens', () =>
     const [number, suffix, caption] = line.children
     assert.equal(number.value, amount)
     assert.equal(suffix.children[0].value, unit)
-    assert.equal(caption.children[0].value, 'Tokens')
+    assert.equal(caption.children[0].value, 'tok')
     assert(caption.children[0].font.size < suffix.children[0].font.size)
     assert(caption.padding[2] > suffix.padding[2])
   }

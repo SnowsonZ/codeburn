@@ -719,7 +719,7 @@ private struct WidgetCard: View {
                     .foregroundStyle(detail ? finish.orange : secondaryColor)
             }
             if !detail {
-                Text("Tokens")
+                Text("tok")
                     .font(.system(size: wide ? 8 : 7, weight: .medium))
                     .foregroundStyle(secondaryColor)
                     .lineLimit(1).fixedSize(horizontal: true, vertical: false)
