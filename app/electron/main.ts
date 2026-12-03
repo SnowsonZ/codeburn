@@ -14,6 +14,7 @@ import { autoUpdateSupported, createAutoUpdateChecker, releaseFeedOverride, type
 import { createCompanionUpdater, type CompanionUpdater, type CompanionUpdateStatus } from './companion-update'
 import { reportWidgetDiagnostic, startWidgetSnapshots, type WidgetDiagnostic } from './widget-snapshot'
 import { createWidgetQuotaReader } from './quota/widget-refresh'
+import { fetchAntigravityCliQuota } from './quota/antigravity-cli'
 import { createUpdateChecker, type UpdateChecker, type UpdateStatus } from './updates'
 
 // Initialized in bootstrap() once Electron paths exist; stays null under tests.
@@ -370,7 +371,7 @@ function bootstrap(): void {
       reportWidgetDiagnostic(diagnostic, { stage: 'startup', result: 'extension_missing' })
     } else {
       app.once('will-quit', startWidgetSnapshots(app.getPath('home'), spawnCli,
-        createWidgetQuotaReader({ diagnostic }), { diagnostic }))
+        createWidgetQuotaReader({ diagnostic, pollAntigravity: fetchAntigravityCliQuota }), { diagnostic }))
     }
     // Consent-gated anonymous telemetry (desktop only). Nothing transmits until
     // the onboarding consent screen is completed and the toggle is on; EU/EEA/

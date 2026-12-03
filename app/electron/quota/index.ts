@@ -2,6 +2,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { readBigModelApiKey } from '../bigmodel-key'
+import { fetchAntigravityCliQuota } from './antigravity-cli'
 import { claudeConfigDir, fetchClaudeQuota } from './claude'
 import { fetchCodexQuota } from './codex'
 import { fetchCopilotQuota } from './copilot'
@@ -23,6 +24,7 @@ type QuotaDeps = {
   codex: (options: FetcherOptions) => Promise<FetchResult>
   gemini: (options: FetcherOptions) => Promise<FetchResult>
   copilot: (options: FetcherOptions) => Promise<FetchResult>
+  antigravity: (options: FetcherOptions) => Promise<FetchResult>
   kimi: (options: FetcherOptions) => Promise<FetchResult>
   zcode: (options: FetcherOptions) => Promise<FetchResult>
   grokbot: (options: FetcherOptions) => Promise<FetchResult>
@@ -34,13 +36,14 @@ type QuotaDeps = {
   refreshMs: number
 }
 
-const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'kimi', 'zcode', 'grokbot']
+const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot']
 
 const defaultDeps: QuotaDeps = {
   claude: options => fetchClaudeQuota({ ...options, configDir: claudeConfigDir() }),
   codex: fetchCodexQuota,
   gemini: fetchGeminiQuota,
   copilot: fetchCopilotQuota,
+  antigravity: async ({ signal }) => ({ quota: await fetchAntigravityCliQuota(signal, true) }),
   kimi: fetchKimiQuota,
   zcode: options => fetchZcodeQuota({
     ...options,

@@ -35,7 +35,7 @@ struct SnapshotValidationTest {
         ]
         let quota: [String: Any] = [
             "updatedAt": timestamp,
-            "agents": ids.map { ["id": $0, "windows": [["label": "Weekly", "percent": 0, "resetsAt": NSNull()]]] },
+            "agents": ids.prefix(2).map { ["id": $0, "windows": [["label": "Weekly", "percent": 0, "resetsAt": NSNull()]]] },
         ]
         func decode(_ root: [String: Any]) throws -> Snapshot {
             try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: root))
@@ -43,6 +43,17 @@ struct SnapshotValidationTest {
         let full = try decode(["version": 1, "updatedAt": timestamp, "usage": usage, "quota": quota])
         precondition(full.isComplete && full.usage?.total == 0)
         precondition(full.updatedAt == full.quota?.updatedAt && full.updatedAt == full.usage?.updatedAt)
+        let resetWindows: [[String: Any]] = [
+            ["label": "Gemini Models · Test bucket · 5h", "percent": 0.25, "resetsAt": NSNull()],
+            ["label": "Gemini Models · Weekly · weekly", "percent": 0.5, "resetsAt": timestamp]
+        ]
+        var expandedQuota = quota
+        let required = quota["agents"] as! [[String: Any]]
+        expandedQuota["agents"] = required + [["id": "antigravity", "windows": resetWindows]]
+        let expanded = try decode(["version": 1, "updatedAt": timestamp, "usage": usage, "quota": expandedQuota])
+        precondition(expanded.isComplete)
+        let models = modelQuotaRows(expanded.quota!.agents[2].windows)
+        precondition(models.count == 1 && models[0].fiveHours?.remaining == 0.75 && models[0].weekly?.remaining == 0.5)
         let legacy = try decode(["version": 1, "usage": usage, "quota": quota])
         precondition(!legacy.isComplete && legacy.updatedAt == nil)
         let mixed = try decode(["version": 1, "updatedAt": timestamp, "usage": usage,

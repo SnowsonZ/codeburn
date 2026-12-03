@@ -172,8 +172,11 @@ function gravityRows(agent) {
   for (const window of agent.windows) {
     const separator = window.label.indexOf(' · ')
     const group = separator < 0 ? window.label : window.label.slice(0, separator)
-    const bucket = separator < 0 ? '' : window.label.slice(separator + 3).toLowerCase().replaceAll('-', ' ')
-    const period = /(?:five|5) hour/.test(bucket) ? 'short' : /weekly/.test(bucket) ? 'week' : null
+    const parts = window.label.split(' · ')
+    const bucket = separator < 0 ? '' : parts.at(-1).toLowerCase().replaceAll('-', ' ')
+    const period = parts.length === 3
+      ? /^(?:5h|(?:five|5) hour)$/.test(bucket) ? 'short' : /^(?:week|weekly)$/.test(bucket) ? 'week' : null
+      : /(?:five|5) hour/.test(bucket) ? 'short' : /weekly/.test(bucket) ? 'week' : null
     if (!period) {
       rows.push({ group, single: window })
       continue
@@ -405,6 +408,7 @@ function agentRows(rows, expected = agentIds) {
 function isCompleteSnapshot(value) {
   if (value?.version !== 1 || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return false
   const { usage, quota } = value
+  const quotaIds = Array.isArray(quota?.agents) && quota.agents.length === agentIds.length ? agentIds : quotaAgentIds
   return usage?.updatedAt === value.updatedAt && quota?.updatedAt === value.updatedAt &&
     validDay(usage.day) && agentRows(usage.agents) &&
     usage.agents.every(row => knownCount(row.tokens) && knownCount(row.input) && knownCount(row.cached) &&
@@ -412,9 +416,9 @@ function isCompleteSnapshot(value) {
     Array.isArray(usage.days) && usage.days.length === 7 && usage.days.at(-1)?.day === usage.day &&
     new Set(usage.days.map(row => row?.day)).size === 7 &&
     usage.days.every(row => validDay(row?.day) && knownCount(row.tokens)) &&
-    agentRows(quota.agents, quotaAgentIds) && quota.agents.every(row => row.stale !== true &&
+    agentRows(quota.agents, quotaIds) && quota.agents.every(row => row.stale !== true &&
       Array.isArray(row.windows) && row.windows.length > 0 &&
-      row.windows.length <= 2 &&
+      row.windows.length <= (row.id === 'antigravity' ? 24 : 2) &&
       new Set(row.windows.map(window => window?.label)).size === row.windows.length &&
       row.windows.every(window => typeof window?.label === 'string' && window.label.length <= 120 &&
         Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1 &&

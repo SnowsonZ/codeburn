@@ -48,7 +48,7 @@ describe('desktop widget usage snapshot', () => {
 })
 
 describe('desktop widget quota snapshot', () => {
-  it('never emits an Antigravity quota row even if one is passed', () => {
+  it('emits fresh official Antigravity windows without truncating the model list', () => {
     const windows = [
       { label: 'Claude and GPT models · Five Hour Limit Remaining', percent: 1, resetsAt: null },
       { label: 'Claude and GPT models · Weekly Limit Remaining', percent: 0.69, resetsAt: null },
@@ -61,6 +61,8 @@ describe('desktop widget quota snapshot', () => {
       details: windows, planLabel: null, footerLines: [],
     }
     expect(makeWidgetQuota([row], now).agents.map(agent => agent.id)).toEqual(WIDGET_QUOTA_AGENTS)
+    expect(makeWidgetQuota([{ ...row, source: 'antigravity-cli' }], now).agents[2])
+      .toEqual({ id: 'antigravity', windows })
   })
 
   it('keeps the last known Codex quota across temporary failures and clears it on disconnect', () => {

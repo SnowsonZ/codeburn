@@ -23,17 +23,16 @@ registerHooks({
     return next(specifier, context)
   },
 })
-const { reportWidgetDiagnostic, startWidgetSnapshots, WIDGET_AGENTS } = await import('../electron/widget-snapshot.ts')
-const { createWidgetQuotaReader, pollWidgetAntigravityQuota } = await import('../electron/quota/widget-refresh.ts')
-const { fetchAntigravityQuota, fetchAntigravityQuotaWithCli } = await import('../electron/quota/antigravity.ts')
-const { createAntigravityCliReader } = await import('../electron/quota/antigravity-cli.ts')
+const { reportWidgetDiagnostic, startWidgetSnapshots, WIDGET_AGENTS, WIDGET_QUOTA_AGENTS } = await import('../electron/widget-snapshot.ts')
+const { createWidgetQuotaReader } = await import('../electron/quota/widget-refresh.ts')
+const { createAntigravityCliReader, fetchAntigravityCliQuota } = await import('../electron/quota/antigravity-cli.ts')
 const { fetchCodexQuota } = await import('../electron/quota/codex.ts')
 const { spawnCli } = await import('../electron/cli.ts')
 const { fetchZcodeQuota } = await import('../electron/quota/zcode.ts')
 const base = new Date(2026, 10, 20, 12)
 const localDay = '2026-11-20'
 const window = { label: 'Weekly', percent: 0, resetsAt: null }
-const quota = WIDGET_AGENTS.map(provider => ({ provider, connection: 'connected', primary: window, details: [] }))
+const quota = WIDGET_QUOTA_AGENTS.map(provider => ({ provider, connection: 'connected', primary: window, details: [] }))
 const readyQuota = async () => quota
 const zeroUsage = async () => ({ history: { daily: [] } })
 const usage = inputTokens => ({ history: { daily: [
@@ -66,12 +65,12 @@ async function fixture(t) {
   }
   return { home, dir, bytes, snapshot, start }
 }
-function assertComplete(snapshot) {
+function assertComplete(snapshot, quotaAgents = WIDGET_QUOTA_AGENTS) {
   assert.equal(snapshot.version, 1)
   assert.equal(snapshot.updatedAt, snapshot.usage.updatedAt)
   assert.equal(snapshot.updatedAt, snapshot.quota.updatedAt)
   assert.deepEqual(snapshot.usage.agents.map(row => row.id), WIDGET_AGENTS)
-  assert.deepEqual(snapshot.quota.agents.map(row => row.id), WIDGET_AGENTS)
+  assert.deepEqual(snapshot.quota.agents.map(row => row.id), quotaAgents)
   assert.equal(snapshot.usage.days.length, 7)
 }
 test('absent until full success; same timestamp, real zero, existing v1 shape', async t => {
@@ -81,7 +80,6 @@ test('absent until full success; same timestamp, real zero, existing v1 shape', 
     poll: {
       codex: async () => ({ quota: quota[0] }),
       zcode: async () => ({ quota: quota[1] }),
-      antigravity: async () => ({ quota: quota[2] }),
     },
   }
   let failed
@@ -95,7 +93,7 @@ test('absent until full success; same timestamp, real zero, existing v1 shape', 
   assertComplete(snap)
   assert.equal(snap.updatedAt, base.toISOString())
   assert.deepEqual(snap.usage.agents.map(row => row.tokens), [0, 0, 0])
-  assert.deepEqual(snap.quota.agents.map(row => row.windows[0].percent), [0, 0, 0])
+  assert.deepEqual(snap.quota.agents.map(row => row.windows[0].percent), [0, 0])
 
   const observed = await fixture(t)
   const diagnostic = () => {}
@@ -122,7 +120,7 @@ test('allowlisted diagnostics retain exact old bytes and isolate throwing or rej
   assertComplete(full)
   seed()
   const { updatedAt: _envelope, ...legacy } = full
-  legacy.quota.agents[2].windows = []
+  legacy.quota.agents[1].windows = []
   const file = path.join(f.dir, 'snapshot.json')
   const baseline = JSON.stringify(legacy)
   await writeFile(file, baseline)
@@ -136,10 +134,10 @@ test('allowlisted diagnostics retain exact old bytes and isolate throwing or rej
   const cases = [
     [() => { throw Object.assign(Error('private usage path'), { code: 'private value' }) }, readyQuota,
       { stage: 'usage', result: 'failed', provider: 'codex' }],
-    [zeroUsage, async () => [quota[0], quota[1], { ...quota[2], primary: null }],
-      { stage: 'quota', result: 'no_usable_windows', provider: 'antigravity' }],
-    [zeroUsage, async () => [quota[0], quota[1], { ...quota[2], details: [{ ...window, percent: 0.5 }] }],
-      { stage: 'quota', result: 'validation_collision', provider: 'antigravity' }],
+    [zeroUsage, async () => [quota[0], { ...quota[1], primary: null }],
+      { stage: 'quota', result: 'no_usable_windows', provider: 'zcode' }],
+    [zeroUsage, async () => [quota[0], { ...quota[1], details: [{ ...window, percent: 0.5 }] }],
+      { stage: 'quota', result: 'validation_collision', provider: 'zcode' }],
   ]
   for (const [readUsage, readQuota, expected] of cases) {
     const stop = f.start(readUsage, readQuota, later)
@@ -192,195 +190,57 @@ test('a hung usage read reports the round deadline and preserves the old generat
   assert.deepEqual(reasons.slice(2), [{ stage: 'round', result: 'deadline' }])
   assert.equal(await f.bytes(), baseline)
 })
-test('Antigravity status fallback commits valid model windows and preserves the prior generation when quota is missing', async t => {
-  const f = await fixture(t)
-  const readQuota = (configs, settled = () => {}) => async signal => {
-    signal.addEventListener('abort', settled, { once: true })
-    const antigravity = await fetchAntigravityQuota({
-      platform: 'darwin',
-      signal,
-      execFile: async file => ({
-        stdout: file === 'ps'
-          ? '1234 /antigravity/language_server --app_data_dir antigravity --csrf_token fixture --extension_server_port 54321'
-          : '',
-      }),
-      request: async (_port, _tls, route) => ({
-        status: 200,
-        text: JSON.stringify(route.endsWith('/GetUserStatus')
-          ? { userStatus: { cascadeModelConfigData: { clientModelConfigs: configs } } }
-          : { response: { groups: [] } }),
-      }),
-    })
-    return [...quota.slice(0, 2), antigravity]
-  }
-
-  const missing = [{ modelId: 'missing-fraction', quotaInfo: {} }]
-  const first = deferred()
-  const stopFirst = f.start(zeroUsage, readQuota(missing, first.resolve))
-  await first.promise
-  assert.equal(await f.bytes(), null)
-  stopFirst()
-
-  const stopComplete = f.start(zeroUsage, readQuota([
-    { label: ' ', modelId: 'fixture-id', quotaInfo: { remainingFraction: 1 } },
-    { modelOrAlias: { model: 'fixture-alias' }, quotaInfo: { remainingFraction: 0.5 } },
-  ]))
-  await until(f.bytes)
-  const baseline = await f.bytes()
-  const snapshot = JSON.parse(baseline)
-  assertComplete(snapshot)
-  assert.deepEqual(snapshot.quota.agents[2].windows, [
-    { label: 'fixture-alias', percent: 0.5, resetsAt: null },
-    { label: 'fixture-id', percent: 0, resetsAt: null },
-  ])
-  stopComplete()
-
-  const later = deferred()
-  f.start(async () => usage(500), readQuota(missing, later.resolve), {
-    now: () => new Date(base.getTime() + 10_000),
-  })
-  await later.promise
-  assert.equal(await f.bytes(), baseline)
-})
-const unavailableAntigravity = { platform: 'darwin', execFile: async () => ({ stdout: '' }), request: forbidden }
-const officialUsage = JSON.stringify(antigravityCliUsage)
-function widgetReader(antigravity, diagnostic, rows = quota) {
-  return createWidgetQuotaReader({ readBackoff: async () => null, diagnostic, poll: {
-    codex: async () => ({ quota: rows[0] }),
-    zcode: async () => ({ quota: rows[1] }),
-    antigravity,
+const cliHelp = 'Available subcommands:\n  usage           Show account quota usage\n'
+function widgetReader(pollAntigravity) {
+  return createWidgetQuotaReader({ readBackoff: async () => null, pollAntigravity, poll: {
+    codex: async () => ({ quota: quota[0] }),
+    zcode: async () => ({ quota: quota[1] }),
   } })
 }
 
-test('widget retries Antigravity with a new official command and commits all three providers together', async t => {
+test('an official optional quota is committed in the same generation, including zero and real reset dates', async t => {
   const f = await fixture(t)
-  const initial = f.start(zeroUsage, readyQuota)
-  await until(f.bytes)
-  initial()
-  const oldBytes = await f.bytes()
-
-  let output, directReady = false
-  const calls = []
-  const run = async (_file, args) => {
-    calls.push(args[0] === '--version' ? '--version' : args[args.indexOf('-p') + 1])
-    if (args[0] === '--version') return '1.5.14'
-    if (output === undefined) throw Error('fixture CLI unavailable')
-    return output
-  }
-  const cli = createAntigravityCliReader({ executable: async () => '/fixture/.local/bin/agy', run })
-  const deps = { ...unavailableAntigravity, cli,
-    execFile: async file => ({ stdout: directReady && file === 'ps'
-      ? '1234 /antigravity/language_server --app_data_dir antigravity --csrf_token fixture --extension_server_port 54321' : '' }),
-    request: async () => ({ status: 200, text: JSON.stringify({ groups: [{ displayName: 'Direct', buckets: [
-      { bucketId: 'week', remainingFraction: 0.25 },
-    ] }] }) }),
-  }
-
-  const reasons = []
-  const diagnostic = event => reasons.push(event)
-  const sawAntigravity = result => reasons.some(event => event.stage === 'quota' && event.provider === 'antigravity' && event.result === result)
-  const rows = quota.map((row, i) => ({ ...row, primary: { ...window, percent: (i + 1) / 4 } }))
-  const reader = widgetReader(signal => pollWidgetAntigravityQuota(signal, deps), diagnostic, rows)
-  const recoveredAt = new Date(base.getTime() + 10_000)
-  const start = (readQuota, offset = 0) => f.start(async args => usage(500 + WIDGET_AGENTS.indexOf(args[args.indexOf('--provider') + 1])), readQuota, {
-    now: () => new Date(recoveredAt.getTime() + offset), diagnostic,
-  })
-  const invalid = structuredClone(antigravityCliUsage)
-  delete invalid.command.data.groups[0].buckets[1].remaining_fraction
-  const disabled = structuredClone(antigravityCliUsage)
-  disabled.command.data.groups = [{ name: 'Optional', buckets: [{ disabled: true }] }]
-  for (const response of [undefined, '{invalid', JSON.stringify(invalid), JSON.stringify(disabled)]) {
-    output = response
-    reasons.length = 0
-    const stop = start(reader)
-    await until(() => sawAntigravity('not_fresh'))
-    stop()
-    assert.equal(await f.bytes(), oldBytes)
-  }
-  assert.deepEqual(calls, Array.from({ length: 4 }, () => ['--version', '/usage']).flat())
-
   const withUnscheduledReset = structuredClone(antigravityCliUsage)
   withUnscheduledReset.command.data.groups[0].buckets[1].reset_time = '1970-01-01T00:00:00Z'
-  output = JSON.stringify(withUnscheduledReset)
-  const desktop = await fetchAntigravityQuotaWithCli(deps)
-  assert.equal(desktop.source, 'antigravity-cli')
-  assert.equal(desktop.details.length, 4)
-  for (const cached of [widgetReader(async () => ({ quota: desktop }), diagnostic), async () => [quota[0], quota[1], desktop]]) {
-    reasons.length = 0
-    const stop = start(cached)
-    await until(() => sawAntigravity('not_fresh'))
-    stop()
-    assert.equal(await f.bytes(), oldBytes)
-  }
-
-  const recovered = start(reader)
-  await until(async () => (await f.bytes()) !== oldBytes)
+  const calls = []
+  const read = createAntigravityCliReader({ executable: async () => '/fixture/.local/bin/agy', run: async (_file, args) => {
+    calls.push(args)
+    return args[0] === '--help' ? cliHelp : JSON.stringify(withUnscheduledReset)
+  } })
+  const reader = widgetReader(signal => fetchAntigravityCliQuota(signal, false, read))
+  f.start(async args => usage(500 + WIDGET_AGENTS.indexOf(args[args.indexOf('--provider') + 1])), reader)
+  await until(f.bytes)
   const snapshot = await f.snapshot()
-  assertComplete(snapshot)
-  assert.equal(snapshot.updatedAt, recoveredAt.toISOString())
+  assertComplete(snapshot, WIDGET_AGENTS)
+  assert.deepEqual(calls, [['--help'], ['usage', '--json']])
   assert.deepEqual(snapshot.usage.agents.map(row => row.tokens), [500, 501, 502])
-  assert.deepEqual(snapshot.quota.agents.map(row => row.windows.map(window => window.percent)), [[0.25], [0.5], [1, 0.5, 0.25, 0]])
+  assert.deepEqual(snapshot.quota.agents.map(row => row.windows.map(window => window.percent)), [[0], [0], [1, 0.5, 0.25, 0]])
   assert.equal(snapshot.quota.agents[2].windows[0].resetsAt, '2026-11-24T12:00:00.000Z')
   assert.equal(snapshot.quota.agents[2].windows.find(row => row.percent === 0).resetsAt, null)
-  assert.equal(calls.length, 12)
-  recovered()
-
-  directReady = true
-  start(reader, 1_000)
-  await until(async () => (await f.snapshot()).updatedAt !== snapshot.updatedAt)
-  assert.deepEqual((await f.snapshot()).quota.agents[2].windows, [{ label: 'Direct · week', percent: 0.75, resetsAt: null }])
-  assert.equal(calls.length, 12)
 })
 
-test('widget keeps old bytes while the CLI is busy and after a cancelled command returns late', async t => {
+test('an unavailable, timed out, or malformed optional quota never prevents a fresh required generation', async t => {
   const f = await fixture(t)
-  const seed = f.start(zeroUsage, readyQuota)
-  await until(f.bytes)
-  seed()
-  const baseline = await f.bytes()
-  let entered = deferred(), response = deferred()
-  let commands = 0
-  const cli = createAntigravityCliReader({ executable: async () => '/fixture/.local/bin/agy', run: async (_file, args, signal) => {
-    if (args[0] === '--version') return '1.5.14'
-    commands++
-    entered.resolve(signal)
-    return response.promise
-  } })
-  const deps = { ...unavailableAntigravity, cli }
-  const reasons = []
-  const diagnostic = event => reasons.push(event)
-  const reader = widgetReader(signal => pollWidgetAntigravityQuota(signal, deps), diagnostic)
-  const start = (timeoutMs = 90_000) => f.start(async () => usage(500), reader, {
-    now: () => new Date(base.getTime() + 10_000), timeoutMs, diagnostic,
-  })
-  const expectBusy = async () => {
-    reasons.length = 0
-    const stop = start()
-    await until(() => reasons.some(event => event.stage === 'quota' && event.provider === 'antigravity' && event.result === 'not_fresh'))
+  const liveWindow = { label: 'Model · Weekly · weekly', percent: 0.4, resetsAt: null }
+  const agy = { provider: 'antigravity', source: 'antigravity-cli', connection: 'connected', primary: null, details: [liveWindow] }
+  const polls = [
+    async () => agy,
+    async () => { throw Error('fixture provider response') },
+    async () => ({ ...agy, details: [liveWindow, { ...liveWindow, percent: 0 }] }),
+    async () => ({ ...agy, source: undefined }),
+    signal => fetchAntigravityCliQuota(signal, false, createAntigravityCliReader({
+      executable: async () => '/fixture/.local/bin/agy', timeoutMs: 15,
+      run: async (_file, args) => args[0] === '--help' ? cliHelp : new Promise(() => {}),
+    })),
+  ]
+  for (const [index, poll] of polls.entries()) {
+    const now = new Date(base.getTime() + 10_000 * index)
+    const stop = f.start(async () => usage(index), widgetReader(poll), { now: () => now })
+    await until(async () => (await f.bytes()) && (await f.snapshot()).updatedAt === now.toISOString())
+    assertComplete(await f.snapshot(), index === 0 ? WIDGET_AGENTS : WIDGET_QUOTA_AGENTS)
+    assert.deepEqual((await f.snapshot()).usage.agents.map(row => row.tokens), [index, index, index])
     stop()
-    assert.equal(await f.bytes(), baseline)
   }
-
-  const plans = fetchAntigravityQuotaWithCli(deps)
-  await entered.promise
-  await expectBusy()
-  assert.equal(commands, 1)
-  response.resolve(officialUsage)
-  assert.equal((await plans).source, 'antigravity-cli')
-  assert.equal(await f.bytes(), baseline)
-
-  entered = deferred()
-  response = deferred()
-  const cancelled = start(75)
-  const cliSignal = await entered.promise
-  await until(() => reasons.some(event => event.stage === 'round' && event.result === 'deadline'))
-  assert.equal(cliSignal.aborted, true)
-  cancelled()
-  await expectBusy()
-  assert.equal(commands, 2)
-  response.resolve(officialUsage)
-  await sleep(0)
-  assert.equal(await f.bytes(), baseline)
 })
 test('old bytes unchanged for timeout; retry succeeds; late work cannot replace recovery', async t => {
   const f = await fixture(t)
@@ -420,17 +280,17 @@ test('degraded quota, a malformed or stale usage report and an explicit failure 
   seed()
   const later = { now: () => new Date(base.getTime() + 10_000) }
   const attempts = [
-    [zeroUsage, async () => [...quota.slice(0, 2), { ...quota[2], connection: 'stale' }]],
+    [zeroUsage, async () => [quota[0], { ...quota[1], connection: 'stale' }]],
     [zeroUsage, async () => quota.slice(1)],
-    [zeroUsage, async () => [quota[0], quota[1], { ...quota[2], connection: 'disconnected' }]],
-    [zeroUsage, async () => [quota[0], quota[0], quota[2]]],
-    [zeroUsage, async () => [...quota.slice(0, 2), { ...quota[2], primary: null }]],
-    [zeroUsage, async () => [...quota.slice(0, 2), { ...quota[2], rateLimited: true }]],
-    [zeroUsage, async () => [quota[0], quota[1], { ...quota[2], primary: { ...window, percent: NaN } }]],
-    [zeroUsage, async () => [...quota.slice(0, 2), { ...quota[2], details: [
+    [zeroUsage, async () => [quota[0], { ...quota[1], connection: 'disconnected' }]],
+    [zeroUsage, async () => [quota[0], quota[0]]],
+    [zeroUsage, async () => [quota[0], { ...quota[1], primary: null }]],
+    [zeroUsage, async () => [quota[0], { ...quota[1], rateLimited: true }]],
+    [zeroUsage, async () => [quota[0], { ...quota[1], primary: { ...window, percent: NaN } }]],
+    [zeroUsage, async () => [quota[0], { ...quota[1], details: [
       { ...window, label: 'x'.repeat(120) + ' A' }, { ...window, label: 'x'.repeat(120) + ' B' },
     ] }]],
-    [zeroUsage, async () => [...quota.slice(0, 2), { ...quota[2], details: [
+    [zeroUsage, async () => [quota[0], { ...quota[1], details: [
       { ...window, percent: 0.5 },
     ] }]],
     [async () => ({ ...usage(500), stale: true }), readyQuota],
@@ -494,7 +354,7 @@ test('quota provider entry precedes polling; cold deadline and retry do not over
   const fresh = id => async () => { freshReads++; return { quota: quota.find(row => row.provider === id) } }
   const q = createWidgetQuotaReader({ readBackoff: async () => null,
     diagnostic: reason => { reasons.push(reason) }, poll: {
-    codex: fresh('codex'), antigravity: fresh('antigravity'),
+    codex: fresh('codex'),
     zcode: async () => {
       if (++zcodeReads === 1) {
         entered.resolve(reasons.at(-1))
@@ -524,7 +384,7 @@ test('quota provider entry precedes polling; cold deadline and retry do not over
   assert.deepEqual(takeZcodeAndDeadline(), [started, { stage: 'quota', result: 'fresh', provider: 'zcode' }])
   assert.deepEqual(await q(options()), quota)
   assert.equal(zcodeReads, 3)
-  assert.ok(freshReads >= 6)
+  assert.ok(freshReads >= 4)
 })
 test('quota reasons report provider outcomes without copying provider data', async () => {
   let phase = 'disconnected'
@@ -535,10 +395,9 @@ test('quota reasons report provider outcomes without copying provider data', asy
     diagnostic: reason => { reasons.push(reason) },
     poll: {
       codex: forbidden,
-      zcode: async () => ({ quota: { ...quota[1], primary: { ...window, label: 'private label' } } }),
-      antigravity: async () => {
+      zcode: async () => {
         if (phase === 'failed') throw Error('private provider response')
-        return { quota: { ...quota[2], connection: phase } }
+        return { quota: { ...quota[1], primary: { ...window, label: 'private label' }, connection: phase } }
       },
     },
   })
@@ -548,9 +407,7 @@ test('quota reasons report provider outcomes without copying provider data', asy
     assert.deepEqual(reasons.splice(0), [
       { stage: 'quota', result: 'backoff', provider: 'codex' },
       { stage: 'quota', result: 'started', provider: 'zcode' },
-      { stage: 'quota', result: 'started', provider: 'antigravity' },
-      { stage: 'quota', result: 'fresh', provider: 'zcode' },
-      { stage: 'quota', result, provider: 'antigravity' },
+      { stage: 'quota', result, provider: 'zcode' },
     ])
   }
 })

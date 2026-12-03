@@ -119,9 +119,11 @@ export function makeWidgetUsage(reports: readonly unknown[], now: Date): WidgetU
 }
 
 export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previous?: WidgetQuota | null): WidgetQuota {
+  const ids = rows.some(row => row.provider === 'antigravity' && row.source === 'antigravity-cli'
+    && row.connection === 'connected' && !row.rateLimited) ? WIDGET_AGENTS : WIDGET_QUOTA_AGENTS
   return {
     updatedAt: now.toISOString(),
-    agents: WIDGET_QUOTA_AGENTS.map(id => {
+    agents: ids.map(id => {
       const row = rows.find(entry => entry.provider === id)
       const retrying = row?.connection === 'transientFailure' || row?.connection === 'stale'
       const reported = row && (row.connection === 'connected' || retrying)
@@ -135,7 +137,7 @@ export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previ
         && Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1)
       const unique = new Map(valid.map(window => [window.label, window]))
       const windows = [...unique.values()]
-        .slice(0, 2)
+        .slice(0, id === 'antigravity' ? 24 : 2)
         .map(window => ({
           label: window.label.slice(0, 120),
           percent: window.percent,
@@ -146,57 +148,62 @@ export function makeWidgetQuota(rows: readonly QuotaProvider[], now: Date, previ
   }
 }
 
-function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: WidgetDiagnostic): WidgetQuota | null {
-  if (rows.length !== WIDGET_QUOTA_AGENTS.length) {
-    reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_providers' })
-    return null
+function invalidQuotaRow(row: QuotaProvider, diagnostic?: WidgetDiagnostic): boolean {
+  const id = row.provider as Agent
+  if ((id === 'antigravity') !== (row.source === 'antigravity-cli') || row.connection !== 'connected' || row.rateLimited) {
+    const result = row.rateLimited ? 'backoff' : row.connection === 'disconnected' ? 'disconnected' : 'not_fresh'
+    reportWidgetDiagnostic(diagnostic, { stage: 'quota', result, provider: id })
+    return true
   }
-  if (WIDGET_QUOTA_AGENTS.some(id => {
-    const matches = rows.filter(row => row?.provider === id)
-    if (matches.length !== 1) {
-      reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_providers' })
-      return true
-    }
-    const row = matches[0]!
-    if (row.source === 'antigravity-cli' || row.connection !== 'connected' || row.rateLimited) {
-      const result = row.source === 'antigravity-cli' ? 'not_fresh' : row.rateLimited ? 'backoff' : row.connection === 'disconnected' ? 'disconnected' : 'not_fresh'
-      reportWidgetDiagnostic(diagnostic, { stage: 'quota', result, provider: id })
-      return true
-    }
-    if (!Array.isArray(row.details)) {
+  if (!Array.isArray(row.details)) {
+    reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_windows', provider: id })
+    return true
+  }
+  const windows = row.primary === null ? row.details : [row.primary, ...row.details]
+  if (windows.length === 0) {
+    reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'no_usable_windows', provider: id })
+    return true
+  }
+  const byWireLabel = new Map<string, QuotaWindow>()
+  const invalid = windows.some(window => {
+    if (!window || typeof window.label !== 'string' || !window.label.trim() ||
+      !Number.isFinite(window.percent) || window.percent < 0 || window.percent > 1 ||
+      (window.resetsAt !== null && (typeof window.resetsAt !== 'string' || !Number.isFinite(Date.parse(window.resetsAt))))) {
       reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_windows', provider: id })
       return true
     }
-    const windows = row.primary === null ? row.details : [row.primary, ...row.details]
-    if (windows.length === 0) {
-      reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'no_usable_windows', provider: id })
+    const wireLabel = window.label.slice(0, 120)
+    const previous = byWireLabel.get(wireLabel)
+    byWireLabel.set(wireLabel, window)
+    // Providers commonly repeat the same window in primary and details.
+    // Accept that, but never commit two distinct windows that consumers will
+    // see under one truncated label (or inconsistent data for one label).
+    if (!wireLabel.trim()) {
+      reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_windows', provider: id })
       return true
     }
-    const byWireLabel = new Map<string, QuotaWindow>()
-    return windows.some(window => {
-      if (!window || typeof window.label !== 'string' || !window.label.trim() ||
-        !Number.isFinite(window.percent) || window.percent < 0 || window.percent > 1 ||
-        (window.resetsAt !== null && (typeof window.resetsAt !== 'string' || !Number.isFinite(Date.parse(window.resetsAt))))) {
-        reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_windows', provider: id })
-        return true
-      }
-      const wireLabel = window.label.slice(0, 120)
-      const previous = byWireLabel.get(wireLabel)
-      byWireLabel.set(wireLabel, window)
-      // Providers commonly repeat the same window in primary and details.
-      // Accept that, but never commit two distinct windows that consumers will
-      // see under one truncated label (or inconsistent data for one label).
-      if (!wireLabel.trim()) {
-        reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_windows', provider: id })
-        return true
-      }
-      const collision = Boolean(previous && (previous.label !== window.label ||
-        previous.percent !== window.percent || previous.resetsAt !== window.resetsAt))
-      if (collision) reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'validation_collision', provider: id })
-      return collision
-    })
-  })) return null
-  return makeWidgetQuota(rows, now)
+    const collision = Boolean(previous && (previous.label !== window.label ||
+      previous.percent !== window.percent || previous.resetsAt !== window.resetsAt))
+    if (collision) reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'validation_collision', provider: id })
+    return collision
+  })
+  if (invalid) return true
+  if (byWireLabel.size <= (id === 'antigravity' ? 24 : 2)) return false
+  reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_windows', provider: id })
+  return true
+}
+
+function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: WidgetDiagnostic): WidgetQuota | null {
+  const required = rows.filter(row => row?.provider !== 'antigravity')
+  if (required.length !== WIDGET_QUOTA_AGENTS.length || WIDGET_QUOTA_AGENTS.some(id => required.filter(row => row?.provider === id).length !== 1)) {
+    reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_providers' })
+    return null
+  }
+  if (required.some(row => invalidQuotaRow(row, diagnostic))) return null
+
+  const optional = rows.filter(row => row?.provider === 'antigravity')
+  if (optional.length === 1 && !invalidQuotaRow(optional[0]!, diagnostic)) required.push(optional[0]!)
+  return makeWidgetQuota(required, now)
 }
 
 function recordedTime(value: unknown): number {

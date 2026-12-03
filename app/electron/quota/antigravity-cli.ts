@@ -3,14 +3,11 @@ import { lstat } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import path from 'node:path'
 
-import type { QuotaWindow } from './types'
+import type { QuotaProvider, QuotaWindow } from './types'
 
 const MAX_OUTPUT_BYTES = 256 * 1024
-const ATTEMPT_TIMEOUT_MS = 12_000
-const USAGE_ARGS = [
-  '--disable-slash-commands=false', '--settings', '{"disableSlashCommands":false}',
-  '-p', '/usage', '--output-format', 'json', '--print-timeout', '10s',
-]
+const ATTEMPT_TIMEOUT_MS = 25_000
+const USAGE_ARGS = ['usage', '--json']
 const USAGE_COUNTER_SCHEMAS = [
   ['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens'],
   ['input_tokens', 'output_tokens', 'thinking_tokens', 'cache_read_tokens', 'total_tokens'],
@@ -46,6 +43,7 @@ export function decodeAntigravityCliUsage(value: unknown): QuotaWindow[] {
   if (!Array.isArray(data?.groups)) return []
 
   const windows: QuotaWindow[] = []
+  const periods = new Set<string>()
   for (const value of data.groups) {
     const group = record(value)
     const groupName = name(group?.name)
@@ -62,8 +60,15 @@ export function decodeAntigravityCliUsage(value: unknown): QuotaWindow[] {
       const reset = bucket.reset_time
       const epoch = resetEpoch(reset)
       if (reset !== undefined && !Number.isFinite(epoch)) return []
+      const label = [groupName, bucketName, windowName].join(' · ')
+      const period = windowName.toLowerCase().replace(/[-\s]+/g, ' ')
+      const normalized = /^(5h|5 hour|five hour)$/.test(period) ? '5h' : period === 'week' ? 'weekly' : period
+      const key = JSON.stringify([groupName, normalized])
+      if ([groupName, bucketName, windowName].some(part => part.includes(' · ')) ||
+        label.length > 120 || periods.has(key) || windows.length >= 24) return []
+      periods.add(key)
       windows.push({
-        label: [groupName, bucketName, windowName].join(' · '),
+        label,
         percent: 1 - remaining,
         // The CLI uses the Unix epoch when it has no scheduled reset.
         resetsAt: Number.isFinite(epoch) && epoch !== 0 ? new Date(epoch).toISOString() : null,
@@ -113,7 +118,8 @@ const runCli: Run = (file, args, signal) => {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
     })
-    const stdout: Buffer[] = []
+    const output: Buffer[] = []
+    const readHelp = args[0] === '--help'
     let bytes = 0
     let failed = false
     const stop = () => {
@@ -129,14 +135,18 @@ const runCli: Run = (file, args, signal) => {
     }
     child.stdout.on('data', (chunk: Buffer) => {
       count(chunk)
-      if (!failed) stdout.push(chunk)
+      if (!failed) output.push(chunk)
     })
-    child.stderr.on('data', count)
+    child.stderr.on('data', (chunk: Buffer) => {
+      count(chunk)
+      // agy prints its help on stderr; quota payloads are stdout-only.
+      if (readHelp && !failed) output.push(chunk)
+    })
     child.on('error', () => { failed = true })
     child.once('close', (code, termination) => {
       signal.removeEventListener('abort', stop)
       if (failed || signal.aborted || code !== 0 || termination !== null) reject(new Error('Antigravity CLI unavailable'))
-      else resolve(Buffer.concat(stdout).toString('utf8'))
+      else resolve(Buffer.concat(output).toString('utf8'))
     })
     signal.addEventListener('abort', stop, { once: true })
     if (signal.aborted) stop()
@@ -144,8 +154,9 @@ const runCli: Run = (file, args, signal) => {
 }
 
 function supportsUsage(stdout: string): boolean {
-  // The read-only flags and zero-turn response were verified on 1.5.14 through 1.5.16.
-  return /^(?:(?:agy|Antigravity CLI)(?: version)?[ :]+)?v?1\.5\.1[4-6]$/i.test(stdout.trim())
+  // Check command registration before passing an argument to old binaries.
+  const subcommands = stdout.split(/^Available subcommands:\r?$/m)[1] ?? ''
+  return /^ +usage[ \t]{2,}\S/m.test(subcommands)
 }
 
 type Options = { executable: () => Promise<string | null>; run: Run; timeoutMs: number }
@@ -180,7 +191,7 @@ export function createAntigravityCliReader({
         try {
           const file = await executable()
           signal.throwIfAborted()
-          if (!file || !supportsUsage(await run(file, ['--version'], signal))) return []
+          if (!file || !supportsUsage(await run(file, ['--help'], signal))) return []
           signal.throwIfAborted()
           const output = await run(file, [...USAGE_ARGS], signal)
           signal.throwIfAborted()
@@ -201,5 +212,25 @@ export function createAntigravityCliReader({
       clearTimeout(timer)
       signal.removeEventListener('abort', cancel)
     }
+  }
+}
+
+const readOfficialCli = createAntigravityCliReader()
+
+export async function fetchAntigravityCliQuota(
+  signal: AbortSignal,
+  joinCurrentRead = false,
+  read = readOfficialCli,
+): Promise<QuotaProvider> {
+  const windows = await read(signal, joinCurrentRead)
+  const details = signal.aborted ? [] : [...(windows ?? [])].sort((a, b) => b.percent - a.percent)
+  return {
+    provider: 'antigravity',
+    connection: details.length ? 'connected' : windows === null || signal.aborted ? 'transientFailure' : 'disconnected',
+    source: 'antigravity-cli',
+    primary: details[0] ?? null,
+    details,
+    planLabel: null,
+    footerLines: details.length ? ['Source: Antigravity CLI (agy usage)'] : [],
   }
 }

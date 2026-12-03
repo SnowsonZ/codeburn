@@ -26,6 +26,7 @@ const noopFetchers = () => ({
   codex: vi.fn(async () => ({ quota: quota('codex') })),
   gemini: vi.fn(async () => ({ quota: quota('gemini') })),
   copilot: vi.fn(async () => ({ quota: quota('copilot') })),
+  antigravity: vi.fn(async () => ({ quota: quota('antigravity') })),
   kimi: vi.fn(async () => ({ quota: quota('kimi') })),
   zcode: vi.fn(async () => ({ quota: quota('zcode') })),
   grokbot: vi.fn(async () => ({ quota: quota('grokbot') })),
@@ -39,10 +40,8 @@ describe('QuotaService', () => {
       readFile: vi.fn(async () => null), writeFile: vi.fn(async () => undefined),
     })
     const results = await service.getQuota({ force: true })
-    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'gemini', 'copilot', 'kimi', 'zcode', 'grokbot'])
+    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot'])
     for (const fetcher of Object.values(fetchers)) expect(fetcher).toHaveBeenCalledTimes(1)
-    // Antigravity is local-only; it must not receive keychain permission.
-    expect(results.some(row => row.provider === 'antigravity')).toBe(false)
   })
 
   it('lets a keychain-allowed refresh ask again after an earlier refusal, and a background poll not', async () => {
@@ -201,7 +200,7 @@ describe('QuotaService', () => {
       readFile: vi.fn(async () => null), writeFile: vi.fn(async () => undefined),
     })
     const results = await service.getQuota({ force: true })
-    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'gemini', 'copilot', 'kimi', 'zcode'])
+    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode'])
     expect(fetchers.grokbot).not.toHaveBeenCalled()
   })
 
@@ -213,7 +212,7 @@ describe('QuotaService', () => {
     })
     // Unknown names are ignored rather than throwing.
     const results = await service.getQuota({ force: true, disabled: ['gemini', 'copilot', 'bogus' as ProviderName] })
-    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'kimi', 'zcode', 'grokbot'])
+    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'antigravity', 'kimi', 'zcode', 'grokbot'])
     expect(fetchers.gemini).not.toHaveBeenCalled()
     expect(fetchers.copilot).not.toHaveBeenCalled()
   })

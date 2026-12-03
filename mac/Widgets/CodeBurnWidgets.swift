@@ -108,10 +108,18 @@ private struct QuotaWindow: Decodable {
     }
 
     var modelPeriod: QuotaPeriod? {
-        guard let separator = label.range(of: " · ") else { return nil }
-        let bucket = label[separator.upperBound...].lowercased().replacingOccurrences(of: "-", with: " ")
-        if bucket.contains("five hour") || bucket.contains("5 hour") { return .fiveHours }
-        if bucket.contains("weekly") { return .weekly }
+        let parts = label.components(separatedBy: " · ")
+        guard parts.count >= 2 else { return nil }
+        let period = parts.last!.lowercased().replacingOccurrences(of: "-", with: " ")
+        if parts.count == 3 {
+            switch period {
+            case "5h", "5 hour", "five hour": return .fiveHours
+            case "week", "weekly": return .weekly
+            default: return nil
+            }
+        }
+        if period.contains("five hour") || period.contains("5 hour") { return .fiveHours }
+        if period.contains("weekly") { return .weekly }
         return nil
     }
 
@@ -181,9 +189,9 @@ private struct Snapshot: Decodable {
         guard version == 1, let updatedAt, parseDate(updatedAt) != nil,
               let usage, let quota, usage.updatedAt == updatedAt, quota.updatedAt == updatedAt,
               usage.agents.count == Agent.allCases.count,
-              quota.agents.count == quotaAgents.count,
               Set(usage.agents.map(\.id)) == Set(Agent.allCases),
-              Set(quota.agents.map(\.id)) == quotaAgents,
+              quotaAgents.isSubset(of: Set(quota.agents.map(\.id))),
+              Set(quota.agents.map(\.id)).count == quota.agents.count,
               usage.days.count == 7, usage.days.last?.day == usage.day,
               Set(usage.days.map(\.day)).count == 7 else { return false }
         return usage.days.allSatisfy { row in
@@ -193,7 +201,7 @@ private struct Snapshot: Decodable {
             guard let tokens = row.tokens, let input = row.input, let cached = row.cached else { return false }
             return cached >= 0 && cached <= input && input <= tokens
         } && quota.agents.allSatisfy { row in
-            row.stale != true && !row.windows.isEmpty && row.windows.count <= 2 &&
+            row.stale != true && !row.windows.isEmpty && row.windows.count <= (row.id == .antigravity ? 24 : 2) &&
                 Set(row.windows.map(\.label)).count == row.windows.count && row.windows.allSatisfy { window in
                     window.label.utf16.count <= 120 && window.percent.isFinite &&
                         (0...1).contains(window.percent) && (window.resetsAt == nil || parseDate(window.resetsAt) != nil)

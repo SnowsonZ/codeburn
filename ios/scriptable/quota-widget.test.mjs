@@ -123,7 +123,7 @@ test('Antigravity groups recognize the same full period suffixes as Mac', () => 
   const source = script.slice(script.indexOf('function gravityRows('), script.indexOf('function bar('))
   const gravityRows = runInNewContext(source + '; gravityRows')
   const week = { label: 'Gemini · Plan window · weekly', percent: 0.8 }
-  const short = { label: 'Gemini · Plan window · 5-hour', percent: 0.3 }
+  const short = { label: 'Gemini · Plan window · 5h', percent: 0.3 }
   const standalone = { label: 'Claude · Custom period', percent: 0.2 }
   const rows = gravityRows({ id: 'antigravity', windows: [week, standalone, short] })
   assert.equal(rows.length, 3)
@@ -239,6 +239,22 @@ function fixture(updatedAt, total = 1) {
   }
 }
 
+test('accepts a complete official AGY quota or a fresh snapshot with only the required providers', () => {
+  const accepts = runInNewContext(functions + '; isCompleteSnapshot', { agentIds, quotaAgentIds })
+  const without = fixture(newStamp)
+  const agy = { id: 'antigravity', windows: [
+    { label: 'Gemini · Five Hour · 5h', percent: 0, resetsAt: null },
+    { label: 'Gemini · Weekly · weekly', percent: 0.25, resetsAt: newerStamp },
+    { label: 'Claude and GPT · Weekly · weekly', percent: 1, resetsAt: null },
+  ] }
+  const withAgy = structuredClone(without)
+  withAgy.quota.agents.push(agy)
+  assert(accepts(withAgy))
+  assert(accepts(without))
+  assert(!accepts({ ...withAgy, quota: { ...withAgy.quota, agents: [without.quota.agents[0], agy, agy] } }))
+})
+
+
 function client(settings, diskFiles = new Map()) {
   const pending = []
   const disk = {
@@ -269,9 +285,6 @@ const ok = body => ({ code: 200, body })
 test('coherent shared widgets reject legacy and partial generations and retain last-known whole generation', async () => {
   const c = client(settings)
   assert(c.api.isCompleteSnapshot(fixture(oldStamp, 0)))
-  const oldContract = fixture(oldStamp)
-  oldContract.quota.agents.push({ ...oldContract.quota.agents[0], id: "antigravity" })
-  assert.equal(c.api.isCompleteSnapshot(oldContract), false)
   assert.equal(c.api.isCompleteSnapshot({ ...fixture(oldStamp), updatedAt: undefined }), false)
   const missing = fixture(newStamp)
   missing.usage.agents[1].cached = null

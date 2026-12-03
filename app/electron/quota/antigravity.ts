@@ -19,7 +19,6 @@ import http from 'node:http'
 import https from 'node:https'
 import { promisify } from 'node:util'
 
-import { createAntigravityCliReader } from './antigravity-cli'
 import { sanitizeError } from './security'
 import type { QuotaProvider, QuotaWindow } from './types'
 
@@ -316,28 +315,5 @@ export async function fetchAntigravityQuota(deps: Partial<AntigravityDeps> = {})
     if (resolved.signal?.aborted) return empty('transientFailure')
     console.warn(`Antigravity quota unavailable: ${sanitizeError(error)}`)
     return empty('transientFailure')
-  }
-}
-
-const readOfficialCli = createAntigravityCliReader()
-
-/** Probe the local servers first, then start a new official CLI read if needed. */
-export async function fetchAntigravityQuotaWithCli(
-  { cli = readOfficialCli, joinCurrentCliRead = false, ...deps }: Partial<AntigravityDeps> & {
-    cli?: typeof readOfficialCli; joinCurrentCliRead?: boolean
-  } = {},
-): Promise<QuotaProvider> {
-  const direct = await fetchAntigravityQuota(deps)
-  if (direct.connection === 'connected' || deps.signal?.aborted) return direct
-  const windows = await cli(deps.signal, joinCurrentCliRead)
-  if (windows === null || deps.signal?.aborted) return empty('transientFailure')
-  if (!windows.length) return direct
-  const details = [...windows].sort((a, b) => b.percent - a.percent)
-  return {
-    ...empty('connected'),
-    source: 'antigravity-cli',
-    primary: details[0]!,
-    details,
-    footerLines: ['Source: Antigravity CLI /usage'],
   }
 }
