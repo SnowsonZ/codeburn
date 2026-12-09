@@ -22,9 +22,16 @@ it('does not ship a native, desktop-private or repository CLI Antigravity quota 
     expect(source(path), path).not.toMatch(/AntigravitySubscriptionService|GetUserStatus|bootstrapAntigravity|refreshAntigravity|lastAntigravityRefresh/)
   }
   expect(source('src/quota/index.ts')).not.toMatch(/antigravity/i)
-  expect(source('mac/Sources/CodeBurnMenubar/Data/CapacityDockPreferences.swift')).toContain('filter { $0 != .antigravity }')
   expect(source('app/electron/quota/antigravity-cli.ts')).toContain("const USAGE_ARGS = ['usage', '--json']")
   expect(source('app/electron/main.ts')).toContain('pollAntigravity: fetchAntigravityCliQuota')
+})
+
+it('excludes both Antigravity and Gemini from the native quota dock', () => {
+  const preferences = source('mac/Sources/CodeBurnMenubar/Data/CapacityDockPreferences.swift')
+  const predicate = preferences.match(/^\s*static let supportedProviders\s*=\s*CapacityDockProvider\.allCases\.filter\s*\{([^}]+)\}/m)?.[1]?.trim()
+  expect(predicate).toBeTruthy()
+  const exclusions = predicate!.split('&&').map(clause => clause.trim().match(/^\$0\s*!=\s*\.([A-Za-z][A-Za-z0-9]*)$/)?.[1])
+  expect(exclusions.sort()).toEqual(['antigravity', 'gemini'])
 })
 
 it('retains local history without shell/process or network fallback', () => {
