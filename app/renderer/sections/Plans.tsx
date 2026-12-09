@@ -100,8 +100,11 @@ function isWaiting(quota: QuotaProvider): boolean {
 
 export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['provider'], QuotaKnown>, now: number): QuotaProvider[] {
   const out: QuotaProvider[] = []
+  // A cached or stale renderer payload must not resurrect a retired quota row.
+  known.delete('gemini')
   const seen = new Set<QuotaProvider['provider']>()
   for (const provider of raw) {
+    if (provider.provider === 'gemini') continue
     if (provider.provider === 'antigravity' && provider.source !== 'antigravity-cli') {
       known.delete('antigravity')
       continue
@@ -395,7 +398,7 @@ function QuotaContent({ quota, onReconnect }: { quota: QuotaProvider; onReconnec
     if (quota.connectable) {
       return <ConnectAffordance provider={quota.provider} connection="disconnected" onRefresh={onReconnect} message={quota.footerLines[0]} />
     }
-    // A genuinely terminal provider (a retired Gemini tier, no allowance) says
+    // A genuinely terminal provider (for example, one with no allowance) says
     // why; the generic line is the fallback. No action to offer.
     return <p className="quota-connection-note quota-terminal">{quota.footerLines[0] ?? t('plans.quota.unavailableGeneric')}</p>
   }

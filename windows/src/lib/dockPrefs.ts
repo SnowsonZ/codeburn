@@ -79,20 +79,33 @@ export const DEFAULT_DOCK_PREFS: DockPrefs = {
   claudeProfiles: 'combined',
 }
 
+function isGeminiQuotaId(value: unknown): boolean {
+  return typeof value === 'string' && value.toLowerCase() === 'gemini'
+}
+
 export function parseDockPrefs(raw: Record<string, unknown>): DockPrefs {
+  const providers = Array.isArray(raw.providers) ? raw.providers.filter((p): p is string => typeof p === 'string' && !isGeminiQuotaId(p)) : []
   const scale = typeof raw.scale === 'number' && Number.isFinite(raw.scale) ? raw.scale : DOCK_SCALE_MIN
   return {
     enabled: raw.enabled === true,
-    preferred: typeof raw.preferred === 'string' ? raw.preferred : null,
+    preferred: isGeminiQuotaId(raw.preferred) ? providers[0] ?? null : typeof raw.preferred === 'string' ? raw.preferred : null,
     scale: Math.min(DOCK_SCALE_MAX, Math.max(DOCK_SCALE_MIN, scale)),
     theme: raw.theme === 'glass' || raw.theme === 'acrylic' ? 'glass' : 'graphite',
     gaugeShape: raw.gaugeShape === 'squircle' ? 'squircle' : 'circle',
     detailTheme: raw.detailTheme === 'graphite' || raw.detailTheme === 'glass' ? raw.detailTheme : 'match',
-    providers: Array.isArray(raw.providers) ? raw.providers.filter((p): p is string => typeof p === 'string') : [],
+    providers,
     manualSelection: raw.manualSelection === true,
     keepExpanded: raw.keepExpanded === true,
     claudeProfiles: raw.claudeProfiles === 'separate' ? 'separate' : 'combined',
   }
+}
+
+/** Old windows may still write a retired quota choice through a saved pane. */
+export function normalizeDockPatch(patch: Partial<DockPrefs>): Partial<DockPrefs> {
+  const normalized = { ...patch }
+  if (normalized.providers) normalized.providers = normalized.providers.filter(id => !isGeminiQuotaId(id))
+  if (isGeminiQuotaId(normalized.preferred)) normalized.preferred = normalized.providers?.[0] ?? null
+  return normalized
 }
 
 export async function loadDockPrefs(): Promise<DockPrefs> {
@@ -113,11 +126,11 @@ let writeChain: Promise<DockPrefs> = Promise.resolve(DEFAULT_DOCK_PREFS)
 let pending: Partial<DockPrefs> | null = null
 
 export function writeDockPrefs(patch: Partial<DockPrefs>): Promise<DockPrefs> {
+  const queued = normalizeDockPatch(patch)
   if (pending) {
-    Object.assign(pending, patch)
+    Object.assign(pending, queued)
     return writeChain
   }
-  const queued: Partial<DockPrefs> = { ...patch }
   pending = queued
   writeChain = writeChain.then(async () => {
     pending = null

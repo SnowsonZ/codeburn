@@ -5,7 +5,7 @@ import type { MenubarPayload, ProviderName, QuotaProvider } from '../lib/types'
 
 export type Figure = { cost: number; estimated: boolean }
 export type Ranked = { name: string; cost: number; estimated: boolean }
-export type QuotaLine = { provider: string; plan: string | null; label: string; percent: number; resetsAt: string | null }
+export type QuotaLine = { provider: string; plan: string | null; label: string; percent: number; resetsAt: string | null; source?: QuotaProvider['source'] }
 
 /** Everything the status bar, its tooltip, the sidebar and Copy summary show.
  *  Small and plain so the last one is cached and painted at the next startup. */
@@ -20,6 +20,18 @@ export type Summary = {
   workspace: { label: string; today: Figure; week: Figure | null } | null
   quota: QuotaLine[]
   optimize: { findingCount: number; savingsUSD: number } | null
+}
+
+function canShowQuota(row: Pick<QuotaLine, 'provider' | 'source'>): boolean {
+  return row.provider !== 'gemini' && (row.provider !== 'antigravity' || row.source === 'antigravity-cli')
+}
+
+/** Old VS Code state is painted before any refresh. Drop private or unproven
+ *  quota rows without touching historical costs, models, projects or times. */
+export function hydrateCachedSummary(summary: Summary | null): Summary | null {
+  if (!summary) return null
+  const quota = summary.quota.filter(canShowQuota)
+  return quota.length === summary.quota.length ? summary : { ...summary, quota }
 }
 
 const USD: ActiveCurrency = { code: 'USD', symbol: '$', rate: 1 }
@@ -61,11 +73,14 @@ export function buildSummary(input: {
 export function quotaLines(quota: QuotaProvider[]): QuotaLine[] {
   const lines: QuotaLine[] = []
   for (const provider of quota) {
-    if (provider.connection !== 'connected' && provider.connection !== 'stale') continue
+    if (!canShowQuota(provider) || (provider.connection !== 'connected' && provider.connection !== 'stale')) continue
     const windows = [provider.primary, ...provider.details].filter((w): w is NonNullable<typeof w> => w !== null)
     const top = windows.reduce<typeof windows[number] | null>((best, w) => (best === null || w.percent > best.percent ? w : best), null)
     if (!top) continue
-    lines.push({ provider: provider.provider, plan: provider.planLabel, label: top.label, percent: top.percent, resetsAt: top.resetsAt })
+    lines.push({
+      provider: provider.provider, plan: provider.planLabel, label: top.label, percent: top.percent, resetsAt: top.resetsAt,
+      ...(provider.source ? { source: provider.source } : {}),
+    })
   }
   return lines
 }

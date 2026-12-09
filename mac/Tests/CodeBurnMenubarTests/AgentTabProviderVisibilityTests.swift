@@ -22,6 +22,17 @@ struct AgentTabProviderVisibilityTests {
         #expect(!keys.contains("claude"))
     }
 
+    @Test("historical zero-cost Gemini usage still opens the Gemini view")
+    func geminiHistoryRemainsVisibleWithoutQuota() {
+        let gemini = ProviderFilter.gemini
+        let active = ProviderDetail(id: "gemini", label: "Gemini", cost: 0, calls: 0, hasUsage: true)
+        let idle = ProviderDetail(id: "gemini", label: "Gemini", cost: 0, calls: 0, hasUsage: false)
+
+        #expect(gemini.displayLabel == "Gemini")
+        #expect(ProviderVisibility.activeKeys(providerDetails: [active], legacyProviders: [:]).contains(gemini.cliArg))
+        #expect(!ProviderVisibility.activeKeys(providerDetails: [idle], legacyProviders: [:]).contains(gemini.cliArg))
+    }
+
     @Test("legacy payloads show only providers with period spend")
     func legacyProviderCostFallback() {
         let keys = ProviderVisibility.activeKeys(

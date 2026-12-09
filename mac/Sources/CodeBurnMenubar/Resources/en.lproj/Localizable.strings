@@ -133,8 +133,6 @@
 "Run `codex login` in your terminal, then click Reconnect." = "Run `codex login` in your terminal, then click Reconnect.";
 "Kimi Code credentials need to be refreshed." = "Kimi Code credentials need to be refreshed.";
 "Run the Kimi CLI once to refresh your login, then click Reconnect." = "Run the Kimi CLI once to refresh your login, then click Reconnect.";
-"Gemini credentials need to be refreshed." = "Gemini credentials need to be refreshed.";
-"Run the Gemini CLI once to refresh your login, then click Reconnect." = "Run the Gemini CLI once to refresh your login, then click Reconnect.";
 "Copilot credentials need to be refreshed." = "Copilot credentials need to be refreshed.";
 "Sign in with the Copilot CLI, an editor plugin, or `gh auth login`, then click Reconnect." = "Sign in with the Copilot CLI, an editor plugin, or `gh auth login`, then click Reconnect.";
 "%@ credentials need to be refreshed." = "%@ credentials need to be refreshed.";
@@ -409,13 +407,6 @@
 "Parallel sessions" = "Parallel sessions";
 "Login idle. Run the Kimi CLI to refresh." = "Login idle. Run the Kimi CLI to refresh.";
 "as of %@" = "as of %@";
-"No Gemini credentials found" = "No Gemini credentials found";
-"Sign in with the Gemini CLI first. Then click Try Again." = "Sign in with the Gemini CLI first. Then click Try Again.";
-"Reading Gemini credentials..." = "Reading Gemini credentials...";
-"Gemini temporarily unreachable. Retrying." = "Gemini temporarily unreachable. Retrying.";
-"Refresh Gemini login" = "Refresh Gemini login";
-"Your Gemini login has expired. Run the Gemini CLI once to refresh it, then click Reconnect." = "Your Gemini login has expired. Run the Gemini CLI once to refresh it, then click Reconnect.";
-"Login idle. Run the Gemini CLI to refresh." = "Login idle. Run the Gemini CLI to refresh.";
 "Reading Copilot credentials..." = "Reading Copilot credentials...";
 "GitHub temporarily unreachable. Retrying." = "GitHub temporarily unreachable. Retrying.";
 "Refresh Copilot login" = "Refresh Copilot login";
@@ -450,7 +441,6 @@
 "Show %@ usage" = "Show %@ usage";
 "none running" = "none running";
 "Kimi Code" = "Kimi Code";
-"Gemini" = "Gemini";
 "Copilot" = "Copilot";
 "1 running" = "1 running";
 "%lld running" = "%lld running";
@@ -564,15 +554,6 @@
 "Sign in with the Kimi CLI first, then click Connect." = "Sign in with the Kimi CLI first, then click Connect.";
 "Disconnect Kimi Code?" = "Disconnect Kimi Code?";
 "CodeBurn will stop tracking Kimi Code quota. Your ~/.kimi-code credentials are untouched. The Kimi CLI keeps working." = "CodeBurn will stop tracking Kimi Code quota. Your ~/.kimi-code credentials are untouched. The Kimi CLI keeps working.";
-"Gemini live-quota tracking reads `~/.gemini/oauth_creds.json` read-only. Nothing is copied or stored, and tokens stay in memory. If the connection shows as expired, run the Gemini CLI once to refresh your login, then click Reconnect." = "Gemini live-quota tracking reads `~/.gemini/oauth_creds.json` read-only. Nothing is copied or stored, and tokens stay in memory. If the connection shows as expired, run the Gemini CLI once to refresh your login, then click Reconnect.";
-"Couldn't load Gemini quota" = "Couldn't load Gemini quota";
-"Live quota tracked from Google Code Assist." = "Live quota tracked from Google Code Assist.";
-"Gemini rate-limited; auto-retrying." = "Gemini rate-limited; auto-retrying.";
-"Reading ~/.gemini credentials." = "Reading ~/.gemini credentials.";
-"Tap Load Quota to fetch live usage from Google Code Assist." = "Tap Load Quota to fetch live usage from Google Code Assist.";
-"Sign in with the Gemini CLI first, then click Connect." = "Sign in with the Gemini CLI first, then click Connect.";
-"Disconnect Gemini?" = "Disconnect Gemini?";
-"CodeBurn will stop tracking Gemini quota. Your ~/.gemini credentials are untouched. The Gemini CLI keeps working." = "CodeBurn will stop tracking Gemini quota. Your ~/.gemini credentials are untouched. The Gemini CLI keeps working.";
 "Copilot live-quota tracking reads a GitHub token that is already on this Mac, read-only. Nothing is copied or stored. CodeBurn looks at the editor plugin files in `~/.config/github-copilot`, the Copilot CLI's `~/.copilot` files, the COPILOT_GITHUB_TOKEN, GH_TOKEN and GITHUB_TOKEN variables, `gh auth token`, and finally a token you paste below. Usage tracking works without any of this; only the live quota bars need a token. Every one of those carries the GitHub host it belongs to — the plugin files are keyed by host, the variables are read with GH_HOST, the `gh` login with the host in gh's own hosts.yml, and a pasted token with the host you type beside it — and a credential for a GitHub Enterprise Cloud host is queried on that tenant's own API (api.<tenant>.ghe.com), never sent to api.github.com." = "Copilot live-quota tracking reads a GitHub token that is already on this Mac, read-only. Nothing is copied or stored. CodeBurn looks at the editor plugin files in `~/.config/github-copilot`, the Copilot CLI's `~/.copilot` files, the COPILOT_GITHUB_TOKEN, GH_TOKEN and GITHUB_TOKEN variables, `gh auth token`, and finally a token you paste below. Usage tracking works without any of this; only the live quota bars need a token. Every one of those carries the GitHub host it belongs to — the plugin files are keyed by host, the variables are read with GH_HOST, the `gh` login with the host in gh's own hosts.yml, and a pasted token with the host you type beside it — and a credential for a GitHub Enterprise Cloud host is queried on that tenant's own API (api.<tenant>.ghe.com), never sent to api.github.com.";
 "GitHub token" = "GitHub token";
 "GitHub host" = "GitHub host";

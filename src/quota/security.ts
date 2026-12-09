@@ -121,7 +121,7 @@ export function sanitizeError(error: unknown): string {
     .replace(/sk-ant-[A-Za-z0-9_-]+/gi, '[REDACTED]')
     .replace(/sk-[A-Za-z0-9_-]+/gi, '[REDACTED]')
     // Google (ya29.) and GitHub (gho_/ghu_/ghp_) OAuth token shapes used by
-    // the Gemini/Copilot quota providers.
+    // the Copilot quota provider.
     .replace(/ya29\.[A-Za-z0-9._-]+/g, '[REDACTED]')
     .replace(/gh[opusr]_[A-Za-z0-9_]+/g, '[REDACTED]')
     .replace(/eyJ[A-Za-z0-9._-]+/g, '[REDACTED]')

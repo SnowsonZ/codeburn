@@ -646,7 +646,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
     fileprivate var lastSubscriptionRefreshAt: Date?
     fileprivate var lastCodexRefreshAt: Date?
     fileprivate var lastKimiRefreshAt: Date?
-    fileprivate var lastGeminiRefreshAt: Date?
     fileprivate var lastCopilotRefreshAt: Date?
     fileprivate var lastCapacityDockProviderRefreshAt: Date?
     private var claudeQuotaFailureCount = 0
@@ -796,7 +795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         if let task = codexQuotaRefreshTask {
             return await task.value
         }
-        // Kimi Code, Gemini, and Copilot ride the same tick,
+        // Kimi Code and Copilot ride the same tick,
         // each with its own cadence anchor: when Codex is not connected its
         // refresh returns false
         // immediately, so lastCodexRefreshAt never advances — anchoring them
@@ -809,25 +808,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             return Date().timeIntervalSince(lastKimiRefreshAt ?? .distantPast) >= TimeInterval(cadence.rawValue)
         }()
         if kimiDue { lastKimiRefreshAt = Date() }
-        let geminiDue: Bool = {
-            let cadence = SubscriptionRefreshCadence.current
-            guard cadence != .manual else { return false }
-            return Date().timeIntervalSince(lastGeminiRefreshAt ?? .distantPast) >= TimeInterval(cadence.rawValue)
-        }()
-        if geminiDue { lastGeminiRefreshAt = Date() }
         let copilotDue: Bool = {
             let cadence = SubscriptionRefreshCadence.current
             guard cadence != .manual else { return false }
             return Date().timeIntervalSince(lastCopilotRefreshAt ?? .distantPast) >= TimeInterval(cadence.rawValue)
         }()
         if copilotDue { lastCopilotRefreshAt = Date() }
-        let task = Task { [store, kimiDue, geminiDue, copilotDue] in
+        let task = Task { [store, kimiDue, copilotDue] in
             async let codex = store.refreshCodexReportingSuccess()
             if kimiDue {
                 _ = await store.refreshKimiReportingSuccess()
-            }
-            if geminiDue {
-                _ = await store.refreshGeminiReportingSuccess()
             }
             if copilotDue {
                 _ = await store.refreshCopilotReportingSuccess()
@@ -1070,7 +1060,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         lastSubscriptionRefreshAt = nil
         lastCodexRefreshAt = nil
         lastKimiRefreshAt = nil
-        lastGeminiRefreshAt = nil
         lastCopilotRefreshAt = nil
         lastCapacityDockProviderRefreshAt = nil
         claudeQuotaFailureCount = 0
@@ -1115,8 +1104,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             _ = self.store.codexLoadState
             _ = self.store.kimiUsage
             _ = self.store.kimiLoadState
-            _ = self.store.geminiUsage
-            _ = self.store.geminiLoadState
             _ = self.store.copilotUsage
             _ = self.store.copilotLoadState
             _ = self.store.capacityDockProviderSummaries

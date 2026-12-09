@@ -358,15 +358,20 @@ export function normalizeScale(value: unknown): number {
   return Number((DOCK_SCALE_MIN + steps * DOCK_SCALE_STEP).toFixed(2))
 }
 
+function isGeminiQuotaId(value: unknown): boolean {
+  return typeof value === 'string' && value.toLowerCase() === 'gemini'
+}
+
 export function parseTrayDockPrefs(raw: Record<string, unknown>): TrayDockPrefs {
+  const providers = Array.isArray(raw.providers) ? raw.providers.filter((id): id is string => typeof id === 'string' && !isGeminiQuotaId(id)) : []
   return {
     enabled: raw.enabled === true,
-    preferred: typeof raw.preferred === 'string' ? raw.preferred : null,
+    preferred: isGeminiQuotaId(raw.preferred) ? providers[0] ?? null : typeof raw.preferred === 'string' ? raw.preferred : null,
     scale: normalizeScale(raw.scale),
     // `acrylic` is the spelling the setting had before the appearance was renamed Glass.
     theme: raw.theme === 'glass' || raw.theme === 'acrylic' ? 'glass' : 'graphite',
     gaugeShape: oneOf(raw.gaugeShape, DOCK_GAUGE_SHAPES, DEFAULT_TRAY_DOCK_PREFS.gaugeShape),
-    providers: Array.isArray(raw.providers) ? raw.providers.filter((id): id is string => typeof id === 'string') : [],
+    providers,
     manualSelection: raw.manualSelection === true,
     claudeProfiles: oneOf(raw.claudeProfiles, ['combined', 'separate'], DEFAULT_TRAY_DOCK_PREFS.claudeProfiles),
   }
@@ -415,17 +420,19 @@ export function sanitizeDockPatch(patch: unknown): Record<string, unknown> {
   if ('claudeProfiles' in patch) {
     out.claudeProfiles = oneOf(patch.claudeProfiles, ['combined', 'separate'], DEFAULT_TRAY_DOCK_PREFS.claudeProfiles)
   }
+  const providers = Array.isArray(patch.providers)
+    ? patch.providers.filter((id): id is string => typeof id === 'string' && !isGeminiQuotaId(id) && PROVIDER_ID.test(id))
+    : []
   if ('preferred' in patch) {
-    out.preferred = typeof patch.preferred === 'string' && PROVIDER_ID.test(patch.preferred) ? patch.preferred : null
+    out.preferred = isGeminiQuotaId(patch.preferred)
+      ? providers[0] ?? null
+      : typeof patch.preferred === 'string' && PROVIDER_ID.test(patch.preferred) ? patch.preferred : null
     // Picking who the rail rests on is the user taking the set over, same as editing the
     // switches. Until this latches, the tray app's auto-seed rewrites that choice whenever
     // the connected list changes.
     if (out.preferred !== null) out.manualSelection = true
   }
   if ('providers' in patch) {
-    const providers = Array.isArray(patch.providers)
-      ? patch.providers.filter((id): id is string => typeof id === 'string' && PROVIDER_ID.test(id))
-      : []
     out.providers = providers
     // Editing the set by hand is what stops the tray app auto-seeding it from whatever is
     // connected, exactly as its own settings window latches it.

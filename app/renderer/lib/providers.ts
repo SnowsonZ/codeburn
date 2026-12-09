@@ -27,18 +27,17 @@ export const PROVIDER_OWNERS: Record<ProviderName, string> = {
   grokbot: 'Cursor',
 }
 
-const ALL_PROVIDERS = Object.keys(PROVIDER_NAMES) as ProviderName[]
 const DISABLED_KEY = 'codeburn.quotaDisabled'
 
 /** Display order for quota rows (matches the electron poll order). */
-export const QUOTA_PROVIDERS = Object.keys(PROVIDER_NAMES) as ProviderName[]
+export const QUOTA_PROVIDERS = (Object.keys(PROVIDER_NAMES) as ProviderName[]).filter(provider => provider !== 'gemini')
 
 export function readDisabledProviders(): ProviderName[] {
   try {
     const raw = globalThis.localStorage?.getItem(DISABLED_KEY)
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed.filter((p): p is ProviderName => typeof p === 'string' && ALL_PROVIDERS.includes(p as ProviderName)) : []
+    return Array.isArray(parsed) ? parsed.filter((p): p is ProviderName => typeof p === 'string' && QUOTA_PROVIDERS.some(provider => provider === p)) : []
   } catch {
     return []
   }

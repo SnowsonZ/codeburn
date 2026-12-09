@@ -6,8 +6,7 @@ import { delimiter, join, resolve } from 'node:path'
 import { decodeClaudeUsage, fetchClaudeQuota, planLabel } from '../src/quota/claude.js'
 import { decodeCodexUsage, fetchCodexQuota } from '../src/quota/codex.js'
 import { decodeCopilotUsage, fetchCopilotQuota } from '../src/quota/copilot.js'
-import { decodeGeminiUsage, fetchGeminiQuota } from '../src/quota/gemini.js'
-import { collectQuota, renderQuotaTable } from '../src/quota/index.js'
+import { availableReaders, collectQuota, renderQuotaTable } from '../src/quota/index.js'
 import { decodeKimiUsage, fetchKimiQuota } from '../src/quota/kimi.js'
 import { discoverClaudeConfigSources } from '../src/providers/claude.js'
 import type { QuotaProvider } from '../src/quota/types.js'
@@ -164,55 +163,6 @@ describe('Copilot quota', () => {
   })
 })
 
-describe('Gemini quota', () => {
-  it('decodes per-model buckets into used windows ordered by pressure', () => {
-    const quota = decodeGeminiUsage({
-      buckets: [
-        { modelId: 'gemini-2.5-flash', remainingFraction: 0.9 },
-        { modelId: 'gemini-2.5-pro', remainingFraction: 0.25, resetTime: '2026-09-02T00:00:00Z' },
-      ],
-    })
-    expect(quota.details.map(row => row.label)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash'])
-    expect(quota.primary?.percent).toBeCloseTo(0.75, 6)
-    expect(quota.primary?.resetsAt).toBe('2026-09-02T00:00:00.000Z')
-  })
-
-  it('reports disconnected without the CLI oauth credential', async () => {
-    const result = await fetchGeminiQuota({ fetch: neverFetch as unknown as typeof fetch, readFile: noFile })
-    expect(result.quota.connection).toBe('disconnected')
-  })
-
-  describe('after a rejected credential', () => {
-    const now = () => 1_760_000_000_000
-    const stored = (expiry_date?: number) => JSON.stringify({ access_token: 'unchanged', refresh_token: 'r', expiry_date })
-    const rejectedWith = async (expiry: number | undefined, client: string) => {
-      vi.stubEnv('GEMINI_OAUTH_CLIENT_ID', client)
-      vi.stubEnv('GEMINI_OAUTH_CLIENT_SECRET', client)
-      try {
-        const fetchMock = vi.fn(async () => new Response('{}', { status: 401 }))
-        return (await fetchGeminiQuota({ fetch: fetchMock as unknown as typeof fetch, readFile: (async () => stored(expiry)) as never, now })).quota
-      } finally {
-        vi.unstubAllEnvs()
-      }
-    }
-    const EXPIRED = ['Gemini CLI login expired. Run Gemini CLI once, then refresh.']
-
-    it('reports a rejected login nothing can refresh as terminal, whatever the stored expiry says', async () => {
-      for (const expiry of [now() - 3_600_000, undefined, now() + 3_600_000]) {
-        const quota = await rejectedWith(expiry, '')
-        expect(quota.connection).toBe('terminalFailure')
-        expect(quota.footerLines).toEqual(EXPIRED)
-      }
-    })
-
-    it('keeps a transient failure when a refresher is configured', async () => {
-      const quota = await rejectedWith(now() + 3_600_000, 'client')
-      expect(quota.connection).toBe('transientFailure')
-      expect(quota.footerLines).toEqual([])
-    })
-  })
-})
-
 describe('Kimi quota', () => {
   it('decodes the weekly envelope plus the rate-limit windows', () => {
     const quota = decodeKimiUsage({
@@ -308,12 +258,31 @@ describe('quota command envelope', () => {
     expect(report.providers.map(row => row.id)).toEqual(['zai', 'zcode'])
   })
 
+  it('cannot reactivate Gemini Code Assist through an old reader or settings', async () => {
+    const retiredReader = vi.fn(async (): Promise<QuotaProvider> => {
+      throw new Error('retired reader must not open legacy credentials')
+    })
+    const codex: QuotaProvider = {
+      provider: 'codex', connection: 'connected', primary: { label: 'Weekly', percent: 0.25, resetsAt: null },
+      details: [], planLabel: 'Plus', footerLines: [],
+    }
+    expect(availableReaders(() => false).some(entry => entry.id === 'gemini')).toBe(false)
+    const report = await collectQuota({
+      readers: [
+        { id: 'gemini', name: 'Gemini', read: retiredReader },
+        { id: 'codex', name: 'Codex', read: async () => codex },
+      ],
+    })
+    expect(retiredReader).not.toHaveBeenCalled()
+    expect(report.providers).toEqual([{ id: 'codex', name: 'Codex', available: true, plan: 'Plus', windows: [{ label: 'Weekly', usedPct: 25 }] }])
+  })
+
   it('gives up on a provider that outlives its timeout', async () => {
     const report = await collectQuota({
       timeoutMs: 5,
-      readers: [{ id: 'gemini', name: 'Gemini', read: () => new Promise<QuotaProvider>(() => {}) }],
+      readers: [{ id: 'copilot', name: 'GitHub Copilot', read: () => new Promise<QuotaProvider>(() => {}) }],
     })
-    expect(report.providers).toEqual([{ id: 'gemini', name: 'Gemini', available: false, windows: [], error: 'Timed out.' }])
+    expect(report.providers).toEqual([{ id: 'copilot', name: 'GitHub Copilot', available: false, windows: [], error: 'Timed out.' }])
   })
 })
 

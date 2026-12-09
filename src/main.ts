@@ -3471,7 +3471,10 @@ program
 
 program
   .command('quota')
-  .description('Live provider capacity: quota windows for each signed-in coding tool on this machine')
+  .description('Live provider capacity from supported readers on this machine')
+  // Windows passes this capability marker unconditionally. Older builds must
+  // reject it before their quota action can run; there is no legacy retry.
+  .option('--require-no-gemini-code-assist', 'Require a CLI that does not query private Gemini Code Assist quota')
   .option('--format <format>', 'Output format: table, json', 'table')
   .option('--claude-profiles', 'Read each Claude config directory\'s own quota (windows-dock separate mode); without it the payload lists profiles without reading them')
   .option('--no-color', 'Disable ANSI colors')

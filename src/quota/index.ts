@@ -19,7 +19,6 @@ import { fetchCommandCodeQuota } from './commandcode.js'
 import { fetchCopilotQuota } from './copilot.js'
 import { fetchCursorQuota } from './cursor.js'
 import { fetchDevinQuota } from './devin.js'
-import { fetchGeminiQuota } from './gemini.js'
 import { fetchGrokQuota } from './grok.js'
 import { fetchGrokbotQuota, grokbotInstalled } from './grokbot.js'
 import { fetchKimiQuota } from './kimi.js'
@@ -81,7 +80,6 @@ const READERS: { id: ProviderName; name: string; read: ProviderReader }[] = [
   // No keychain for Codex: it would prefer the menubar's read-only cached token
   // over `~/.codex/auth.json`, which this process may refresh and write back.
   { id: 'codex', name: 'Codex', read: async signal => (await fetchCodexQuota({ signal })).quota },
-  { id: 'gemini', name: 'Gemini', read: async signal => (await fetchGeminiQuota({ signal })).quota },
   { id: 'copilot', name: 'GitHub Copilot', read: async signal => (await fetchCopilotQuota({ signal })).quota },
   { id: 'kimi', name: 'Kimi', read: async signal => (await fetchKimiQuota({ signal })).quota },
   { id: 'cursor', name: 'Cursor', read: async signal => (await fetchCursorQuota({ signal, allowKeychain: true })).quota },
@@ -224,7 +222,8 @@ export async function collectQuota(options: {
   /** Overridable so tests can answer today totals without a parse. */
   claudeToday?: (sources: ClaudeConfigSource[]) => Promise<Map<string, ClaudeProfileToday>>
 } = {}): Promise<QuotaReport> {
-  const readers = options.readers ?? availableReaders()
+  // No capability, saved setting or caller-supplied reader may revive private Code Assist quota.
+  const readers = (options.readers ?? availableReaders()).filter(entry => entry.id !== 'gemini')
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const detail = options.claudeProfileDetail ?? 'list'
   // Profiles exist only when two or more config directories are really on disk; a missing

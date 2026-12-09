@@ -46,7 +46,7 @@ struct ProviderConnectionCatalogTests {
             .filter(\.hasLiveCodeBurnQuotaAdapter)
             .map(\.id)
             .sorted()
-        #expect(live == ["claude", "clinepass", "codex", "commandcode", "copilot", "cursor", "devin", "gemini", "grok", "grokbot", "kimi", "zai", "zcode"])
+        #expect(live == ["claude", "clinepass", "codex", "commandcode", "copilot", "cursor", "devin", "grok", "grokbot", "kimi", "zai", "zcode"])
     }
 
 }

@@ -126,8 +126,6 @@
 "Run `codex login` in your terminal, then click Reconnect." = "터미널에서 `codex login`을 실행한 다음 “재연결”을 클릭하세요.";
 "Kimi Code credentials need to be refreshed." = "Kimi Code 자격 증명을 갱신해야 합니다.";
 "Run the Kimi CLI once to refresh your login, then click Reconnect." = "Kimi CLI를 한 번 실행해 로그인을 갱신한 다음 “재연결”을 클릭하세요.";
-"Gemini credentials need to be refreshed." = "Gemini 자격 증명을 갱신해야 합니다.";
-"Run the Gemini CLI once to refresh your login, then click Reconnect." = "Gemini CLI를 한 번 실행해 로그인을 갱신한 다음 “재연결”을 클릭하세요.";
 "Copilot credentials need to be refreshed." = "Copilot 자격 증명을 갱신해야 합니다.";
 "Sign in with the Copilot CLI, an editor plugin, or `gh auth login`, then click Reconnect." = "Copilot CLI, 에디터 플러그인 또는 `gh auth login`으로 로그인한 다음 “재연결”을 클릭하세요.";
 "%@ credentials need to be refreshed." = "%@ 자격 증명을 갱신해야 합니다.";
@@ -402,13 +400,6 @@
 "Parallel sessions" = "동시 세션";
 "Login idle. Run the Kimi CLI to refresh." = "로그인이 대기 중입니다. Kimi CLI를 실행해 갱신하세요.";
 "as of %@" = "%@ 기준";
-"No Gemini credentials found" = "Gemini 자격 증명을 찾을 수 없음";
-"Sign in with the Gemini CLI first. Then click Try Again." = "먼저 Gemini CLI로 로그인한 다음 “다시 시도”를 클릭하세요.";
-"Reading Gemini credentials..." = "Gemini 자격 증명 읽는 중...";
-"Gemini temporarily unreachable. Retrying." = "Gemini에 일시적으로 연결할 수 없습니다. 재시도 중입니다.";
-"Refresh Gemini login" = "Gemini 로그인 갱신";
-"Your Gemini login has expired. Run the Gemini CLI once to refresh it, then click Reconnect." = "Gemini 로그인이 만료되었습니다. Gemini CLI를 한 번 실행해 갱신한 다음 “재연결”을 클릭하세요.";
-"Login idle. Run the Gemini CLI to refresh." = "로그인이 대기 중입니다. Gemini CLI를 실행해 갱신하세요.";
 "Reading Copilot credentials..." = "Copilot 자격 증명 읽는 중...";
 "GitHub temporarily unreachable. Retrying." = "GitHub에 일시적으로 연결할 수 없습니다. 재시도 중입니다.";
 "Refresh Copilot login" = "Copilot 로그인 갱신";
@@ -443,7 +434,6 @@
 "Show %@ usage" = "%@ 사용량 표시";
 "none running" = "실행 중 없음";
 "Kimi Code" = "Kimi Code";
-"Gemini" = "Gemini";
 "Copilot" = "Copilot";
 "1 running" = "1개 실행 중";
 "%lld running" = "%lld개 실행 중";
@@ -557,15 +547,6 @@
 "Sign in with the Kimi CLI first, then click Connect." = "먼저 Kimi CLI로 로그인한 다음 “연결”을 클릭하세요.";
 "Disconnect Kimi Code?" = "Kimi Code 연결을 해제할까요?";
 "CodeBurn will stop tracking Kimi Code quota. Your ~/.kimi-code credentials are untouched. The Kimi CLI keeps working." = "CodeBurn이 Kimi Code 할당량 추적을 중단합니다. ~/.kimi-code 자격 증명은 그대로 유지되며 Kimi CLI는 계속 작동합니다.";
-"Gemini live-quota tracking reads `~/.gemini/oauth_creds.json` read-only. Nothing is copied or stored, and tokens stay in memory. If the connection shows as expired, run the Gemini CLI once to refresh your login, then click Reconnect." = "Gemini 실시간 할당량 추적은 `~/.gemini/oauth_creds.json`을 읽기 전용으로 읽으며, 아무것도 복사하거나 저장하지 않고 토큰은 메모리에만 유지됩니다. 연결이 만료된 것으로 표시되면 Gemini CLI를 한 번 실행해 로그인을 갱신한 다음 “재연결”을 클릭하세요.";
-"Couldn't load Gemini quota" = "Gemini 할당량을 불러올 수 없음";
-"Live quota tracked from Google Code Assist." = "Google Code Assist에서 실시간 할당량을 추적 중입니다.";
-"Gemini rate-limited; auto-retrying." = "Gemini가 요청을 제한했습니다. 자동으로 재시도합니다.";
-"Reading ~/.gemini credentials." = "~/.gemini 자격 증명을 읽는 중입니다.";
-"Tap Load Quota to fetch live usage from Google Code Assist." = "“할당량 불러오기”를 눌러 Google Code Assist에서 실시간 사용량을 가져오세요.";
-"Sign in with the Gemini CLI first, then click Connect." = "먼저 Gemini CLI로 로그인한 다음 “연결”을 클릭하세요.";
-"Disconnect Gemini?" = "Gemini 연결을 해제할까요?";
-"CodeBurn will stop tracking Gemini quota. Your ~/.gemini credentials are untouched. The Gemini CLI keeps working." = "CodeBurn이 Gemini 할당량 추적을 중단합니다. ~/.gemini 자격 증명은 그대로 유지되며 Gemini CLI는 계속 작동합니다.";
 "Copilot live-quota tracking reads a GitHub token that is already on this Mac, read-only. Nothing is copied or stored. CodeBurn looks at the editor plugin files in `~/.config/github-copilot`, the Copilot CLI's `~/.copilot` files, the COPILOT_GITHUB_TOKEN, GH_TOKEN and GITHUB_TOKEN variables, `gh auth token`, and finally a token you paste below. Usage tracking works without any of this; only the live quota bars need a token. Every one of those carries the GitHub host it belongs to — the plugin files are keyed by host, the variables are read with GH_HOST, the `gh` login with the host in gh's own hosts.yml, and a pasted token with the host you type beside it — and a credential for a GitHub Enterprise Cloud host is queried on that tenant's own API (api.<tenant>.ghe.com), never sent to api.github.com." = "Copilot 실시간 할당량 추적은 이 Mac에 이미 있는 GitHub 토큰을 읽기 전용으로 읽으며, 아무것도 복사하거나 저장하지 않습니다. CodeBurn은 `~/.config/github-copilot`의 에디터 플러그인 파일, Copilot CLI의 `~/.copilot` 파일, COPILOT_GITHUB_TOKEN·GH_TOKEN·GITHUB_TOKEN 변수, `gh auth token`, 마지막으로 아래에 붙여넣는 토큰 순으로 확인합니다. 이 중 어느 것이 없어도 사용량 추적은 작동하며, 토큰은 실시간 할당량 막대에만 필요합니다. 이들 각각은 소속된 GitHub 호스트 정보를 함께 가집니다 — 플러그인 파일은 호스트별로 구분되고, 환경 변수는 GH_HOST와 함께 읽히며, `gh` 로그인은 gh 자체 hosts.yml의 호스트를 따르고, 붙여넣은 토큰은 옆에 입력한 호스트를 따릅니다 — 그리고 GitHub Enterprise Cloud 호스트의 자격 증명은 해당 테넌트 고유의 API(api.<tenant>.ghe.com)로만 조회되며 api.github.com으로는 절대 전송되지 않습니다.";
 "GitHub token" = "GitHub 토큰";
 "GitHub host" = "GitHub 호스트";

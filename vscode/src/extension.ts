@@ -10,7 +10,7 @@ import { resolveSystemLocale, setCurrentLocale, t } from '../../app/renderer/i18
 import type { MenubarPayload, QuotaProvider } from '../../app/renderer/lib/types'
 import type { Boot } from '../../app/renderer/vscode/bridge'
 import type { HostMessage, WebviewMessage } from '../../app/renderer/vscode/channels'
-import { buildSummary, statusText, summaryText, tooltipMarkdown, type SidebarState, type Summary } from '../../app/renderer/vscode/summary'
+import { buildSummary, hydrateCachedSummary, statusText, summaryText, tooltipMarkdown, type SidebarState, type Summary } from '../../app/renderer/vscode/summary'
 import { call, createRouter, type EditorActions } from './host'
 import { chooseRuntime, hostProbe, nodeCandidates, probeNode, type Runtime } from './runtime'
 import { QUOTA_PROVIDERS, readSettings, refreshIntervalMs, webviewSeed, type Settings } from './settings'
@@ -83,7 +83,10 @@ class Controller {
     setCurrentLocale(resolveSystemLocale(vscode.env.language))
     this.settings = this.readSettings()
     this.scope = this.readScope()
-    this.summary = context.globalState.get<Summary>(SUMMARY_KEY) ?? null
+    const stored = context.globalState.get<Summary>(SUMMARY_KEY) ?? null
+    this.summary = hydrateCachedSummary(stored)
+    // Upgrade the persisted copy as well, even when the first refresh fails.
+    if (this.summary !== stored) void Promise.resolve(context.globalState.update(SUMMARY_KEY, this.summary)).catch(() => {})
     this.dashboardWorkspace = this.settings.workspaceOnly && this.scope.paths.length > 0
     this.status = vscode.window.createStatusBarItem('codeburn.status', vscode.StatusBarAlignment.Right, 100)
     this.status.name = 'CodeBurn'

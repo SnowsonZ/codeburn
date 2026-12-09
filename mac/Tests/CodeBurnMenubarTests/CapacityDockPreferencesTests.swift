@@ -85,11 +85,11 @@ struct CapacityDockPreferencesTests {
         #expect(docked.normalizedVerticalOffset == 0.36)
     }
 
-    @Test("the quota dock excludes the historical-usage-only provider")
+    @Test("the quota dock excludes historical-usage-only Gemini and Antigravity")
     func supportsCompleteProviderCatalog() {
-        #expect(CapacityDockPreferences.supportedProviders.count == 70)
+        #expect(CapacityDockPreferences.supportedProviders.count == 69)
         #expect(CapacityDockPreferences.supportedProviders.map(\.rawValue)
-            == ProviderConnectionCatalog.providers.map(\.id).filter { $0 != "antigravity" })
+            == ProviderConnectionCatalog.providers.map(\.id).filter { $0 != "antigravity" && $0 != "gemini" })
         #expect(CapacityDockProvider(rawValue: "openrouter")?.displayName == "OpenRouter")
         #expect(CapacityDockProvider(rawValue: "unknown") == nil)
     }
@@ -99,28 +99,32 @@ struct CapacityDockPreferencesTests {
         let (defaults, suiteName) = defaults()
         defer { TestDefaults.forget(suiteName) }
         defaults.set(
-            ["copilot", "unknown", "claude", "copilot", "gemini"],
+            ["copilot", "unknown", "claude", "copilot", "kimi"],
             forKey: CapacityDockPreferences.selectedProvidersKey
         )
         defaults.set("unknown", forKey: CapacityDockPreferences.preferredProviderKey)
 
         let snapshot = CapacityDockPreferences.load(defaults: defaults)
 
-        #expect(snapshot.selectedProviders == [.claude, .gemini, .copilot])
+        #expect(snapshot.selectedProviders == [.claude, .copilot, .kimiCode])
         #expect(snapshot.preferredProvider == .claude)
     }
 
-    @Test("stored Antigravity quota tiles cannot be restored")
+    @Test("stored Gemini and Antigravity quota tiles cannot be restored")
     func removesRetiredQuotaProviderOnLoad() {
         let (defaults, suiteName) = defaults()
         defer { TestDefaults.forget(suiteName) }
-        defaults.set(["antigravity", "codex"], forKey: CapacityDockPreferences.selectedProvidersKey)
-        defaults.set("antigravity", forKey: CapacityDockPreferences.preferredProviderKey)
+        defaults.set(["antigravity", "gemini", "codex"], forKey: CapacityDockPreferences.selectedProvidersKey)
+        defaults.set("gemini", forKey: CapacityDockPreferences.preferredProviderKey)
 
         let snapshot = CapacityDockPreferences.load(defaults: defaults)
 
         #expect(snapshot.selectedProviders == [.codex])
         #expect(snapshot.preferredProvider == .codex)
+        #expect(!CapacityDockProviderSelection.isDockEligible(.gemini, isConnected: true, hasSavedCredential: true))
+
+        CapacityDockPreferences.autoSeedFromConnected([.gemini, .codex], defaults: defaults)
+        #expect(defaults.stringArray(forKey: CapacityDockPreferences.selectedProvidersKey) == ["codex"])
     }
 
     @Test("an empty selection recovers to Codex")
@@ -142,10 +146,10 @@ struct CapacityDockPreferencesTests {
         CapacityDockPreferences.setSelectedProviders([.claude, .codex], defaults: defaults)
         CapacityDockPreferences.setPreferredProvider(.codex, defaults: defaults)
 
-        CapacityDockPreferences.setSelectedProviders([.gemini, .claude], defaults: defaults)
+        CapacityDockPreferences.setSelectedProviders([.copilot, .claude], defaults: defaults)
         let snapshot = CapacityDockPreferences.load(defaults: defaults)
 
-        #expect(snapshot.selectedProviders == [.claude, .gemini])
+        #expect(snapshot.selectedProviders == [.claude, .copilot])
         #expect(snapshot.preferredProvider == .claude)
     }
 
@@ -200,7 +204,7 @@ struct CapacityDockPreferencesTests {
         let devin = try #require(CapacityDockProvider(rawValue: "devin"))
         let commandcode = try #require(CapacityDockProvider(rawValue: "commandcode"))
         let cursor = try #require(CapacityDockProvider(rawValue: "cursor"))
-        let current: [CapacityDockProvider] = [.claude, .gemini, .copilot, devin, commandcode]
+        let current: [CapacityDockProvider] = [.claude, .copilot, devin, .kimiCode, commandcode]
         defaults.set(current.map(\.rawValue), forKey: CapacityDockPreferences.selectedProvidersKey)
         CapacityDockPreferences.setPreferredProvider(commandcode, defaults: defaults)
 
@@ -222,7 +226,7 @@ struct CapacityDockPreferencesTests {
         defer { TestDefaults.forget(suiteName) }
         CapacityDockPreferences.setSelectedProviders([.claude], defaults: defaults)
 
-        CapacityDockPreferences.autoSeedFromConnected([.codex, .gemini], defaults: defaults)
+        CapacityDockPreferences.autoSeedFromConnected([.codex, .copilot], defaults: defaults)
 
         #expect(CapacityDockPreferences.load(defaults: defaults).selectedProviders == [.claude])
     }

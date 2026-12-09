@@ -194,18 +194,18 @@ describe('Codex quota credential rotation', () => {
     expect(errors).toHaveBeenCalledTimes(1)
   })
 
-  it('sends the grant on its own timeout rather than the caller’s abort signal', async () => {
+  it('persists a grant on its own timeout without asking for usage after caller abort', async () => {
     await writeAuth(authDoc())
     const caller = new AbortController()
-    const signals: Array<AbortSignal | null | undefined> = []
+    const requests: Array<{ method?: string; signal?: AbortSignal | null }> = []
 
-    await fetchCodexQuota({
+    const result = await fetchCodexQuota({
       authPath,
       now: () => NOW,
       signal: caller.signal,
       fetch: (async (input: unknown, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : String(input)
-        signals.push(init?.signal)
+        requests.push({ method: init?.method, signal: init?.signal })
         if (url.includes('auth.openai.com')) {
           // A per-provider timeout firing here would cancel a rotation nothing can undo.
           caller.abort()
@@ -215,10 +215,14 @@ describe('Codex quota credential rotation', () => {
       }) as unknown as typeof fetch,
     })
 
-    // The grant request never carried the caller's signal, so aborting it did not reach it.
-    expect(signals[0]?.aborted).toBe(false)
-    // The usage request that follows does carry it, which is what the abort is for.
-    expect(signals[1]?.aborted).toBe(true)
+    // Abort happened during the grant, not while asking for quota. The grant
+    // finishes persisting the rotated credential, but the canceled caller
+    // stops before making any follow-up usage GET.
+    expect(caller.signal.aborted).toBe(true)
+    expect(requests.map(request => request.method)).toEqual(['POST'])
+    expect(requests[0]?.signal).not.toBe(caller.signal)
+    expect(requests[0]?.signal?.aborted).toBe(false)
+    expect(result.quota.connection).toBe('transientFailure')
     expect((await readAuth()).tokens.refresh_token).toBe(NEW_REFRESH)
   })
 

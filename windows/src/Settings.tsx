@@ -22,7 +22,6 @@ import { AboutPane } from './settings/AboutPane'
 const KNOWN_PROVIDERS: Array<{ id: string; name: string }> = [
   { id: 'claude', name: 'Claude' },
   { id: 'codex', name: 'Codex' },
-  { id: 'gemini', name: 'Gemini' },
   { id: 'copilot', name: 'GitHub Copilot' },
   { id: 'kimi', name: 'Kimi' },
   { id: 'cursor', name: 'Cursor' },

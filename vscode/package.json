@@ -260,7 +260,6 @@
             "enum": [
               "claude",
               "codex",
-              "gemini",
               "copilot",
               "antigravity",
               "kimi",
@@ -272,7 +271,6 @@
           "default": [
             "claude",
             "codex",
-            "gemini",
             "copilot",
             "antigravity",
             "kimi",
