@@ -1,3 +1,4 @@
+import type { ReportWindow } from './sharing/report-window.js'
 /// `matchedByFolderName`: a deleted folder joined to this repository by its name
 /// alone (see folderNameOriginKey), not by git data.
 export type ProjectCheckout = { id: string; cost: number; matchedByFolderName?: boolean }
@@ -205,6 +206,14 @@ export type LocalModelSavings = {
   byProvider: Array<{ name: string; calls: number; savingsUSD: number }>
 }
 
+export type ReportCoverage = 'available' | 'partial'
+export type DeviceAvailability = 'fresh' | 'cached' | 'partial' | 'unavailable'
+export type UsageReport = {
+  window: ReportWindow
+  coverage: ReportCoverage
+  providerDays: Array<{ date: string; provider: string; tokens: number; input: number; cached: number }>
+}
+
 export type DeviceSummary = {
   id: string
   name: string
@@ -218,6 +227,8 @@ export type DeviceSummary = {
   cacheCreateTokens: number
   cacheReadTokens: number
   totalTokens: number
+  availability?: DeviceAvailability
+  observedAt?: string
 }
 
 export type CombinedUsage = {
@@ -233,6 +244,7 @@ export type CombinedUsage = {
     totalTokens: number
     deviceCount: number
     reachableCount: number
+    includedCount?: number
   }
 }
 
@@ -544,6 +556,9 @@ export type MenubarPayload = {
   /// multiplies by `rate` and prefixes `symbol` at display time. USD =
   /// { code: 'USD', symbol: '$', rate: 1 }.
   currency: { code: string; symbol: string; rate: number }
+  usageReport?: UsageReport
+  /** Sanitary, same-window rollup; legacy `current`/`history` stay local. */
+  combinedReport?: MenubarPayload
   combined?: CombinedUsage
   /// Present only when status was requested with --combined-details. This is
   /// intentionally opt-in because it can be much larger than summary-only

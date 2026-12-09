@@ -8,13 +8,16 @@ private func copy(_ chinese: String, _ english: String) -> String {
 }
 
 private enum Agent: String, Decodable, CaseIterable {
-    case codex, zcode, antigravity
+    case codex, zcode, antigravity, other
+
+    static let legacyUsage: [Self] = [.codex, .zcode, .antigravity]
 
     var name: String {
         switch self {
         case .codex: "Codex"
         case .zcode: "ZCode"
         case .antigravity: "Antigravity"
+        case .other: copy("其他工具", "Other tools")
         }
     }
 
@@ -23,6 +26,7 @@ private enum Agent: String, Decodable, CaseIterable {
         case .codex: Color(rgb: 0x06b6d4)
         case .zcode: Color(rgb: 0x4387fb)
         case .antigravity: Color(rgb: 0xd946ef)
+        case .other: Color(rgb: 0xf59e0b)
         }
     }
 }
@@ -50,6 +54,15 @@ private struct UsageSnapshot: Decodable {
     let updatedAt: String
     let agents: [UsageAgent]
     let days: [UsageDay]
+
+    var version: Int? = nil
+    var scope: String? = nil
+    var provider: String? = nil
+    var coverage: String? = nil
+    var timeZone: String? = nil
+    var included: Int? = nil
+    var devices: Int? = nil
+    var reachable: Int? = nil
 
     var total: Int? { sum(agents.map(\.tokens)) }
 
@@ -172,24 +185,98 @@ private func modelQuotaRows(_ windows: [QuotaWindow]) -> [ModelQuotaRow] {
     return rows
 }
 
+private extension QuotaAgent {
+    var validAccountRow: Bool {
+        id != .other && stale != true && !windows.isEmpty && windows.count <= (id == .antigravity ? 24 : 2) &&
+            (id != .antigravity || source == "antigravity-cli") &&
+            Set(windows.map(\.label)).count == windows.count && windows.allSatisfy { window in
+                !window.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    window.label.utf16.count <= 120 && window.percent.isFinite &&
+                    (0...1).contains(window.percent) && (window.resetsAt == nil || parseDate(window.resetsAt) != nil)
+            }
+    }
+}
+
 private struct QuotaSnapshot: Decodable {
     let updatedAt: String
     let agents: [QuotaAgent]
+    let version: Int?
+    let scope: String?
+    static let required: Set<Agent> = [.codex, .zcode]
 
-    private enum CodingKeys: String, CodingKey { case updatedAt, agents }
+    private enum CodingKeys: String, CodingKey { case updatedAt, agents, version, scope }
+    private struct WireAgent: Decodable {
+        let id: Agent
+        let value: QuotaAgent?
+        private enum CodingKeys: String, CodingKey { case id }
+        init(from decoder: Decoder) throws {
+            let row = try decoder.container(keyedBy: CodingKeys.self)
+            id = try row.decode(Agent.self, forKey: .id)
+            value = try? QuotaAgent(from: decoder)
+        }
+    }
 
-    init(updatedAt: String, agents: [QuotaAgent]) {
+    init(updatedAt: String, agents: [QuotaAgent], version: Int? = nil, scope: String? = nil) {
         self.updatedAt = updatedAt
         self.agents = agents
+        self.version = version
+        self.scope = scope
     }
 
     init(from decoder: Decoder) throws {
         let data = try decoder.container(keyedBy: CodingKeys.self)
-        let stamp = try data.decode(String.self, forKey: .updatedAt)
-        let rows = try data.decode([QuotaAgent].self, forKey: .agents)
-        // Retain required quota and the committed historical usage when an
-        // older publisher supplied an unverified optional balance.
-        self.init(updatedAt: stamp, agents: rows.filter { $0.id != .antigravity || $0.source == "antigravity-cli" })
+        let rows = try data.decode([WireAgent].self, forKey: .agents)
+        let requiredRows = rows.filter { $0.id != .antigravity }
+        guard requiredRows.count == Self.required.count, Set(requiredRows.map(\.id)) == Self.required,
+              requiredRows.allSatisfy({ $0.value?.validAccountRow == true }) else {
+            throw DecodingError.dataCorruptedError(forKey: .agents, in: data, debugDescription: "Invalid required quota rows")
+        }
+        var agents = requiredRows.compactMap(\.value)
+        let optional = rows.filter { $0.id == .antigravity }
+        if optional.count == 1, let row = optional[0].value, row.validAccountRow {
+            agents.append(row)
+        }
+        self.init(updatedAt: try data.decode(String.self, forKey: .updatedAt), agents: agents,
+                  version: try data.decodeIfPresent(Int.self, forKey: .version),
+                  scope: try data.decodeIfPresent(String.self, forKey: .scope))
+    }
+
+    var validAccountRows: Bool {
+        parseDate(updatedAt) != nil && Set(agents.map(\.id)).count == agents.count &&
+            Self.required.isSubset(of: Set(agents.map(\.id))) && agents.allSatisfy(\.validAccountRow)
+    }
+
+    var validScopedBlock: Bool { version == 2 && scope == "account-local" && validAccountRows }
+}
+
+private extension UsageSnapshot {
+    var reportingCalendar: Calendar {
+        var calendar = civilCalendar
+        if let timeZone, let zone = TimeZone(identifier: timeZone) { calendar.timeZone = zone }
+        return calendar
+    }
+
+    func reportingDay(_ instant: Date) -> String {
+        let parts = reportingCalendar.dateComponents([.year, .month, .day], from: instant)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
+    var validScopedBlock: Bool {
+        guard version == 2, parseDate(updatedAt) != nil, let timeZone, TimeZone(identifier: timeZone) != nil,
+              scope == "local" || scope == "combined", coverage == "available" || coverage == "partial",
+              let provider, !provider.isEmpty, let included, let devices, let reachable, reachable > 0, reachable <= included, included <= devices,
+              agents.count == Agent.allCases.count, Set(agents.map(\.id)) == Set(Agent.allCases),
+              let end = parseDay(day), dayKey(end) == day, days.count == 7, days.last?.day == day,
+              let total, total == days.last?.tokens else { return false }
+        let validDays = days.enumerated().allSatisfy { index, row in
+            guard let date = civilCalendar.date(byAdding: .day, value: index - 6, to: end),
+                  let tokens = row.tokens else { return false }
+            return dayKey(date) == row.day && tokens >= 0
+        }
+        return validDays && agents.allSatisfy { row in
+            guard let tokens = row.tokens, let input = row.input, let cached = row.cached else { return false }
+            return cached >= 0 && cached <= input && input <= tokens
+        }
     }
 }
 
@@ -202,13 +289,11 @@ private struct Snapshot: Decodable {
     let quota: QuotaSnapshot?
 
     var isComplete: Bool {
-        let quotaAgents: Set<Agent> = [.codex, .zcode]
         guard version == 1, let updatedAt, parseDate(updatedAt) != nil,
               let usage, let quota, usage.updatedAt == updatedAt, quota.updatedAt == updatedAt,
-              usage.agents.count == Agent.allCases.count,
-              Set(usage.agents.map(\.id)) == Set(Agent.allCases),
-              quotaAgents.isSubset(of: Set(quota.agents.map(\.id))),
-              Set(quota.agents.map(\.id)).count == quota.agents.count,
+              usage.agents.count == Agent.legacyUsage.count,
+              Set(usage.agents.map(\.id)) == Set(Agent.legacyUsage),
+              quota.validAccountRows,
               usage.days.count == 7, usage.days.last?.day == usage.day,
               Set(usage.days.map(\.day)).count == 7 else { return false }
         return usage.days.allSatisfy { row in
@@ -217,12 +302,6 @@ private struct Snapshot: Decodable {
         } && usage.agents.allSatisfy { row in
             guard let tokens = row.tokens, let input = row.input, let cached = row.cached else { return false }
             return cached >= 0 && cached <= input && input <= tokens
-        } && quota.agents.allSatisfy { row in
-            row.stale != true && !row.windows.isEmpty && row.windows.count <= (row.id == .antigravity ? 24 : 2) &&
-                Set(row.windows.map(\.label)).count == row.windows.count && row.windows.allSatisfy { window in
-                    window.label.utf16.count <= 120 && window.percent.isFinite &&
-                        (0...1).contains(window.percent) && (window.resetsAt == nil || parseDate(window.resetsAt) != nil)
-                }
         }
     }
 
@@ -230,21 +309,37 @@ private struct Snapshot: Decodable {
         guard let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
-        return load(from: directory.appending(path: "CodeBurn Widgets/snapshot.json"))
+        return load(directory: directory.appending(path: "CodeBurn Widgets"))
+    }
+
+    static func load(directory: URL) -> Self? {
+        let legacy = load(from: directory.appending(path: "snapshot.json"))
+        let usage: UsageSnapshot? = loadBlock(directory.appending(path: "usage-v2.json"))
+        let quota: QuotaSnapshot? = loadBlock(directory.appending(path: "quota-v2.json"))
+        let currentUsage = usage.flatMap { $0.validScopedBlock ? $0 : nil }
+        let currentQuota = quota.flatMap { $0.validScopedBlock ? $0 : nil }
+        guard currentUsage != nil || currentQuota != nil else { return legacy }
+        // Each visual card reads its own source and time. A v1 usage fallback is
+        // still explicitly device-local, even while account quota has v2 data.
+        return .init(version: 2, updatedAt: nil, usage: currentUsage ?? legacy?.usage,
+                     quota: currentQuota ?? legacy?.quota)
+    }
+
+    private static func loadBlock<T: Decodable>(_ file: URL) -> T? {
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 32 * 1024,
+              let data = try? Data(contentsOf: file) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 
     static func load(from file: URL) -> Self? {
-        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 32 * 1024,
-              let data = try? Data(contentsOf: file),
-              let snapshot = try? JSONDecoder().decode(Self.self, from: data),
-              snapshot.isComplete else { return nil }
+        guard let snapshot: Self = loadBlock(file), snapshot.isComplete else { return nil }
         return snapshot
     }
 
     static func sample(now: Date) -> Self {
         let updated = now.ISO8601Format()
         let counts = [29_400_000, 12_800_000, 760_000]
-        let agents = zip(Agent.allCases, counts).map { id, tokens in
+        let agents = zip(Agent.legacyUsage, counts).map { id, tokens in
             UsageAgent(id: id, tokens: tokens, input: tokens - 1_000, cached: tokens * 9 / 10)
         }
         let days = [16_500_000, 37_900_000, 31_300_000, 48_000_000, 25_600_000, 34_800_000, 42_960_000]
@@ -426,7 +521,8 @@ private struct Entry: TimelineEntry {
     var finish: VinylFinish = .system
 
     var historicalUsageDay: String? {
-        guard let day = snapshot?.usage?.day, day != dayKey(date) else { return nil }
+        guard let usage = snapshot?.usage, usage.day != usage.reportingDay(date) else { return nil }
+        let day = usage.day
         return day
     }
 }
@@ -450,9 +546,9 @@ private struct SnapshotProvider: TimelineProvider {
         let entry = Entry(date: now, snapshot: snapshot, finish: finish)
         let windows = snapshot?.quota?.agents.flatMap(\.windows) ?? []
         let waitingForQuota = windows.contains { !$0.isActive(at: now) }
-        let waitingForUsage = snapshot == nil || entry.historicalUsageDay != nil
+        let waitingForUsage = snapshot?.usage == nil || entry.historicalUsageDay != nil
         let interval: TimeInterval = waitingForUsage || waitingForQuota ? 5 * 60 : 15 * 60
-        let midnight = civilCalendar.dateInterval(of: .day, for: now)?.end
+        let midnight = (snapshot?.usage?.reportingCalendar ?? civilCalendar).dateInterval(of: .day, for: now)?.end
         let reset = windows.compactMap { parseDate($0.resetsAt) }.filter { $0 > now }.min()
         let next = min(now.addingTimeInterval(interval), midnight ?? .distantFuture, reset ?? .distantFuture)
         var entries = [entry]
@@ -640,8 +736,18 @@ private struct WidgetCard: View {
     }
 
     private var refreshTime: some View {
-        let updated = parseDate(entry.snapshot?.updatedAt)
+        let updated = parseDate(card == .quota ? entry.snapshot?.quota?.updatedAt : usage?.updatedAt)
         return HStack(spacing: 4) {
+            if card == .quota {
+                Text(copy("本机账户", "This account"))
+            } else if let usage, usage.scope == "combined", let included = usage.included, let devices = usage.devices {
+                Text("\(included)/\(devices) " + copy("台", "devices"))
+                if usage.coverage == "partial" { Text(copy("不全", "Partial")) }
+                if let reachable = usage.reachable, reachable < included { Text(copy("含缓存", "Cached")) }
+            } else if let usage {
+                Text(usage.version == 2 ? copy("本机", "This device") : copy("本机旧版", "Legacy local"))
+            }
+            if card != .quota, let provider = usage?.provider, provider != "all" { Text(provider) }
             Text(copy("上次刷新", "Updated"))
             if let updated {
                 if civilCalendar.isDate(updated, inSameDayAs: entry.date) {

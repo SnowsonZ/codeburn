@@ -10,6 +10,8 @@ import { getSharingDir, loadPeers, savePeers } from './store.js'
 import { loadPricing } from '../models.js'
 import { buildMenubarPayloadForRange } from '../usage-aggregator.js'
 import { periodInfoFromQuery } from '../cli-date.js'
+import { buildExactUsage } from './exact-usage.js'
+import { parseReportQuery } from './report-window.js'
 
 function lanAddress(): string | null {
   for (const list of Object.values(networkInterfaces())) {
@@ -32,6 +34,7 @@ export async function runShareServer(opts: { port: number; pair: boolean; always
   const peers = new PeerStore(await loadPeers(dir))
 
   const getUsage = async (q: UsageQuery): Promise<unknown> => {
+    if (q.report !== undefined) return buildExactUsage(parseReportQuery(q.report))
     const periodInfo = periodInfoFromQuery(q, 'month')
     return sanitizeForSharing(await buildMenubarPayloadForRange(periodInfo, { provider: 'all', optimize: false }))
   }

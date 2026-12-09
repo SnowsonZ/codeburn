@@ -77,10 +77,15 @@ test('private endpoint projects only quota fields and fails closed without a usa
     const preserved = await legacyAgy.json()
     assert.deepEqual(preserved.quota.agents.map(row => row.id), quotaAgents)
     assert.deepEqual(preserved.usage.agents.map(row => row.id), agents)
-    for (const bad of [{ ...agy, id: 'codex' }, { ...agy, windows: [] }, { ...agy, stale: true }]) {
+    for (const bad of [{ ...agy, windows: [] }, { ...agy, stale: true }, { ...agy, windows: [...agy.windows, ...agy.windows] }]) {
       await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, bad] } })
-      assert.equal((await fetch(snapshotUrl, { headers })).status, 503)
+      const available = await fetch(snapshotUrl, { headers })
+      assert.equal(available.status, 200)
+      assert.deepEqual((await available.json()).quota.agents.map(row => row.id), quotaAgents)
     }
+    await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, { ...agy, id: 'codex' }] } })
+    assert.equal((await fetch(snapshotUrl, { headers })).status, 503)  // duplicated required provider
+
     await save(generation)
     const response = await fetch(url, { headers })
     assert.equal(response.status, 200)
@@ -101,12 +106,36 @@ test('private endpoint projects only quota fields and fails closed without a usa
     const complete = await fetch(snapshotUrl, { headers })
     assert.equal(complete.status, 200)
     assert.deepEqual(await complete.json(), { version: 1, updatedAt, usage, quota })
+    const v2usage = new URL('/codeburn-v2-usage', url), v2quota = new URL('/codeburn-v2-quota', url)
+    assert.equal((await fetch(v2usage, { headers })).status, 503)
+    assert.equal((await fetch(v2quota)).status, 401)
+    assert.equal((await (await fetch(v2quota, { headers })).json()).legacy, true)
+    const combined = { ...usage, version: 2, scope: 'combined', provider: 'all', timeZone: 'Asia/Taipei',
+      included: 2, devices: 2, reachable: 1, coverage: 'partial',
+      agents: [...usage.agents, { id: 'other', tokens: 50, input: 50, cached: 0 }],
+      days: usage.days.map((row, index) => index < 6 ? row : { ...row, tokens: row.tokens + 50 }) }
+    await writeFile(join(dir, 'usage-v2.json'), JSON.stringify(combined), { mode: 0o600 })
+    const independent = { ...quota, version: 2, scope: 'account-local', updatedAt: '2026-11-20T00:00:00Z',
+      agents: [...quota.agents, agy] }
+    await writeFile(join(dir, 'quota-v2.json'), JSON.stringify(independent), { mode: 0o600 })
+    const newestUsage = await (await fetch(v2usage, { headers })).json()
+    assert.deepEqual(newestUsage, combined)
+    const newestAccount = await (await fetch(v2quota, { headers })).json()
+    assert.notEqual(newestAccount.updatedAt, newestUsage.updatedAt)
+    assert.equal(newestAccount.scope, 'account-local')
+    assert.equal(newestAccount.agents.at(-1).source, 'antigravity-cli')
+    for (const bad of [{ ...agy, source: undefined }, { ...agy, windows: Array.from({ length: 25 }, (_, i) => ({ label: 'W' + i, percent: i / 25, resetsAt: null })) }]) {
+      await writeFile(join(dir, 'quota-v2.json'), JSON.stringify({ ...independent, agents: [...quota.agents, bad] }), { mode: 0o600 })
+      assert.deepEqual((await (await fetch(v2quota, { headers })).json()).agents.map(row => row.id), quotaAgents)
+      assert.equal((await (await fetch(v2usage, { headers })).json()).days.at(-1).tokens, 550)
+    }
     await chmod(file, 0o644)
     assert.equal((await fetch(url, { headers })).status, 503)
     await chmod(file, 0o600)
     await writeFile(file, JSON.stringify({ version: 1, quota: null }))
     assert.equal((await fetch(url, { headers })).status, 503)
   } finally {
+    server.closeAllConnections()
     if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
     await rm(dir, { recursive: true, force: true })
   }

@@ -717,39 +717,27 @@ describe('codeburn status --format menubar-json', () => {
       expect(payload.combined).toBeDefined()
       expect(payload.combined!.perDevice).toHaveLength(1)
       const local = payload.combined!.perDevice[0]!
-      const cacheCreateTokens = payload.history.daily.reduce((sum, d) => sum + (d.cacheWriteTokens ?? 0), 0)
-      const cacheReadTokens = payload.history.daily.reduce((sum, d) => sum + (d.cacheReadTokens ?? 0), 0)
-      const totalTokens = payload.current.inputTokens + payload.current.outputTokens + cacheCreateTokens + cacheReadTokens
-
+      const exact = (payload as typeof payload & { combinedReport: typeof payload }).combinedReport
+      const cacheCreateTokens = exact.history.daily.reduce((sum, d) => sum + (d.cacheWriteTokens ?? 0), 0)
+      const cacheReadTokens = exact.history.daily.reduce((sum, d) => sum + (d.cacheReadTokens ?? 0), 0)
+      const totalTokens = exact.current.inputTokens + exact.current.outputTokens + cacheCreateTokens + cacheReadTokens
+      expect(totalTokens).toBeGreaterThan(0)
       expect(local).toMatchObject({
-        id: 'local',
-        local: true,
-        cost: payload.current.cost,
-        calls: payload.current.calls,
-        sessions: payload.current.sessions,
-        inputTokens: payload.current.inputTokens,
-        outputTokens: payload.current.outputTokens,
-        cacheCreateTokens,
-        cacheReadTokens,
-        totalTokens,
+        id: 'local', local: true, availability: 'fresh', cost: exact.current.cost,
+        calls: exact.current.calls, inputTokens: exact.current.inputTokens,
+        outputTokens: exact.current.outputTokens, cacheCreateTokens, cacheReadTokens, totalTokens,
       })
-      expect(payload.combined!.combined).toEqual({
-        cost: payload.current.cost,
-        calls: payload.current.calls,
-        sessions: payload.current.sessions,
-        inputTokens: payload.current.inputTokens,
-        outputTokens: payload.current.outputTokens,
-        cacheCreateTokens,
-        cacheReadTokens,
-        totalTokens,
-        deviceCount: 1,
-        reachableCount: 1,
+      expect(payload.combined!.combined).toMatchObject({
+        cost: exact.current.cost, calls: exact.current.calls,
+        inputTokens: exact.current.inputTokens, outputTokens: exact.current.outputTokens,
+        cacheCreateTokens, cacheReadTokens, totalTokens,
+        deviceCount: 1, reachableCount: 1, includedCount: 1,
       })
       expect(payload.combinedDevices).toHaveLength(1)
       expect(payload.combinedDevices![0]).toMatchObject({
         id: 'local',
         local: true,
-        payload: { current: { cost: payload.current.cost } },
+        payload: { current: { cost: exact.current.cost } },
       })
 
       const localResult = runCli([
@@ -768,7 +756,6 @@ describe('codeburn status --format menubar-json', () => {
   })
 
   it.each([
-    ['--provider', ['--provider', 'claude']],
     ['--project', ['--project', 'x']],
     ['--exclude', ['--exclude', 'y']],
   ])('rejects combined scope with filtered local payloads from %s', async (_name, filterArgs) => {
@@ -784,7 +771,7 @@ describe('codeburn status --format menubar-json', () => {
       ], home)
 
       expect(result.status).toBe(1)
-      expect(result.stderr).toContain('error: --scope combined cannot be combined with --provider, --project, or --exclude (paired devices report unfiltered usage)')
+      expect(result.stderr).toContain('error: --scope combined cannot be combined with --project or --exclude (project details remain on-device)')
     } finally {
       await rm(home, { recursive: true, force: true })
     }

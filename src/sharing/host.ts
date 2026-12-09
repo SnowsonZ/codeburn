@@ -4,6 +4,10 @@ import { pairingCode } from './pairing.js'
 import { sanitizeForSharing } from './sanitize.js'
 import type { DiscoveredDevice } from './discovery.js'
 import type { UsageQuery } from './share-server.js'
+import { buildExactUsage, exactPayload } from './exact-usage.js'
+import type { ExactDeviceUsage } from './combined-report.js'
+import type { ReportWindow } from './report-window.js'
+import { readCompatibleReport, storeExactReport } from './report-cache.js'
 import { getSharingDir, loadRemotes, saveRemotes, type RemoteDevice } from './store.js'
 import type { CombinedUsage, DeviceSummary, MenubarPayload } from '../menubar-json.js'
 import { formatCost } from '../currency.js'
@@ -202,6 +206,53 @@ export async function pullDevices(
     }),
   )
   return [local, ...remoteResults]
+}
+
+/** Pull authorized peers using one immutable clock. Legacy HTTP 200 is not evidence
+ * their date-only summary was computed in this window. Never include it. */
+export async function pullExactDevices(window: ReportWindow, localName: string, dir = getSharingDir()): Promise<ExactDeviceUsage[]> {
+  const [identity, remotes] = await Promise.all([loadOrCreateIdentity(dir), loadRemotes(dir)])
+  const local = buildExactUsage(window).then((payload): ExactDeviceUsage => ({
+    id: 'local', name: localName, local: true, payload,
+    availability: payload.usageReport?.coverage === 'available' ? 'fresh' : 'partial',
+  }), (): ExactDeviceUsage => ({ id: 'local', name: localName, local: true, availability: 'unavailable', error: 'local report unavailable' }))
+  const others = remotes.map(async (r): Promise<ExactDeviceUsage> => {
+    const device = { id: r.fingerprint, name: r.name, local: false }
+    const unavailable = (error: string): ExactDeviceUsage => ({ ...device, availability: 'unavailable', error })
+    try {
+      const res = await fetchUsage({ identity, host: r.host, port: r.port, expectedFingerprint: r.fingerprint }, r.token,
+        { from: window.from, to: window.to, report: JSON.stringify(window) })
+      if (res.status !== 200) return unavailable(res.status === 401 ? 'not authorized (re-pair?)' : `HTTP ${res.status}`)
+      const payload = exactPayload(res.json, window)
+      if (!payload) return unavailable('peer needs the same-window reporting update')
+      const sanitized = sanitizeForSharing(payload)
+      await storeExactReport(dir, r, sanitized).catch(() => {})
+      return { ...device, availability: payload.usageReport?.coverage === 'available' ? 'fresh' : 'partial', payload: sanitized }
+    } catch (error) {
+      // A revoked pairing, incompatible protocol, or identity mismatch is
+      // not a transport timeout and must not silently restore cached data.
+      const message = error instanceof Error ? error.message : ''
+      if (!/fingerprint|certificate/i.test(message)) {
+        const payload = await readCompatibleReport(dir, r, window)
+        if (payload) return { ...device, availability: 'cached', payload }
+      }
+      return unavailable('peer unavailable')
+    }
+  })
+  return Promise.all([local, ...others])
+}
+
+export function summarizeExactDevices(results: ExactDeviceUsage[]): CombinedUsage {
+  const summary = summarizeDeviceUsage(results)
+  summary.perDevice.forEach((d, index) => {
+    const source = results[index]!
+    d.availability = source.availability
+    const observedAt = source.payload?.usageReport?.window.asOf
+    if (observedAt) d.observedAt = observedAt
+  })
+  summary.combined.includedCount = results.filter(r => r.payload !== undefined).length
+  summary.combined.reachableCount = results.filter(r => r.availability === 'fresh' || r.availability === 'partial').length
+  return summary
 }
 
 // Joined "Totals by machine" report: one row per device plus a bold Combined

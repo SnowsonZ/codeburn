@@ -1,0 +1,28 @@
+name: macOS WidgetKit PR check
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mac-widget-pr-ci.yml'
+      - 'mac/Widgets/**'
+      - 'app/electron/*widget*'
+      - 'app/electron/quota/**'
+      - 'ios/scriptable/**'
+
+permissions:
+  contents: read
+
+jobs:
+  unsigned-widget:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Compile production WidgetKit target without signing
+        run: |
+          xcodebuild -project mac/Widgets/CodeBurnWidgets.xcodeproj -scheme CodeBurnWidgets \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/codeburn-widget-build" -quiet \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
+      - name: Run synthetic WidgetKit, bridge and Scriptable fixtures
+        run: node --test mac/Widgets/tests/complete-snapshot.test.mjs ios/scriptable/*.test.mjs

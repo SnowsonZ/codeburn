@@ -36,7 +36,8 @@ const palette = automatic ? Object.fromEntries(Object.keys(paint).map(role => [
 ])) : paint
 const agentIds = ['codex', 'zcode', 'antigravity']
 const quotaAgentIds = ['codex', 'zcode']
-const agentColors = ['#06b6d4', '#4387fb', '#d946ef']
+const scopedAgentIds = [...agentIds, 'other']
+const agentColors = ['#06b6d4', '#4387fb', '#d946ef', '#f59e0b']
 const coverColors = light ? ['#dcd4c8','#d2c9bc','#d9cdc0','#cfc4b4','#d7ccbe','#cec6ba']
   : walnut ? ['#b88d60','#af805a','#c6a586','#c89454','#ae917e','#c7a78b']
   : ['#837168','#716159','#998579','#a7917f','#7f6c62','#957f70']
@@ -405,11 +406,24 @@ function agentRows(rows, expected = agentIds) {
     expected.every(id => rows.filter(row => row?.id === id).length === 1)
 }
 
-function withoutUnverifiedQuota(value) {
-  const agents = value?.quota?.agents
+function validQuotaAgent(row) {
+  return row?.stale !== true && Array.isArray(row?.windows) && row.windows.length > 0 &&
+    row.windows.length <= (row.id === 'antigravity' ? 24 : 2) &&
+    (row.id !== 'antigravity' || row.source === 'antigravity-cli') &&
+    new Set(row.windows.map(window => window?.label)).size === row.windows.length &&
+    row.windows.every(window => typeof window?.label === 'string' && window.label.trim() && window.label.length <= 120 &&
+      Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1 &&
+      (window.resetsAt === null || (typeof window.resetsAt === 'string' && Number.isFinite(Date.parse(window.resetsAt)))))
+}
+
+function withoutUnverifiedQuota(value, part = 'legacy') {
+  const quota = part === 'quota' ? value : value?.quota
+  const agents = quota?.agents
   if (!Array.isArray(agents)) return value
-  const retained = agents.filter(row => row?.id !== 'antigravity' || row.source === 'antigravity-cli')
-  return retained.length === agents.length ? value : { ...value, quota: { ...value.quota, agents: retained } }
+  const optional = agents.filter(row => row?.id === 'antigravity')
+  if (optional.length === 0 || (optional.length === 1 && validQuotaAgent(optional[0]))) return value
+  const retained = agents.filter(row => row?.id !== 'antigravity')
+  return part === 'quota' ? { ...value, agents: retained } : { ...value, quota: { ...quota, agents: retained } }
 }
 
 function isCompleteSnapshot(value) {
@@ -493,7 +507,77 @@ function snapshotCache(disk, url) {
   }
 }
 
+function validPart(value, part) {
+  if (value?.version !== 2 || !Number.isFinite(Date.parse(value.updatedAt))) return false
+  if (part === 'quota') return value.scope === 'account-local' &&
+    agentRows(value.agents, value.agents.length === agentIds.length ? agentIds : quotaAgentIds) &&
+    value.agents.every(validQuotaAgent)
+  return validDay(value.day) && typeof value.timeZone === 'string' && typeof value.provider === 'string' &&
+    ['local', 'combined'].includes(value.scope) && ['available', 'partial'].includes(value.coverage) &&
+    knownCount(value.included) && knownCount(value.devices) && knownCount(value.reachable) &&
+    value.reachable >= 1 && value.reachable <= value.included && value.included <= value.devices &&
+    agentRows(value.agents, scopedAgentIds) && value.agents.every(row => knownCount(row.tokens) && knownCount(row.input) &&
+      knownCount(row.cached) && row.cached <= row.input && row.input <= row.tokens) &&
+    Array.isArray(value.days) && value.days.length === 7 && value.days.every((r, i) =>
+      r?.day === new Date(Date.parse(value.day) + (i - 6) * 86400000).toISOString().slice(0, 10) && knownCount(r.tokens)) &&
+    sum(value.agents.map(a => a.tokens)) === value.days.at(-1).tokens
+}
+
+function versionedCache(disk, url, part) {
+  const base = disk.libraryDirectory(), prefix = 'codeburn-v2-' + encodeURIComponent(url.toLowerCase()) + '-'
+  const pathFor = name => disk.joinPath(base, name)
+  function scan() {
+    try {
+      return disk.listContents(base).filter(name => name.startsWith(prefix) && /^\d+\.json$/.test(name.slice(prefix.length)))
+        .sort().reverse().flatMap(name => {
+          try {
+            const payload = JSON.parse(disk.readString(pathFor(name)))
+            const data = part === 'quota' ? withoutUnverifiedQuota(payload, 'quota') : payload
+            return validPart(data, part) && Date.parse(data.updatedAt) === Number(name.slice(prefix.length, -5)) ? [{ data, name }] : []
+          } catch { return [] }
+        })
+    } catch { return [] }
+  }
+  return {
+    read: () => scan()[0]?.data ?? null,
+    store(value) {
+      const previous = scan()[0]?.data
+      if (previous && Date.parse(previous.updatedAt) >= Date.parse(value.updatedAt)) return previous
+      try { disk.writeString(pathFor(prefix + Date.parse(value.updatedAt) + '.json'), JSON.stringify(value)) } catch {}
+      const all = scan()
+      for (const { name } of all.slice(3)) try { disk.remove(pathFor(name)) } catch {}
+      return all[0] && Date.parse(all[0].data.updatedAt) >= Date.parse(value.updatedAt) ? all[0].data : value
+    },
+  }
+}
+
 async function loadData(card) {
+  if (!settings) return { data: null, status: '请先导入已配置的脚本' }
+  const part = card === 'quota' ? 'quota' : 'usage'
+  const url = endpoint('/codeburn-v2-' + part)
+  const cache = versionedCache(FileManager.local(), url, part)
+  try {
+    const request = privateRequest(url)
+    const payload = await request.loadJSON()
+    if (request.response.statusCode === 401) return { data: null, status: '请重新导入配对脚本' }
+    if (request.response.statusCode === 404 || request.response.statusCode === 503) {
+      const prior = cache.read()
+      if (prior) return { data: prior, updatedAt: prior.updatedAt, status: '显示缓存' }
+      const legacy = await loadLegacyData(card)
+      return { ...legacy, data: legacy.data ? { ...legacy.data, legacy: true } : null }
+    }
+    const value = part === 'quota' ? withoutUnverifiedQuota(payload, 'quota') : payload
+    if (request.response.statusCode !== 200 || !validPart(value, part)) throw new Error('Widget data unavailable')
+    const data = cache.store(value)
+    return { data, updatedAt: data.updatedAt, status: Date.parse(data.updatedAt) > Date.parse(value.updatedAt) ? '显示缓存' : null }
+  } catch {
+    const data = cache.read()
+    return data ? { data, updatedAt: data.updatedAt, status: '显示缓存' }
+      : { data: null, status: part === 'quota' ? '等待额度同步' : '等待用量同步，请检查 Mac 或 Tailscale' }
+  }
+}
+
+async function loadLegacyData(card) {
   if (!settings) return { data: null, status: '请先导入已配置的脚本' }
   const url = endpoint('/codeburn-snapshot')
   const cache = snapshotCache(FileManager.local(), url)
@@ -639,7 +723,7 @@ function chassis(width, height, art, usage, transparent = false) {
     canvas.drawImageInRect(art, new Rect(left, height - side, side, side))
     const total = sum(usage.agents.map(agent => agent.tokens)) ?? 0
     let angle = -Math.PI / 2
-    for (const [index, agent] of agentIds.entries()) {
+    for (const [index, agent] of scopedAgentIds.entries()) {
       const tokens = usage.agents.find(row => row.id === agent)?.tokens ?? 0
       if (total <= 0 || tokens <= 0) continue
       const span = (tokens / total) * Math.PI * 2
@@ -704,7 +788,8 @@ function todayPanel(widget, usage, family, width) {
   for (const agent of ranked) {
     const row = horizontal(widget)
     const ticker = slot(row, small ? Math.max(52, width * 0.47) : 138, 13)
-    icon(ticker, agent.id, 9, 'terminal')
+    if (agent.id === 'other') text(ticker, '其他', Font.mediumSystemFont(8), palette.secondary)
+    else icon(ticker, agent.id, 9, 'terminal')
     ticker.addSpacer()
     tokenAmount(ticker, agent.tokens, 8.7, 7)
     row.addSpacer()
@@ -843,6 +928,14 @@ function widgetSurface(widget, width, height, art, usage) {
   return content
 }
 
+function reportDay(now, timeZone) {
+  if (!timeZone) return calendarKey(now)
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now)
+    return ['year', 'month', 'day'].map(type => parts.find(p => p.type === type).value).join('-')
+  } catch { return null }
+}
+
 function vinylWidget(card, data, updatedAt, status, now, family, art) {
   const widget = new ListWidget()
   widget.spacing = 0
@@ -852,7 +945,7 @@ function vinylWidget(card, data, updatedAt, status, now, family, art) {
   const contentWidth = width - 2 * inset
   const content = widgetSurface(widget, width, height, card === 'today' ? art : null, data)
 
-  const pastUsage = card !== 'quota' && data && data.day !== calendarKey(now)
+  const pastUsage = card !== 'quota' && data && data.day !== reportDay(now, data.timeZone)
   const title = pastUsage ? (card === 'today' ? '用量 ' : '趋势截至 ') + data.day.slice(5)
     : {today:'今日用量', trend:'7 天趋势', quota:'套餐额度'}[card]
   const mastheadHeight = widgetMasthead(content, card, title, widgetStatus(card, data), family)
@@ -876,7 +969,13 @@ function vinylWidget(card, data, updatedAt, status, now, family, art) {
 
   content.addSpacer()
   const foot = slot(content, 0, 13)
-  const prefix = status === '显示缓存' ? '上次同步' : '上次刷新'
+  const timestampLabel = status === '显示缓存' ? '上次同步' : '上次刷新'
+  let label = card === 'quota' ? '本机账户' : data?.scope === 'combined' ? `${data.included}/${data.devices} 台` : '本机'
+  if (data?.legacy) label += '旧版'
+  if (card !== 'quota' && data?.coverage === 'partial') label += ' 不全'
+  if (card !== 'quota' && data?.reachable < data?.included) label += ' 含缓存'
+  if (card !== 'quota' && data?.provider && data.provider !== 'all') label += ' ' + data.provider
+  const prefix = `${label} · ${timestampLabel}`
   const stale = updatedAt && now - Date.parse(updatedAt) > 20 * 60 * 1000
   text(foot, `${prefix} ${updatedTime(updatedAt, now)}${stale ? ' · 待更新' : ''}`,
     Font.mediumSystemFont(8.5), palette.secondary)

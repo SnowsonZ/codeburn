@@ -1533,22 +1533,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
 
         if store.displayMetric != .iconOnly {
             let suffix = menubarPeriod.menubarSuffix(compact: compact)
-            // Under combined scope the badge shows the cross-device aggregate, so
-            // it matches the popover hero instead of trailing it with the local
-            // figure. Falls back to local when no combined payload is available
-            // (local scope, cold cache, or an unreachable peer). Credits have no
-            // combined total, so that metric always reflects the local device.
+            // A missing combined refresh must not silently show a local cost.
+            // Credits are explicitly a local-only, account-bound metric.
+            let combinedMode = store.activeScope == .combined
             let badgeCombined = store.menubarBadgeCombined
-            let cost: Double? = badgeCombined?.cost ?? menubarPayload?.current.cost
-            let outputTokens: Int? = badgeCombined?.outputTokens ?? menubarPayload?.current.outputTokens
-            let inputTokens: Int? = badgeCombined?.inputTokens ?? menubarPayload?.current.inputTokens
+            let cost: Double? = combinedMode ? badgeCombined?.cost : menubarPayload?.current.cost
+            let outputTokens: Int? = combinedMode ? badgeCombined?.outputTokens : menubarPayload?.current.outputTokens
+            let inputTokens: Int? = combinedMode ? badgeCombined?.inputTokens : menubarPayload?.current.inputTokens
             let valueText: String
             if store.displayMetric == .tokens, let out = outputTokens, let inp = inputTokens {
                 let outText = formatTokensMenubar(Double(out))
                 let inpText = formatTokensMenubar(Double(inp))
                 valueText = compact ? "↑\(outText)↓\(inpText)\(suffix)" : " ↑\(outText) ↓\(inpText)\(suffix)"
             } else if store.displayMetric == .totalTokens, let out = outputTokens, let inp = inputTokens {
-                let total = formatTokensMenubar(Double(inp + out))
+                let total = formatTokensMenubar(Double(badgeCombined?.totalTokens ?? (inp + out)))
                 valueText = compact ? "\(total)\(suffix)" : " \(total)\(suffix)"
             } else if store.displayMetric == .credits, let p = menubarPayload?.current {
                 let credits = formatTokensMenubar((p.codexCredits ?? 0).rounded())

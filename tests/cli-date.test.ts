@@ -60,10 +60,11 @@ describe('getDateRange', () => {
   it('"week" returns the last 7 days', () => {
     const { range, label } = getDateRange('week')
     expect(label).toBe('Last 7 Days')
-    // start = midnight 7 days ago, end = today 23:59:59.999 -> ~8 days span.
-    const diffDays = (range.end.getTime() - range.start.getTime()) / (1000 * 60 * 60 * 24)
-    expect(diffDays).toBeGreaterThanOrEqual(7)
-    expect(diffDays).toBeLessThanOrEqual(8)
+    // Count civil dates, not elapsed hours: DST can make a day 23 or 25 hours.
+    const civil = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+    expect((civil(range.end) - civil(range.start)) / 86_400_000 + 1).toBe(7)
+    expect(range.start.getHours()).toBe(0)
+    expect(range.end.getHours()).toBe(23)
   })
 
   it('"month" starts on day 1 of the current month', () => {
@@ -72,12 +73,13 @@ describe('getDateRange', () => {
     expect(range.start.getHours()).toBe(0)
   })
 
-  it('"30days" returns 30 days back', () => {
+  it('"30days" returns 30 civil days including today', () => {
     const { range, label } = getDateRange('30days')
     expect(label).toBe('Last 30 Days')
-    const diffDays = (range.end.getTime() - range.start.getTime()) / (1000 * 60 * 60 * 24)
-    expect(diffDays).toBeGreaterThanOrEqual(30)
-    expect(diffDays).toBeLessThanOrEqual(31)
+    const civil = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+    expect((civil(range.end) - civil(range.start)) / 86_400_000 + 1).toBe(30)
+    expect(range.start.getHours()).toBe(0)
+    expect(range.end.getHours()).toBe(23)
   })
 
   it('"today" starts at local midnight', () => {

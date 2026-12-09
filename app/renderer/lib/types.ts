@@ -115,6 +115,8 @@ export type DeviceSummary = {
   cacheCreateTokens: number
   cacheReadTokens: number
   totalTokens: number
+  availability?: 'fresh' | 'cached' | 'partial' | 'unavailable'
+  observedAt?: string
 }
 
 export type CombinedUsage = {
@@ -130,6 +132,7 @@ export type CombinedUsage = {
     totalTokens: number
     deviceCount: number
     reachableCount: number
+    includedCount?: number
   }
 }
 
@@ -399,6 +402,12 @@ export type MenubarPayload = {
   // Active display currency. Payload costs are raw USD; the renderer multiplies by
   // `rate` and prefixes `symbol` at display time. Optional: older CLIs omit it.
   currency?: { code: string; symbol: string; rate: number }
+  usageReport?: {
+    window: { from: string; to: string; timeZone: string; provider: string; includeGateway: boolean; asOf: string; start: string; endExclusive: string }
+    coverage: 'available' | 'partial'
+    providerDays: Array<{ date: string; provider: string; tokens: number }>
+  }
+  combinedReport?: MenubarPayload
   combined?: CombinedUsage
   claudeConfigs?: ClaudeConfigSelector
   // The CLI's anonymised, fully bucketed daily aggregate (src/telemetry-snapshot.ts).
@@ -1364,6 +1373,7 @@ export interface CodeburnBridge {
   // so an older preload that ignores it degrades to interactive priority.
   // `scope` selects local-device usage ('local', default) or paired-device
   // aggregate ('combined'); optional so an older preload degrades to local.
+  setWidgetUsageSelection?: (scope: Scope, provider: string) => Promise<void>
   getOverview(period: Period, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string): Promise<MenubarPayload>
   getTimeline(period: Period, provider: string, range?: DateRange): Promise<MenubarPayload>
   getPlans(period: Period, background?: boolean): Promise<StatusJson>

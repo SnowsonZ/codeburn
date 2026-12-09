@@ -197,7 +197,7 @@ struct HeroTotals: Equatable {
                 sessions: combined.sessions,
                 inputTokens: combined.inputTokens,
                 outputTokens: combined.outputTokens,
-                totalTokens: combined.inputTokens + combined.outputTokens
+                totalTokens: combined.totalTokens
             )
             return
         }
@@ -298,7 +298,17 @@ private struct CombinedDeviceBreakdown: View {
                             .font(.system(size: 10.5))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
-                        Text(formatTokens(Double(device.totalTokens)))
+                        if device.availability == "cached" {
+                            Text(L("Cached"))
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.semanticWarning)
+                                .help(device.observedAt ?? "")
+                        } else if device.availability == "partial" {
+                            Text(L("Partial"))
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.semanticWarning)
+                        }
+                        Text(device.error == nil ? formatTokens(Double(device.totalTokens)) : "—")
                             .font(.system(size: 10))
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)

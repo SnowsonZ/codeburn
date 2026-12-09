@@ -4,10 +4,11 @@ import type { TLSSocket } from 'tls'
 import type { AddressInfo } from 'net'
 
 import { UsageQueryError } from '../cli-date.js'
+import { parseReportQuery } from './report-window.js'
 import { certFingerprint, pairingCode, PeerStore, PairingWindow } from './pairing.js'
 import type { Identity } from './identity.js'
 
-export type UsageQuery = { period?: string; from?: string; to?: string }
+export type UsageQuery = { period?: string; from?: string; to?: string; report?: string }
 
 // An approve-style pairing request, surfaced to the user on the sharing device.
 export type PairRequest = { name: string; fingerprint: string; code: string }
@@ -170,7 +171,10 @@ export class ShareServer {
         json(401, { error: 'unauthorized' })
         return
       }
+      const report = url.searchParams.get('report') ?? undefined
+      if (report !== undefined) parseReportQuery(report)
       const payload = await this.opts.getUsage({
+        ...(report !== undefined ? { report } : {}),
         period: url.searchParams.get('period') ?? undefined,
         from: url.searchParams.get('from') ?? undefined,
         to: url.searchParams.get('to') ?? undefined,

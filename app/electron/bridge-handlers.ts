@@ -590,14 +590,7 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
   // --no-timeline (skips buildGranularHistory on every poll). The Swift menubar
   // omits the flag and keeps the timeline unchanged.
   //
-  // Combined scope aggregates paired-device usage: the CLI rejects --scope
-  // combined alongside --provider/--project/--exclude (paired devices report
-  // unfiltered usage), so the provider filter is dropped in that mode. The
-  // caller (renderer) forces provider='all' when combined, so nothing is lost.
-  // A project filter cannot be dropped the same way: the hidden projects would
-  // come back inside the combined total. The renderer already picks local while
-  // a filter is set; this keeps a stale caller off the rejected argv.
-  //
+  // Combined supports a tool filter, but private project filters remain local.
   // The optimize scan is OFF this argv (`--no-optimize`): it is the one part of
   // the payload that reads mutable project files, so it defeats the snapshot
   // fast path (src/main.ts `useSnapshot = !queryScope.optimize`) and costs a
@@ -611,7 +604,7 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
     return [
       'status', '--format', 'menubar-json', '--period', vPeriod(period), '--no-timeline',
       ...(optimize ? [] : ['--no-optimize']),
-      ...(combined ? ['--scope', 'combined'] : providerArgs(vProvider(provider))),
+      ...(combined ? ['--scope', 'combined'] : []), ...providerArgs(vProvider(provider)),
       ...filterArgs,
       ...rangeArgs(vRange(range)), ...configSourceArgs(vConfigSource(configSource)),
     ]

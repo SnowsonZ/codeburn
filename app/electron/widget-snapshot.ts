@@ -38,6 +38,7 @@ type DiagnosticReason =
   | { stage: 'quota'; result: 'started' | 'backoff' | 'in_flight' | 'fresh' | 'disconnected' | 'not_fresh' |
         'failed' | 'no_usable_windows' | 'invalid_windows' | 'validation_collision'; provider: Agent }
   | { stage: 'write'; result: 'success' | 'failed' }
+  | { stage: 'scoped-usage' | 'scoped-quota'; result: 'container_unavailable' | 'failed' | 'invalid' | 'deadline' | 'payload_too_large' | 'obsolete' | 'write_failed' | 'written' }
 const DIAGNOSTIC_ERRNOS = ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EEXIST', 'EISDIR', 'ENOSPC', 'EROFS', 'EIO'] as const
 type DiagnosticErrno = typeof DIAGNOSTIC_ERRNOS[number]
 export type WidgetDiagnostic = (reason: DiagnosticReason & { errno?: DiagnosticErrno }) => void | Promise<void>
@@ -194,7 +195,7 @@ function invalidQuotaRow(row: QuotaProvider, diagnostic?: WidgetDiagnostic): boo
   return true
 }
 
-function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: WidgetDiagnostic): WidgetQuota | null {
+export function completeQuota(rows: readonly QuotaProvider[], now: Date, diagnostic?: WidgetDiagnostic): WidgetQuota | null {
   const required = rows.filter(row => row?.provider !== 'antigravity')
   if (required.length !== WIDGET_QUOTA_AGENTS.length || WIDGET_QUOTA_AGENTS.some(id => required.filter(row => row?.provider === id).length !== 1)) {
     reportWidgetDiagnostic(diagnostic, { stage: 'quota', result: 'invalid_providers' })

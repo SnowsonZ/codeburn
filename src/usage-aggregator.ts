@@ -387,7 +387,7 @@ export function mergeDayModelsByDisplayName(models: DailyEntry['models']): Array
   return [...merged.entries()].map(([name, d]) => ({ name, ...d }))
 }
 
-function dailyEntriesToHistory(days: ReturnType<typeof aggregateProjectsIntoDays>): MenubarPayload['history']['daily'] {
+export function dailyEntriesToHistory(days: ReturnType<typeof aggregateProjectsIntoDays>): MenubarPayload['history']['daily'] {
   return days.map(d => {
     const topModels = mergeDayModelsByDisplayName(d.models)
       .sort((a, b) => b.cost - a.cost)
@@ -420,7 +420,7 @@ function dailyEntriesToHistory(days: ReturnType<typeof aggregateProjectsIntoDays
 /// the provider becomes a zero day (so the date is still present but contributes
 /// nothing). The `carried` flag is inherited so a per-provider total can still
 /// account for expired-source days.
-function sliceDayToProvider(day: DailyEntry, provider: string): DailyEntry {
+export function sliceDayToProvider(day: DailyEntry, provider: string): DailyEntry {
   const s = Object.hasOwn(day.providers, provider) ? day.providers[provider] : undefined
   if (!s) {
     return {

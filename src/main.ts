@@ -32,7 +32,7 @@ import { renderOverview } from './overview.js'
 import { runWebDashboard } from './web-dashboard.js'
 import { homedir, hostname } from 'os'
 import { runShareServer } from './sharing/share-run.js'
-import { addRemote, linkRemote, pullDevices, renderDevices, summarizeDeviceUsage } from './sharing/host.js'
+import { addRemote, linkRemote, pullDevices, pullExactDevices, renderDevices, summarizeDeviceUsage, summarizeExactDevices } from './sharing/host.js'
 import { browse } from './sharing/discovery.js'
 import { promptChoice } from './sharing/prompt.js'
 import { loadOrCreateIdentity } from './sharing/identity.js'
@@ -40,6 +40,8 @@ import { pairingCode } from './sharing/pairing.js'
 import { ShareController } from './sharing/share-controller.js'
 import { getSharingDir, loadRemotes, saveRemotes } from './sharing/store.js'
 import type { UsageQuery } from './sharing/share-server.js'
+import { combineExactReports } from './sharing/combined-report.js'
+import { createReportWindow } from './sharing/report-window.js'
 import { formatDateRangeLabel, parseDateRangeFlags, parseDayFlag, parseDaysFlag, getDateRange, periodInfoFromQuery, toPeriod, type Period } from './cli-date.js'
 import { runOptimize } from './optimize.js'
 import { registerActCommands } from './act/cli.js'
@@ -1266,6 +1268,7 @@ program
   .description('Compact status output (today + month)')
   .option('--format <format>', 'Output format: terminal, menubar-json, json', 'terminal')
   .option('--scope <scope>', 'Usage scope for menubar-json: local, combined', 'local')
+  .option('--usage-report', 'Only emit the exact report used by usage cards (menubar-json)')
   .option('--combined-details', 'Include sanitized per-device payloads in combined menubar-json output')
   .option('--provider <provider>', 'Filter by provider (e.g. claude, gemini, cursor, copilot)', 'all')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
@@ -1282,6 +1285,10 @@ program
     assertFormat(opts.format, ['terminal', 'menubar-json', 'json'], 'status')
     assertScope(opts.scope, ['local', 'combined'], 'status')
     assertProvider(opts.provider, 'status')
+    if (opts.usageReport && (opts.format !== 'menubar-json' || opts.days || opts.project.length || opts.exclude.length || opts.claudeConfigSource)) {
+      process.stderr.write('error: --usage-report requires menubar-json with a single window and no device-specific detail filters\n')
+      process.exit(1)
+    }
     if (opts.combinedDetails && (opts.format !== 'menubar-json' || opts.scope !== 'combined')) {
       process.stderr.write('error: --combined-details requires --format menubar-json --scope combined\n')
       process.exit(1)
@@ -1309,11 +1316,29 @@ program
       process.stderr.write(`error: --claude-config-source cannot be combined with --provider ${opts.provider} (a Claude config scopes Claude usage only)\n`)
       process.exit(1)
     }
-    if (opts.scope === 'combined' && (opts.provider !== 'all' || opts.project.length > 0 || opts.exclude.length > 0)) {
-      process.stderr.write('error: --scope combined cannot be combined with --provider, --project, or --exclude (paired devices report unfiltered usage)\n')
+    if (opts.scope === 'combined' && (opts.project.length > 0 || opts.exclude.length > 0)) {
+      process.stderr.write('error: --scope combined cannot be combined with --project or --exclude (project details remain on-device)\n')
       process.exit(1)
     }
+    // Anchor once, before pricing, sync or device I/O.
+    const combinedWindow = opts.format === 'menubar-json' && (opts.scope === 'combined' || opts.usageReport)
+      ? createReportWindow({ period: opts.period, day: opts.day, from: opts.from, to: opts.to, provider: opts.provider, includeGateway: gatewayIncludedInTotals() })
+      : undefined
     await loadPricing()
+    if (opts.usageReport && combinedWindow) {
+      const { buildExactUsage } = await import('./sharing/exact-usage.js')
+      if (opts.scope === 'local') {
+        console.log(JSON.stringify(await buildExactUsage(combinedWindow)))
+      } else {
+        const results = await pullExactDevices(combinedWindow, hostname())
+        const local = results.find(r => r.local)?.payload
+        if (!local) throw new Error('Combined report has no local window')
+        const report = combineExactReports(local, results, combinedWindow)
+        if (!report) throw new Error('Combined report unavailable')
+        console.log(JSON.stringify({ ...report, combined: summarizeExactDevices(results) }))
+      }
+      return
+    }
     const pf = opts.provider
     const fp = (p: ProjectSummary[]) => filterProjectsByName(p, opts.project, opts.exclude)
     if (opts.format === 'menubar-json') {
@@ -1437,44 +1462,21 @@ program
       if (useSnapshot && corpus && !snapshot && payload.stale !== true && payload.hydration === undefined && isSessionHydrationComplete()) {
         await saveStatusSnapshot(corpus.hash, corpus.newestMtimeMs, corpus.observedAtMs, queryKey, STATUS_SNAPSHOT_SEMANTIC_KEY, payload)
       }
-      if (opts.scope === 'combined') {
-        // Combined multi-device usage is best-effort enrichment on the menubar's
-        // hot path. Never let pulling peers (or a corrupt remotes store) take
-        // down the base local payload: on any failure, emit local data with
-        // `combined` omitted so the menubar always gets a valid response.
+      if (combinedWindow) {
+        // The legacy local payload is deliberately left intact. Consumers opt
+        // in to this exact aggregate rather than quietly mixing local fields
+        // with a cross-device heading.
         try {
-          const query: UsageQuery = customRange
-            ? { from: opts.from, to: opts.to }
-            : daySelection
-            ? { from: daySelection.day, to: daySelection.day }
-            : { period: opts.period }
-          const localGetUsage = async (): Promise<typeof payload> => payload
-          const results = await pullDevices(localGetUsage, query, hostname(), {})
-          payload.combined = summarizeDeviceUsage(results, {
-            start: toDateString(periodInfo.range.start),
-            end: toDateString(periodInfo.range.end),
-          })
-          if (opts.combinedDetails) {
-            payload.combinedDevices = results.map((device) => {
-              // The local result references `payload` itself. Strip the
-              // enrichment fields before nesting it, otherwise JSON.stringify
-              // would follow combinedDevices back into the root payload.
-              const detail = device.payload as unknown as typeof payload | undefined
-              const detailPayload = detail === undefined ? undefined : (() => {
-                const { combined: _combined, combinedDevices: _combinedDevices, ...rest } = detail
-                return rest as typeof payload
-              })()
-              return {
-                id: device.id,
-                name: device.name,
-                local: device.local,
-                ...(device.error !== undefined ? { error: device.error } : {}),
-                ...(detailPayload !== undefined ? { payload: detailPayload } : {}),
-              }
-            })
-          }
+          const results = await pullExactDevices(combinedWindow, hostname())
+          payload.combined = summarizeExactDevices(results)
+          const aggregate = combineExactReports(payload, results, combinedWindow)
+          if (aggregate) payload.combinedReport = aggregate
+          if (opts.combinedDetails) payload.combinedDevices = results.map(({ id, name, local, error, payload: detail }) => ({
+            id, name, local, ...(error ? { error } : {}), ...(detail ? { payload: detail } : {}),
+          }))
         } catch {
-          // best-effort only: the local payload is still emitted below
+          // No combinedReport means unavailable; new surfaces must not pass
+          // off the remaining local payload as a combined report.
         }
       }
       // Attached last: the snapshot and the per-device payloads above must not

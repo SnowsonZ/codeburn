@@ -723,3 +723,7 @@
 "Downloads your own usage export with the Cursor app's login, at most once an hour." = "使用 Cursor 應用的登入下載你自己的用量匯出，每小時最多一次。";
 "Turned off by CODEBURN_CURSOR_SYNC=0" = "已被 CODEBURN_CURSOR_SYNC=0 關閉";
 "Couldn't save the setting: config.json is invalid or locked" = "無法儲存設定：config.json 無效或已被鎖定";
+
+"Combined usage is unavailable for this window." = "無法取得此時間範圍的合併用量。";
+"Cached" = "快取";
+"Partial" = "部分資料";
