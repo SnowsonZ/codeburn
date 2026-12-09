@@ -86,11 +86,44 @@ test('automatic cards all put the same grain layer over the dynamic gradient', (
   }
 })
 
+test('the medium cassette fits both 100% and the expired indicator inside the outline', () => {
+  const code = script.slice(script.indexOf('function quotaExpired('), script.indexOf('function rule('))
+  const quotaCell = runInNewContext(code + '; quotaCell', {
+    palette: { cassetteWell: 'cassette' },
+    Font: new Proxy({}, { get: () => size => size }),
+    slot(parent, width, height) {
+      const child = { width, height, children: [], setPadding() {}, addSpacer() {} }
+      parent.children.push(child)
+      return child
+    },
+    bar(parent, width) { parent.children.push({ width }) },
+    text(parent, value, font) {
+      const label = { value, font }
+      parent.children.push(label)
+      return label
+    },
+  })
+  for (const [resetsAt, expectedLabel] of [[null, undefined], ['2026-11-20T08:00:00Z', '已过期']]) {
+    const root = { children: [] }
+    quotaCell(root, 106, 22, 15, { percent: 0, resetsAt }, Date.parse('2026-11-20T09:00:00Z'))
+    const cassette = root.children[0].children[0]
+    assert.equal(cassette.backgroundColor, 'cassette')
+    assert.equal(cassette.children.reduce((sum, child) => sum + child.width, 0), cassette.width)
+    const readout = cassette.children.at(-1)
+    const percentage = readout.children[0]
+    assert.equal(percentage.value, '100%')
+    assert.equal(percentage.font, 12)
+    assert(readout.width >= 4 * percentage.font * 0.7 + 8)
+    assert.equal(percentage.minimumScaleFactor, 0.65)
+    if (expectedLabel) assert.equal(cassette.children[1].children[0].value, expectedLabel)
+  }
+})
+
 test('Antigravity groups recognize the same full period suffixes as Mac', () => {
   const source = script.slice(script.indexOf('function gravityRows('), script.indexOf('function bar('))
   const gravityRows = runInNewContext(source + '; gravityRows')
   const week = { label: 'Gemini · Plan window · weekly', percent: 0.8 }
-  const short = { label: 'Gemini · Plan window · 5-hour', percent: 0.3 }
+  const short = { label: 'Gemini · Plan window · 5h', percent: 0.3 }
   const standalone = { label: 'Claude · Custom period', percent: 0.2 }
   const rows = gravityRows({ id: 'antigravity', windows: [week, standalone, short] })
   assert.equal(rows.length, 3)
@@ -137,7 +170,7 @@ test('Antigravity model guides share the provider icon center and use two fixed 
   }
 })
 
-test('both usage totals share one baseline and use smaller plural Tokens', () => {
+test('both usage totals share one baseline and use the smaller tok label', () => {
   const functions = script.slice(script.indexOf('function tokenParts('), script.indexOf('function hitRate('))
   const palette = { primary: 'number', secondary: 'caption', accent: 'accent' }
   const font = size => ({ size })
@@ -161,7 +194,7 @@ test('both usage totals share one baseline and use smaller plural Tokens', () =>
     const [number, suffix, caption] = line.children
     assert.equal(number.value, amount)
     assert.equal(suffix.children[0].value, unit)
-    assert.equal(caption.children[0].value, 'Tokens')
+    assert.equal(caption.children[0].value, 'tok')
     assert(caption.children[0].font.size < suffix.children[0].font.size)
     assert(caption.padding[2] > suffix.padding[2])
   }
@@ -206,6 +239,29 @@ function fixture(updatedAt, total = 1) {
   }
 }
 
+test('accepts a complete official AGY quota or a fresh snapshot with only the required providers', () => {
+  const accepts = runInNewContext(functions + '; isCompleteSnapshot', { agentIds, quotaAgentIds })
+  const without = fixture(newStamp)
+  const agy = { id: 'antigravity', source: 'antigravity-cli', windows: [
+    { label: 'Gemini · Five Hour · 5h', percent: 0, resetsAt: null },
+    { label: 'Gemini · Weekly · weekly', percent: 0.25, resetsAt: newerStamp },
+    { label: 'Claude and GPT · Weekly · weekly', percent: 1, resetsAt: null },
+  ] }
+  const withAgy = structuredClone(without)
+  withAgy.quota.agents.push(agy)
+  assert(accepts(withAgy))
+  assert(accepts(without))
+  const withoutUnverifiedQuota = runInNewContext(functions + '; withoutUnverifiedQuota')
+  const legacy = { ...withAgy, quota: { ...withAgy.quota, agents: [...without.quota.agents, { ...agy, source: undefined }] } }
+  assert(!accepts(legacy))
+  const sanitized = withoutUnverifiedQuota(legacy)
+  assert(accepts(sanitized))
+  assert.equal(sanitized.quota.agents.length, 2)
+  assert.deepEqual(sanitized.usage, without.usage)
+  assert(!accepts({ ...withAgy, quota: { ...withAgy.quota, agents: [without.quota.agents[0], agy, agy] } }))
+})
+
+
 function client(settings, diskFiles = new Map()) {
   const pending = []
   const disk = {
@@ -236,9 +292,6 @@ const ok = body => ({ code: 200, body })
 test('coherent shared widgets reject legacy and partial generations and retain last-known whole generation', async () => {
   const c = client(settings)
   assert(c.api.isCompleteSnapshot(fixture(oldStamp, 0)))
-  const oldContract = fixture(oldStamp)
-  oldContract.quota.agents.push({ ...oldContract.quota.agents[0], id: "antigravity" })
-  assert.equal(c.api.isCompleteSnapshot(oldContract), false)
   assert.equal(c.api.isCompleteSnapshot({ ...fixture(oldStamp), updatedAt: undefined }), false)
   const missing = fixture(newStamp)
   missing.usage.agents[1].cached = null
@@ -296,13 +349,13 @@ test('Scriptable keeps the snapshot-selected bucket, numerical value and bar aft
   ] }
   const output = []
   const barValues = []
-  const stack = { addSpacer() {} }
+  const stack = { setPadding() {}, addSpacer() {} }
   const render = runInNewContext('(() => {'
     + script.slice(script.indexOf('function quotaExpired('), script.indexOf('function rule('))
     + script.slice(script.indexOf('function smallQuota('), script.indexOf('function todayPanel('))
     + '; return { quotaCell, smallQuota } })()', {
     slot: () => stack, horizontal: () => stack, identity() {}, bar: (_s, _w, _h, value) => barValues.push(value),
-    text: (_s, value) => output.push(value),
+    text: (_s, value) => { output.push(value); return {} },
     palette: { secondary: 'secondary', primary: 'primary' },
     Font: { mediumSystemFont() {}, semiboldMonospacedSystemFont() {} },
   })

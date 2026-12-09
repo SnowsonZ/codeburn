@@ -13,6 +13,7 @@ type Provider = typeof providers[number]
 type Result = { quota: QuotaProvider; retryAfterSeconds?: number }
 type Options = {
   poll: Record<Provider, (signal: AbortSignal) => Promise<Result>>
+  pollAntigravity?: (signal: AbortSignal) => Promise<QuotaProvider>
   readBackoff: () => Promise<unknown>
   now: () => number
   timeoutMs: number
@@ -35,7 +36,7 @@ const defaults: Options = {
 }
 
 export function createWidgetQuotaReader(options: Partial<Options> = {}): (signal: AbortSignal) => Promise<QuotaProvider[]> {
-  const { poll, readBackoff, now, timeoutMs, diagnostic } = { ...defaults, ...options }
+  const { poll, pollAntigravity, readBackoff, now, timeoutMs, diagnostic } = { ...defaults, ...options }
   // Only admission/backoff survives a round, never credentials or previous quota
   // values. In particular, an uncancellable native decrypt cannot spawn a second
   // pending dialog or have its late result reused in the next round.
@@ -58,7 +59,7 @@ export function createWidgetQuotaReader(options: Partial<Options> = {}): (signal
         const blocked = persisted !== null && typeof persisted === 'object'
           ? persisted as Partial<Record<Provider, unknown>> : {}
         signal.throwIfAborted()
-        return Promise.all(providers.map(async id => {
+        const required = Promise.all(providers.map(async id => {
           const stored = blocked[id]
           const until = typeof stored === 'string' ? Date.parse(stored) : NaN
           const pending = inFlight.has(id)
@@ -95,6 +96,11 @@ export function createWidgetQuotaReader(options: Partial<Options> = {}): (signal
             inFlight.delete(id)
           }
         }))
+        const [rows, optional] = await Promise.all([
+          required,
+          pollAntigravity?.(signal).catch(() => null),
+        ])
+        return optional ? [...rows, optional] : rows
       })()])
     } finally {
       if (diagnostic && timeout.aborted && signal.reason === timeout.reason) {

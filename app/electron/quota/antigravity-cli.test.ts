@@ -5,8 +5,7 @@ import { PassThrough } from 'node:stream'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createAntigravityCliReader, decodeAntigravityCliUsage } from './antigravity-cli'
-import { fetchAntigravityQuotaWithCli } from './antigravity'
+import { createAntigravityCliReader, decodeAntigravityCliUsage, fetchAntigravityCliQuota } from './antigravity-cli'
 import usage from './fixtures/antigravity-cli-usage.json'
 
 vi.mock('node:child_process', { spy: true })
@@ -22,15 +21,9 @@ const alternateCounters = {
 }
 const stdout = JSON.stringify(usage)
 const agy = '/fake-home/.local/bin/agy'
-const hardenedArgs = [
-  '--disable-slash-commands=false', '--settings', '{"disableSlashCommands":false}',
-  '-p', '/usage', '--output-format', 'json', '--print-timeout', '10s',
-]
-const direct = {
-  platform: 'darwin',
-  execFile: async () => ({ stdout: '' }),
-  request: vi.fn(async () => { throw new Error('unexpected RPC') }),
-}
+const hardenedArgs = ['usage', '--json']
+const help = 'Usage of agy:\n  -p Prompt\n\nAvailable subcommands:\n  usage           Show account quota usage\n'
+const active = () => new AbortController().signal
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 
@@ -93,6 +86,14 @@ describe('official Antigravity CLI output', () => {
     expect(decodeAntigravityCliUsage(malformedGroup)).toEqual([])
   })
 
+  it('rejects duplicate model windows even when their bucket labels differ', () => {
+    expect(decodeAntigravityCliUsage(withBuckets([exhausted, { ...exhausted, name: 'Other', remaining_fraction: 1 }]))).toEqual([])
+    expect(decodeAntigravityCliUsage(withBuckets([
+      { ...exhausted, window: '5h' },
+      { ...exhausted, window: 'Five Hour', name: 'Other' },
+    ]))).toEqual([])
+  })
+
   it('skips explicitly disabled rows and allows an omitted reset on an active zero', () => {
     const disabled = { disabled: true }
     expect(decodeAntigravityCliUsage(withBuckets([disabled]))).toEqual([])
@@ -102,13 +103,13 @@ describe('official Antigravity CLI output', () => {
   })
 })
 
-describe('desktop Antigravity fallback', () => {
+describe('desktop Antigravity quota command', () => {
   it('lets Plans use a validated read already started by a widget', async () => {
     let enter!: () => void
     let finish!: (text: string) => void
     const entered = new Promise<void>(resolve => { enter = resolve })
     const run = vi.fn(async (_file: string, args: string[]) => {
-      if (args[0] === '--version') return '1.5.16'
+      if (args[0] === '--help') return help
       enter()
       return new Promise<string>(resolve => { finish = resolve })
     })
@@ -121,51 +122,12 @@ describe('desktop Antigravity fallback', () => {
     expect(await cancelledRead).toBeNull()
 
     const plansReader = vi.fn(cli)
-    const plans = fetchAntigravityQuotaWithCli({ ...direct, cli: plansReader, joinCurrentCliRead: true })
+    const plans = fetchAntigravityCliQuota(active(), true, plansReader)
     await vi.waitFor(() => expect(plansReader).toHaveBeenCalledOnce())
     finish(stdout)
     expect(await widget).toHaveLength(4)
     expect(await plans).toMatchObject({ connection: 'connected', source: 'antigravity-cli' })
-    expect(run.mock.calls.map(([, args]) => args)).toEqual([['--version'], hardenedArgs])
-  })
-
-  it('prefers usable CSRF-protected legacy windows and recovers on discovery failure', async () => {
-    const request = vi.fn(async () => ({
-      status: 200,
-      text: JSON.stringify({ groups: [{ displayName: 'Direct', buckets: [{ bucketId: 'week', remainingFraction: 0 }] }] }),
-    }))
-    const cli = vi.fn(async () => decodeAntigravityCliUsage(usage))
-    const quota = await fetchAntigravityQuotaWithCli({
-      ...direct, cli, request,
-      execFile: async file => ({
-        stdout: file === 'ps' ? '1234 /Applications/Antigravity.app/language_server --app_data_dir antigravity --csrf_token fixture --extension_server_port 54321' : '',
-      }),
-    })
-    expect(quota.primary?.label).toBe('Direct · week')
-    expect(request).toHaveBeenCalledWith(54321, true, expect.any(String), '{}', 'fixture')
-    expect(cli).not.toHaveBeenCalled()
-    vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const recovered = await fetchAntigravityQuotaWithCli({
-      ...direct, cli, execFile: async () => { throw new Error('fixture discovery failure') },
-    })
-    expect(recovered).toMatchObject({ connection: 'connected', source: 'antigravity-cli', primary: { percent: 1 } })
-    expect(direct.request).not.toHaveBeenCalled()
-  })
-
-  it('falls back when the protected server provides only disabled and out-of-range windows', async () => {
-    const cli = vi.fn(async () => decodeAntigravityCliUsage(usage))
-    const result = await fetchAntigravityQuotaWithCli({
-      ...direct, cli,
-      execFile: async file => ({
-        stdout: file === 'ps' ? '1234 /Applications/Antigravity.app/language_server --app_data_dir antigravity --csrf_token fixture --extension_server_port 54321' : '',
-      }),
-      request: async () => ({ status: 200, text: JSON.stringify({ groups: [{ buckets: [
-        { bucketId: 'disabled', disabled: true, remainingFraction: 0 },
-        { bucketId: 'invalid', remainingFraction: 2 },
-      ] }] }) }),
-    })
-    expect(cli).toHaveBeenCalledOnce()
-    expect(result.source).toBe('antigravity-cli')
+    expect(run.mock.calls.map(([, args]) => args)).toEqual([['--help'], hardenedArgs])
   })
 
   it('spawns without shell, stdin or inherited credentials and kills excess output', async () => {
@@ -173,7 +135,7 @@ describe('desktop Antigravity fallback', () => {
     const mockSpawn = vi.mocked(spawn).mockImplementation((_file, args) => {
       const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill })
       queueMicrotask(() => {
-        if (Array.isArray(args) && args[0] === '--version') child.stdout.write('agy version 1.5.14')
+        if (Array.isArray(args) && args[0] === '--help') child.stderr.write(help)
         else {
           child.stdout.write(stdout)
           child.stderr.write(Buffer.alloc(256 * 1024))
@@ -185,7 +147,7 @@ describe('desktop Antigravity fallback', () => {
     const cli = createAntigravityCliReader({ executable: async () => agy })
     expect(await cli()).toBeNull()
     expect(mockSpawn.mock.calls.map(([file, args]) => [file, args])).toEqual([
-      [agy, ['--version']],
+      [agy, ['--help']],
       [agy, hardenedArgs],
     ])
     for (const [, , options] of mockSpawn.mock.calls) {
@@ -199,30 +161,21 @@ describe('desktop Antigravity fallback', () => {
     expect(kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
   })
 
-  it('uses only the fixed read-only arguments after the version gate', async () => {
-    const run = vi.fn(async (_path: string, args: string[]) => args[0] === '--version' ? '1.5.14\n' : stdout)
+  it('uses only the registered quota command and never falls back to print mode', async () => {
+    const run = vi.fn(async (_path: string, args: string[]) => args[0] === '--help' ? help : stdout)
     const cli = createAntigravityCliReader({ executable: async () => agy, run })
-    expect((await fetchAntigravityQuotaWithCli({ ...direct, cli })).primary?.percent).toBe(1)
-    expect(run.mock.calls.map(([file, args]) => [file, args])).toEqual([
-      [agy, ['--version']],
-      [agy, hardenedArgs],
-    ])
-    for (const version of ['1.5.15', '1.5.16']) {
-      run.mockClear().mockResolvedValueOnce(version).mockResolvedValueOnce(stdout)
-      expect((await fetchAntigravityQuotaWithCli({ ...direct, cli })).connection).toBe('connected')
-      expect(run.mock.calls.map(([, args]) => args)).toEqual([['--version'], hardenedArgs])
-    }
-    for (const version of ['1.1.11', '1.5.12', '1.5.13', '1.5.17', '2.0.0', '1.5.14-rc.1']) {
-      run.mockClear().mockResolvedValue(version)
-      expect((await fetchAntigravityQuotaWithCli({ ...direct, cli })).connection).toBe('disconnected')
-      expect(run.mock.calls.map(([, args]) => args)).toEqual([['--version']])
-    }
+    const row = await fetchAntigravityCliQuota(active(), false, cli)
+    expect(row).toMatchObject({ connection: 'connected', source: 'antigravity-cli', primary: { percent: 1 } })
+    expect(run.mock.calls).toEqual([[agy, ['--help'], expect.any(AbortSignal)], [agy, hardenedArgs, expect.any(AbortSignal)]])
+    run.mockClear().mockResolvedValueOnce('Available subcommands:\n  update   Update CLI\n')
+    expect((await fetchAntigravityCliQuota(active(), false, cli)).connection).toBe('disconnected')
+    expect(run.mock.calls.map(([, args]) => args)).toEqual([['--help']])
   })
 
   it('times out, rejects overlapping calls and discards a late answer', async () => {
     vi.useFakeTimers()
     let finish!: (value: string) => void
-    const run = vi.fn(async (_file: string, args: string[]) => args[0] === '--version' ? '1.5.14'
+    const run = vi.fn(async (_file: string, args: string[]) => args[0] === '--help' ? help
       : new Promise<string>(resolve => { finish = resolve }))
     const cli = createAntigravityCliReader({ executable: async () => agy, run, timeoutMs: 25 })
     const first = cli()
@@ -234,7 +187,7 @@ describe('desktop Antigravity fallback', () => {
     expect(run).toHaveBeenCalledTimes(2)
     finish(stdout)
     await vi.advanceTimersByTimeAsync(0)
-    run.mockResolvedValueOnce('1.5.14').mockResolvedValueOnce(stdout)
+    run.mockResolvedValueOnce(help).mockResolvedValueOnce(stdout)
     expect(await cli()).toHaveLength(4)
     expect(run).toHaveBeenCalledTimes(4)
   })
@@ -242,7 +195,7 @@ describe('desktop Antigravity fallback', () => {
   it('cancels promptly on disconnect and suppresses rejected or oversized output', async () => {
     const parent = new AbortController()
     const run = vi.fn(async (_file: string, args: string[], signal: AbortSignal) => {
-      if (args[0] === '--version') return '1.5.14'
+      if (args[0] === '--help') return help
       return new Promise<string>((_resolve, reject) => {
         signal.addEventListener('abort', () => reject(Error('private output')), { once: true })
         parent.abort()
@@ -250,11 +203,11 @@ describe('desktop Antigravity fallback', () => {
     })
     const cli = createAntigravityCliReader({ executable: async () => agy, run })
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    expect((await fetchAntigravityQuotaWithCli({ ...direct, cli, signal: parent.signal })).connection).toBe('transientFailure')
+    expect((await fetchAntigravityCliQuota(parent.signal, false, cli)).connection).toBe('transientFailure')
     expect(warn).not.toHaveBeenCalled()
     const oversized = createAntigravityCliReader({ executable: async () => agy,
-      run: async (_file, args) => args[0] === '--version' ? '1.5.14' : stdout + ' '.repeat(1024 * 1024) })
-    expect((await fetchAntigravityQuotaWithCli({ ...direct, cli: oversized })).connection).toBe('transientFailure')
+      run: async (_file, args) => args[0] === '--help' ? help : stdout + ' '.repeat(1024 * 1024) })
+    expect((await fetchAntigravityCliQuota(active(), false, oversized)).connection).toBe('transientFailure')
   })
 
   it('kills a child when cancellation lands before the spawn listener is registered', async () => {
@@ -262,9 +215,9 @@ describe('desktop Antigravity fallback', () => {
     const kill = vi.fn()
     const mockSpawn = vi.mocked(spawn).mockImplementation((_file, args) => {
       const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill })
-      if (Array.isArray(args) && args[0] === '--version') {
+      if (Array.isArray(args) && args[0] === '--help') {
         queueMicrotask(() => {
-          child.stdout.write('1.5.14')
+          child.stderr.write(help)
           child.emit('close', 0, null)
         })
       } else {

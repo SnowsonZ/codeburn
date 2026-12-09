@@ -47,7 +47,6 @@ struct SettingsView: View {
         case CapacityDockProvider.kimiCode.id: store.kimiLoadState == .loaded
         case CapacityDockProvider.gemini.id: store.geminiLoadState == .loaded
         case CapacityDockProvider.copilot.id: store.copilotLoadState == .loaded
-        case CapacityDockProvider.antigravity.id: store.antigravityLoadState == .loaded
         default: store.capacityDockProviderIsConnected(provider)
         }
     }
@@ -153,7 +152,6 @@ struct SettingsView: View {
         case "kimi": KimiSettingsTab()
         case "gemini": GeminiSettingsTab()
         case "copilot": CopilotSettingsTab()
-        case "antigravity": AntigravitySettingsTab()
         case "about": AboutSettingsTab()
         default:
             if let provider = CapacityDockProvider(rawValue: selection.wrappedValue) {
@@ -1690,136 +1688,6 @@ private struct CopilotConnectionRow: View {
                 .buttonStyle(.borderedProminent)
         case .notBootstrapped:
             Button(L("Connect")) { Task { await store.connectCopilot() } }
-                .buttonStyle(.borderedProminent)
-        case .bootstrapping:
-            ProgressView().controlSize(.small)
-        }
-    }
-}
-
-// MARK: - Antigravity
-
-private struct AntigravitySettingsTab: View {
-    var body: some View {
-        Form {
-            Section(L("Connection")) {
-                AntigravityConnectionRow()
-            }
-            Section {
-                Text(L("Antigravity live-quota tracking talks to the Antigravity app's local language server on 127.0.0.1 only. Nothing leaves the machine and no credential files are read. If it shows as disconnected, start the Antigravity app, then click Reconnect."))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            } header: {
-                Text(L("How it works"))
-            }
-        }
-        .formStyle(.grouped)
-        .padding()
-    }
-}
-
-private struct AntigravityConnectionRow: View {
-    @Environment(AppStore.self) private var store
-    @State private var showDisconnectConfirm = false
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: stateIcon)
-                .font(.system(size: 18))
-                .foregroundStyle(stateTint)
-                .frame(width: 22)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(stateTitle)
-                    .font(.system(size: 12, weight: .semibold))
-                Text(stateDetail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Spacer()
-            actionButton
-        }
-        .padding(.vertical, 4)
-    }
-
-    private var stateIcon: String {
-        switch store.antigravityLoadState {
-        case .loaded: return "checkmark.circle.fill"
-        case .terminalFailure: return "exclamationmark.triangle.fill"
-        case .transientFailure: return "clock.arrow.circlepath"
-        case .bootstrapping, .loading: return "ellipsis.circle"
-        case .notBootstrapped, .dormant, .noCredentials: return "link.circle"
-        case .failed: return "xmark.circle"
-        }
-    }
-
-    private var stateTint: Color {
-        switch store.antigravityLoadState {
-        case .loaded: return .green
-        case .terminalFailure, .failed: return .red
-        case .transientFailure: return .orange
-        default: return .secondary
-        }
-    }
-
-    private var stateTitle: String {
-        switch store.antigravityLoadState {
-        case .loaded: return L("Connected")
-        case let .terminalFailure(reason): return reason ?? L("Reconnect required")
-        case .transientFailure: return L("Backing off")
-        case .bootstrapping: return L("Connecting…")
-        case .loading: return L("Refreshing…")
-        case .dormant: return L("Ready")
-        case .notBootstrapped, .noCredentials: return L("Not connected")
-        case .failed: return L("Couldn't load Antigravity quota")
-        }
-    }
-
-    private var stateDetail: String {
-        switch store.antigravityLoadState {
-        case .loaded:
-            if let plan = store.antigravityUsage?.plan {
-                return L("Plan: %@", plan)
-            }
-            return L("Live quota tracked from the local Antigravity server.")
-        case .terminalFailure:
-            return L("Start the Antigravity app, then click Reconnect.")
-        case .transientFailure: return store.antigravityError ?? L("Local probe failed; auto-retrying.")
-        case .bootstrapping: return L("Probing the local Antigravity language server.")
-        case .loading: return L("Background refresh in progress.")
-        case .dormant: return L("Tap Load Quota to probe the local Antigravity server.")
-        case .notBootstrapped:
-            return L("Start the Antigravity app first, then click Connect.")
-        case .noCredentials:
-            return L("No local Antigravity server found. Start the Antigravity app, then click Reconnect.")
-        case .failed: return store.antigravityError ?? ""
-        }
-    }
-
-    @ViewBuilder
-    private var actionButton: some View {
-        switch store.antigravityLoadState {
-        case .loaded, .transientFailure, .loading:
-            Button(L("Disconnect")) { showDisconnectConfirm = true }
-                .confirmationDialog(
-                    L("Disconnect Antigravity?"),
-                    isPresented: $showDisconnectConfirm
-                ) {
-                    Button(L("Disconnect"), role: .destructive) {
-                        store.disconnectAntigravity()
-                    }
-                    Button(L("Cancel"), role: .cancel) {}
-                } message: {
-                    Text(L("CodeBurn will stop tracking Antigravity quota. Nothing is read from or written to disk. The Antigravity app keeps working."))
-                }
-        case .terminalFailure, .noCredentials, .failed:
-            Button(L("Reconnect")) { Task { await store.bootstrapAntigravity() } }
-                .buttonStyle(.borderedProminent)
-        case .dormant:
-            Button(L("Load Quota")) { Task { await store.bootstrapAntigravity() } }
-                .buttonStyle(.borderedProminent)
-        case .notBootstrapped:
-            Button(L("Connect")) { Task { await store.bootstrapAntigravity() } }
                 .buttonStyle(.borderedProminent)
         case .bootstrapping:
             ProgressView().controlSize(.small)

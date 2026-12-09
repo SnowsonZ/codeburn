@@ -20,12 +20,14 @@ Subscription tracking for Claude Pro, Claude Max, Cursor Pro, Copilot (AI credit
 
 ## Provider quota
 
-`codeburn quota` reads how much of each provider's plan you have already spent, from the credentials the tools themselves keep on this machine. Claude, Codex, Gemini, GitHub Copilot and Kimi are read from their own signed-in sessions; Antigravity is read from its local language server.
+`codeburn quota` reads how much of each provider's plan you have already spent, from the credentials the tools themselves keep on this machine. Claude, Codex, Gemini, GitHub Copilot and Kimi are read from their own signed-in sessions.
 
 ```bash
 codeburn quota               # table of every provider and its windows
 codeburn quota --format json # machine-readable, pipe to jq
 ```
+
+Antigravity quota is available only in the supported macOS Electron app and its widget publisher, through the official `agy usage --json` subcommand. If the installed CLI does not support it, is unavailable, or fails to return a valid signed-in quota report, the quota is unavailable and other providers remain independent. The standalone native menu bar, Windows, and `codeburn quota` do not probe Antigravity. Saved historical usage is separate from account quota.
 
 Providers you are not signed in to are listed with `available: false` and no error. Reads run in parallel with a short per-provider timeout, and the command always exits 0 so a status bar or tray can poll it safely.
 

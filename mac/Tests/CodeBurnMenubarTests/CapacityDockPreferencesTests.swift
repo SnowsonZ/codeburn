@@ -85,11 +85,11 @@ struct CapacityDockPreferencesTests {
         #expect(docked.normalizedVerticalOffset == 0.36)
     }
 
-    @Test("every audited provider can be selected for Capacity Dock")
+    @Test("the quota dock excludes the historical-usage-only provider")
     func supportsCompleteProviderCatalog() {
-        #expect(CapacityDockPreferences.supportedProviders.count == 71)
+        #expect(CapacityDockPreferences.supportedProviders.count == 70)
         #expect(CapacityDockPreferences.supportedProviders.map(\.rawValue)
-            == ProviderConnectionCatalog.providers.map(\.id))
+            == ProviderConnectionCatalog.providers.map(\.id).filter { $0 != "antigravity" })
         #expect(CapacityDockProvider(rawValue: "openrouter")?.displayName == "OpenRouter")
         #expect(CapacityDockProvider(rawValue: "unknown") == nil)
     }
@@ -108,6 +108,19 @@ struct CapacityDockPreferencesTests {
 
         #expect(snapshot.selectedProviders == [.claude, .gemini, .copilot])
         #expect(snapshot.preferredProvider == .claude)
+    }
+
+    @Test("stored Antigravity quota tiles cannot be restored")
+    func removesRetiredQuotaProviderOnLoad() {
+        let (defaults, suiteName) = defaults()
+        defer { TestDefaults.forget(suiteName) }
+        defaults.set(["antigravity", "codex"], forKey: CapacityDockPreferences.selectedProvidersKey)
+        defaults.set("antigravity", forKey: CapacityDockPreferences.preferredProviderKey)
+
+        let snapshot = CapacityDockPreferences.load(defaults: defaults)
+
+        #expect(snapshot.selectedProviders == [.codex])
+        #expect(snapshot.preferredProvider == .codex)
     }
 
     @Test("an empty selection recovers to Codex")
@@ -187,7 +200,7 @@ struct CapacityDockPreferencesTests {
         let devin = try #require(CapacityDockProvider(rawValue: "devin"))
         let commandcode = try #require(CapacityDockProvider(rawValue: "commandcode"))
         let cursor = try #require(CapacityDockProvider(rawValue: "cursor"))
-        let current: [CapacityDockProvider] = [.claude, .antigravity, .copilot, devin, commandcode]
+        let current: [CapacityDockProvider] = [.claude, .gemini, .copilot, devin, commandcode]
         defaults.set(current.map(\.rawValue), forKey: CapacityDockPreferences.selectedProvidersKey)
         CapacityDockPreferences.setPreferredProvider(commandcode, defaults: defaults)
 

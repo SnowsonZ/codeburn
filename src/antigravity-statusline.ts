@@ -4,10 +4,7 @@ import { dirname, join } from 'path'
 import { homedir } from 'os'
 
 import { getCodeburnCacheDir } from './cache-dir.js'
-import {
-  recordAntigravityStatusLinePayload,
-  snapshotAntigravityStatusLinePayload,
-} from './providers/antigravity.js'
+import { recordAntigravityStatusLinePayload } from './providers/antigravity.js'
 import {
   buildPersistentCodeburnLookupPath,
   resolvePersistentCodeburnPathFromPath,
@@ -177,9 +174,8 @@ export async function runAgyStatusLineHook(): Promise<void> {
     const input = await readStdin()
     const payload = input.trim() ? JSON.parse(input) : null
     await recordAntigravityStatusLinePayload(payload)
-    await snapshotAntigravityStatusLinePayload(payload)
   } catch {
     // Status line hooks run inside the user's terminal UI. Never surface parser
-    // or transient RPC failures there; the next status line update can retry.
+    // or local capture failures there; the next status line update can retry.
   }
 }

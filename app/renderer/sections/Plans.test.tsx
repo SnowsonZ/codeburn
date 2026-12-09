@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { setActiveCurrency } from '../lib/format'
 import { __resetPolledMemo } from '../hooks/usePolled'
 import type { JsonPlanSummary, QuotaProvider, StatusJson } from '../lib/types'
-import { Plans } from './Plans'
+import { Plans, stabilizeQuota } from './Plans'
 
 const { getPlans, getQuota } = vi.hoisted(() => ({
   getPlans: vi.fn<(period: string) => Promise<StatusJson>>(),
@@ -97,6 +97,18 @@ function quotaProviders(): QuotaProvider[] {
     },
   ]
 }
+
+it('does not stabilize a persisted or failed Antigravity row as a current quota', () => {
+  const window = { label: 'Weekly', percent: 0.35, resetsAt: null }
+  const row: QuotaProvider = { provider: 'antigravity', connection: 'connected', primary: window,
+    details: [window], planLabel: null, footerLines: [] }
+  const known = new Map()
+  expect(stabilizeQuota([row], known, 1)).toEqual([])
+  const official = { ...row, source: 'antigravity-cli' as const }
+  expect(stabilizeQuota([official], known, 2)).toEqual([official])
+  const failed = { ...official, connection: 'disconnected' as const, primary: null, details: [] }
+  expect(stabilizeQuota([failed], known, 3)).toEqual([failed])
+})
 
 describe('Plans', () => {
   beforeEach(() => {

@@ -58,8 +58,29 @@ test('private endpoint projects only quota fields and fails closed without a usa
     await save({ ...generation, usage: { ...generation.usage, agents: generation.usage.agents.map((agent, i) => ({ ...agent, cached: i ? 0 : null })) } })
     assert.equal((await fetch(snapshotUrl, { headers })).status, 503)
 
-    await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, { ...generation.quota.agents[0], id: "antigravity" }] } })
-    assert.equal((await fetch(snapshotUrl, { headers })).status, 503)
+    const agy = {
+      id: 'antigravity',
+      source: 'antigravity-cli',
+      windows: [
+        { label: 'Gemini Models · weekly', percent: 0.2, resetsAt: null },
+        { label: 'Gemini Models · Five Hour', percent: 0, resetsAt: '2026-11-20T05:00:00.000Z' },
+        { label: 'Claude and GPT models · Weekly', percent: 1, resetsAt: null },
+      ],
+    }
+    await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, agy] } })
+    const expanded = await fetch(snapshotUrl, { headers })
+    assert.equal(expanded.status, 200)
+    assert.deepEqual((await expanded.json()).quota.agents.at(-1), { ...agy, stale: false })
+    await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, { ...agy, source: undefined }] } })
+    const legacyAgy = await fetch(snapshotUrl, { headers })
+    assert.equal(legacyAgy.status, 200)
+    const preserved = await legacyAgy.json()
+    assert.deepEqual(preserved.quota.agents.map(row => row.id), quotaAgents)
+    assert.deepEqual(preserved.usage.agents.map(row => row.id), agents)
+    for (const bad of [{ ...agy, id: 'codex' }, { ...agy, windows: [] }, { ...agy, stale: true }]) {
+      await save({ ...generation, quota: { ...generation.quota, agents: [...generation.quota.agents, bad] } })
+      assert.equal((await fetch(snapshotUrl, { headers })).status, 503)
+    }
     await save(generation)
     const response = await fetch(url, { headers })
     assert.equal(response.status, 200)

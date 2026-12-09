@@ -108,10 +108,18 @@ private struct QuotaWindow: Decodable {
     }
 
     var modelPeriod: QuotaPeriod? {
-        guard let separator = label.range(of: " · ") else { return nil }
-        let bucket = label[separator.upperBound...].lowercased().replacingOccurrences(of: "-", with: " ")
-        if bucket.contains("five hour") || bucket.contains("5 hour") { return .fiveHours }
-        if bucket.contains("weekly") { return .weekly }
+        let parts = label.components(separatedBy: " · ")
+        guard parts.count >= 2 else { return nil }
+        let period = parts.last!.lowercased().replacingOccurrences(of: "-", with: " ")
+        if parts.count == 3 {
+            switch period {
+            case "5h", "5 hour", "five hour": return .fiveHours
+            case "week", "weekly": return .weekly
+            default: return nil
+            }
+        }
+        if period.contains("five hour") || period.contains("5 hour") { return .fiveHours }
+        if period.contains("weekly") { return .weekly }
         return nil
     }
 
@@ -125,6 +133,7 @@ private struct QuotaAgent: Decodable {
     let id: Agent
     let windows: [QuotaWindow]
     var stale: Bool? = nil
+    var source: String? = nil
 
     func preferredWindow(atCommit date: Date?) -> QuotaWindow? {
         let atCommit = date.map { date in windows.filter { $0.isActive(at: date) } } ?? windows
@@ -166,6 +175,22 @@ private func modelQuotaRows(_ windows: [QuotaWindow]) -> [ModelQuotaRow] {
 private struct QuotaSnapshot: Decodable {
     let updatedAt: String
     let agents: [QuotaAgent]
+
+    private enum CodingKeys: String, CodingKey { case updatedAt, agents }
+
+    init(updatedAt: String, agents: [QuotaAgent]) {
+        self.updatedAt = updatedAt
+        self.agents = agents
+    }
+
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        let stamp = try data.decode(String.self, forKey: .updatedAt)
+        let rows = try data.decode([QuotaAgent].self, forKey: .agents)
+        // Retain required quota and the committed historical usage when an
+        // older publisher supplied an unverified optional balance.
+        self.init(updatedAt: stamp, agents: rows.filter { $0.id != .antigravity || $0.source == "antigravity-cli" })
+    }
 }
 
 private struct Snapshot: Decodable {
@@ -181,9 +206,9 @@ private struct Snapshot: Decodable {
         guard version == 1, let updatedAt, parseDate(updatedAt) != nil,
               let usage, let quota, usage.updatedAt == updatedAt, quota.updatedAt == updatedAt,
               usage.agents.count == Agent.allCases.count,
-              quota.agents.count == quotaAgents.count,
               Set(usage.agents.map(\.id)) == Set(Agent.allCases),
-              Set(quota.agents.map(\.id)) == quotaAgents,
+              quotaAgents.isSubset(of: Set(quota.agents.map(\.id))),
+              Set(quota.agents.map(\.id)).count == quota.agents.count,
               usage.days.count == 7, usage.days.last?.day == usage.day,
               Set(usage.days.map(\.day)).count == 7 else { return false }
         return usage.days.allSatisfy { row in
@@ -193,7 +218,7 @@ private struct Snapshot: Decodable {
             guard let tokens = row.tokens, let input = row.input, let cached = row.cached else { return false }
             return cached >= 0 && cached <= input && input <= tokens
         } && quota.agents.allSatisfy { row in
-            row.stale != true && !row.windows.isEmpty && row.windows.count <= 2 &&
+            row.stale != true && !row.windows.isEmpty && row.windows.count <= (row.id == .antigravity ? 24 : 2) &&
                 Set(row.windows.map(\.label)).count == row.windows.count && row.windows.allSatisfy { window in
                     window.label.utf16.count <= 120 && window.percent.isFinite &&
                         (0...1).contains(window.percent) && (window.resetsAt == nil || parseDate(window.resetsAt) != nil)
@@ -459,18 +484,18 @@ private struct QuotaGridMetrics {
         let dataRows = CGFloat(max(1, fixedDataRows + limit))
         let rowCount = dataRows + CGFloat(dividerCount)
         let pitch = budget / rowCount
-        let gap: CGFloat = large && pitch >= 24 ? 4 : pitch >= 16 ? 2 : 1
+        let gap: CGFloat = fixedDataRows <= 2 && modelRows == 0 && pitch >= 31 ? 5 : large && pitch >= 24 ? 4 : pitch >= 16 ? 2 : 1
         spacing = gap
         let divider = max(0, min(large ? 24 : 12, floor(pitch - gap)))
         dividerHeight = divider
         let remaining = budget - rowCount * gap - CGFloat(dividerCount) * divider
-        rowHeight = max(0, min(large ? 43 : 24, floor(remaining / dataRows)))
+        rowHeight = max(0, min(large ? 38 : 28, floor(remaining / dataRows)))
     }
 
-    var valueSize: CGFloat { min(18, max(7, floor(rowHeight * 0.84))) }
-    var valueWidth: CGFloat { max(32, ceil(valueSize * 2.5 + 3)) }
+    var valueSize: CGFloat { min(16, max(7, floor(rowHeight * 0.76))) }
+    var valueWidth: CGFloat { max(26, ceil(valueSize * 2.45 + 7)) }
     var iconSize: CGFloat { min(21, max(7, rowHeight - 2)) }
-    var barHeight: CGFloat { min(max(1, rowHeight - 2), round(valueSize * 1.2)) }
+    var cassetteHeight: CGFloat { min(max(1, rowHeight - 1), round(valueSize * 1.4)) }
 }
 
 private struct WidgetCard: View {
@@ -489,7 +514,6 @@ private struct WidgetCard: View {
     private let quotaProviderAxis: CGFloat = 11
     private let quotaIconGap: CGFloat = 3
     private var quotaIdentityWidth: CGFloat { large ? 48 : 38 }
-    private var quotaValueGap: CGFloat { large ? 7 : 4 }
     private var inset: CGFloat { wide ? 14 : 11 }
     private var updateAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.32) }
     private var usage: UsageSnapshot? { entry.snapshot?.usage }
@@ -720,7 +744,7 @@ private struct WidgetCard: View {
                     .foregroundStyle(detail ? finish.orange : secondaryColor)
             }
             if !detail {
-                Text("Tokens")
+                Text("tok")
                     .font(.system(size: wide ? 8 : 7, weight: .medium))
                     .foregroundStyle(secondaryColor)
                     .lineLimit(1).fixedSize(horizontal: true, vertical: false)
@@ -869,13 +893,14 @@ private struct WidgetCard: View {
         return GeometryReader { geometry in
             let metrics = QuotaGridMetrics(height: geometry.size.height, large: large, accountRows: accountRowCount,
                                            modelRows: models.count, hasAntigravity: antigravity != nil)
-            let gap: CGFloat = large ? 10 : 7
+            let gap: CGFloat = large ? 13 : 10
+            let compactAccounts = antigravity == nil && accountRowCount <= 2
             let column = max(0, (geometry.size.width - quotaIdentityWidth - 2 * gap) / 2)
             Grid(alignment: .leading, horizontalSpacing: gap, verticalSpacing: metrics.spacing) {
                 GridRow {
                     Color.clear.frame(width: quotaIdentityWidth, height: 1).accessibilityHidden(true)
-                    quotaColumnHeading(.fiveHours, column: column, metrics: metrics)
-                    quotaColumnHeading(.weekly, column: column, metrics: metrics)
+                    periodLabel(.fiveHours).frame(width: column)
+                    periodLabel(.weekly).frame(width: column)
                 }
                 .frame(height: metrics.headingHeight)
                 ForEach(accounts, id: \.id.rawValue) { account in
@@ -912,7 +937,7 @@ private struct WidgetCard: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compactAccounts ? .leading : .topLeading)
         }
     }
 
@@ -996,12 +1021,6 @@ private struct WidgetCard: View {
             .lineLimit(1)
     }
 
-    private func quotaColumnHeading(_ period: QuotaPeriod, column: CGFloat, metrics: QuotaGridMetrics) -> some View {
-        periodLabel(period)
-            .frame(width: max(0, column - metrics.valueWidth - quotaValueGap))
-            .frame(width: column, alignment: .leading)
-    }
-
     private func modelIcon(_ group: String, size: CGFloat) -> some View {
         let name = group.lowercased()
         let claude = name.contains("claude")
@@ -1082,12 +1101,21 @@ private struct WidgetCard: View {
     private func quotaCell(_ window: QuotaWindow?, metrics: QuotaGridMetrics, period: QuotaPeriod? = nil) -> some View {
         if let window {
             let expired = !window.isActive(at: entry.date)
-            HStack(spacing: quotaValueGap) {
-                cassette(window, height: metrics.barHeight).opacity(expired ? 0.55 : 1)
-                if expired { expiredQuotaBadge }
-                remainingValue(window, expired: expired).frame(width: metrics.valueWidth, alignment: .trailing)
+            HStack(spacing: 0) {
+                cassetteTape(window, height: metrics.cassetteHeight, expired: expired)
+                Rectangle().fill(ruleColor)
+                    .frame(width: 0.65, height: max(1, metrics.cassetteHeight - 6))
+                    .accessibilityHidden(true)
+                remainingValue(window, expired: expired)
+                    .frame(width: metrics.valueWidth)
             }
             .font(.system(size: metrics.valueSize, weight: .semibold, design: .monospaced))
+            .background(finish.cassetteWell.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
+            .overlay {
+                RoundedRectangle(cornerRadius: 4)
+                    .strokeBorder(window.remaining == 0 ? finish.eject.opacity(0.54) : ruleColor, lineWidth: 0.65)
+                    .accessibilityHidden(true)
+            }
             .frame(height: metrics.rowHeight)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel((period?.title ?? window.name) + " " + quotaAccessibilityTitle(window, expired: expired))
@@ -1098,30 +1126,30 @@ private struct WidgetCard: View {
         }
     }
 
-    private func cassette(_ window: QuotaWindow, height: CGFloat) -> some View {
+    private func cassetteTape(_ window: QuotaWindow, height: CGFloat, expired: Bool) -> some View {
         let proportion = window.remaining
         let tint = finish.orange
         return GeometryReader { geometry in
-            let spoolSize = min(geometry.size.height - 2, geometry.size.width * 0.21)
-            ZStack {
-                RoundedRectangle(cornerRadius: 3).fill(finish.cassetteWell)
-                RoundedRectangle(cornerRadius: 3).strokeBorder(proportion == 0 ? finish.eject.opacity(0.64) : ruleColor, lineWidth: 0.7)
+            let spoolSize = min(11, height - 3, geometry.size.width * 0.14)
+            HStack(spacing: 3) {
                 if proportion == 0 {
-                    Text(copy("耗尽", "EJECT")).font(.system(size: height > 14 ? 8 : 6.5, weight: .bold, design: .monospaced))
-                        .tracking(0.55).foregroundStyle(finish.eject)
+                    Text(copy("耗尽", "EJECT"))
+                        .font(.system(size: height > 14 ? 8 : 6.5, weight: .bold, design: .monospaced))
+                        .tracking(0.45).foregroundStyle(finish.eject)
                 } else {
-                    HStack(spacing: 2) {
-                        if spoolSize >= 5 {
-                            spool(remaining: proportion, tint: tint, side: spoolSize)
-                        }
-                        tapeProgress(proportion, tint: tint, height: min(6, height * 0.36), ticks: true)
-                        if spoolSize >= 5 {
-                            spool(remaining: 1 - proportion, tint: secondaryColor.opacity(0.65), side: spoolSize)
-                        }
+                    if spoolSize >= 5 {
+                        spool(remaining: proportion, tint: tint, side: spoolSize)
                     }
-                    .padding(.horizontal, 3)
+                    tapeProgress(proportion, tint: tint, height: min(6, height * 0.34), ticks: true)
+                    if spoolSize >= 5 && !expired {
+                        spool(remaining: 1 - proportion, tint: secondaryColor.opacity(0.65), side: spoolSize)
+                    }
                 }
+                if expired { expiredQuotaBadge }
             }
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(expired ? 0.62 : 1)
             .animation(updateAnimation, value: proportion)
         }
         .frame(height: height)

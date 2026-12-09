@@ -369,7 +369,7 @@ struct CapacityDockPresentationTests {
             eligibleIDs.contains($0.id)
         }
 
-        #expect(providers.map(\.id) == ["codex", "claude", "antigravity"])
+        #expect(providers.map(\.id) == ["codex", "claude"])
         #expect(!providers.contains { $0.id == "clinepass" })
     }
 

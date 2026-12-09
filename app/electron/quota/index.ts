@@ -2,6 +2,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { readBigModelApiKey } from '../bigmodel-key'
+import { fetchAntigravityCliQuota } from './antigravity-cli'
 import { claudeConfigDir, fetchClaudeQuota } from './claude'
 import { fetchCodexQuota } from './codex'
 import { fetchCopilotQuota } from './copilot'
@@ -23,6 +24,7 @@ type QuotaDeps = {
   codex: (options: FetcherOptions) => Promise<FetchResult>
   gemini: (options: FetcherOptions) => Promise<FetchResult>
   copilot: (options: FetcherOptions) => Promise<FetchResult>
+  antigravity: (options: FetcherOptions) => Promise<FetchResult>
   kimi: (options: FetcherOptions) => Promise<FetchResult>
   zcode: (options: FetcherOptions) => Promise<FetchResult>
   grokbot: (options: FetcherOptions) => Promise<FetchResult>
@@ -34,13 +36,14 @@ type QuotaDeps = {
   refreshMs: number
 }
 
-const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'kimi', 'zcode', 'grokbot']
+const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot']
 
 const defaultDeps: QuotaDeps = {
   claude: options => fetchClaudeQuota({ ...options, configDir: claudeConfigDir() }),
   codex: fetchCodexQuota,
   gemini: fetchGeminiQuota,
   copilot: fetchCopilotQuota,
+  antigravity: async ({ signal }) => ({ quota: await fetchAntigravityCliQuota(signal, true) }),
   kimi: fetchKimiQuota,
   zcode: options => fetchZcodeQuota({
     ...options,
@@ -58,7 +61,8 @@ const defaultDeps: QuotaDeps = {
 }
 
 function unavailable(provider: ProviderName, connection: QuotaProvider['connection']): QuotaProvider {
-  return { provider, connection, primary: null, details: [], planLabel: null, footerLines: [] }
+  return { provider, connection, primary: null, details: [], planLabel: null, footerLines: [],
+    ...(provider === 'antigravity' ? { source: 'antigravity-cli' as const } : {}) }
 }
 
 /**
@@ -153,6 +157,10 @@ export class QuotaService {
     const blocked = await this.readBlocked()
     const run = async (provider: ProviderName): Promise<QuotaProvider> => {
       const retainOnFailure = (next: QuotaProvider): QuotaProvider => {
+        // No legacy or expired AGY balance may be carried across a failed poll.
+        if (provider === 'antigravity') {
+          return next.source === 'antigravity-cli' ? next : unavailable(provider, 'transientFailure')
+        }
         const previous = prior.find(item => item.provider === provider)
         // A keychain-less poll reporting `keychainUnchecked` is saying "I did not
         // look", which is never news: it must not overwrite what a forced check
@@ -162,7 +170,7 @@ export class QuotaService {
         if (!allowKeychain && next.connection === 'keychainUnchecked'
           && (previous?.connection === 'connected' || previous?.connection === 'accessDenied'
             || previous?.connection === 'terminalFailure')) return previous
-        if (previous?.connection !== 'connected' || previous.source === 'antigravity-cli') return next
+        if (previous?.connection !== 'connected') return next
         // Keychain-only credentials are invisible to a background (keychain-less)
         // poll; keep showing the live connection rather than flapping to
         // disconnected. A forced refresh re-reads the keychain and reveals truth.

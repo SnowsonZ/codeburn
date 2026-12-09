@@ -1,6 +1,6 @@
 # Antigravity
 
-Google Antigravity (CLI and IDE). CodeBurn discovers session files on disk and queries the local language-server RPC endpoint to parse them.
+Google Antigravity (CLI and IDE). CodeBurn reads previously recorded usage from disk only. It does not contact the Antigravity service or retrieve quota.
 
 - **Source:** `src/providers/antigravity.ts`
 - **Loading:** lazy via `src/providers/index.ts`. Lazy because the protobuf dependency is heavy.
@@ -8,26 +8,19 @@ Google Antigravity (CLI and IDE). CodeBurn discovers session files on disk and q
 
 ## Where it reads from
 
-CodeBurn discovers Antigravity sessions from local directories on disk, then queries the live language-server process (if running) to fetch detailed trajectory generator metadata:
+CodeBurn discovers Antigravity sessions in the following local directories:
 
 1. **Session Discovery:** It scans the following folders for `.pb` or `.db` files:
    - **Antigravity CLI:** `%USERPROFILE%\.gemini\antigravity-cli\conversations` (and `implicit`)
-   - **Antigravity App/older path:** `%USERPROFILE%\.gemini\antigravity\conversations`. The standalone app (2.19+, `language_server --standalone --subclient_type hub --app_data_dir antigravity`) writes here too: new conversations as `.db`, older ones stay `.pb`.
+   - **Antigravity App/older path:** `%USERPROFILE%\.gemini\antigravity\conversations`. New conversations use `.db`, older ones can be opaque `.pb`.
    - **Antigravity IDE:** `%USERPROFILE%\.gemini\antigravity-ide\conversations` (and `implicit`). The IDE also maintains VSCode-style global state at `%APPDATA%\Antigravity IDE\User\globalStorage\state.vscdb`, but that DB stores trajectory metadata (titles, timestamps, workspace paths) — not token usage. Token usage data still comes from the `.db` conversation files.
-2. **Language Server RPC Query:** It locates the active language-server process via `ps` on POSIX or `Get-CimInstance Win32_Process` on Windows. It extracts the port and CSRF token from the process arguments, and queries the local HTTPS RPC endpoint `GetCascadeTrajectoryGeneratorMetadata` to parse the session.
-3. **Cache Fallback:** If the language server is not running, it falls back to the local results cache.
-
-Antigravity exposes slightly different process flags across platforms:
-POSIX builds have used `--https_server_port` and `--csrf_token`; Windows
-builds can expose `--extension_server_port` and
-`--extension_server_csrf_token`. Both space-separated and `--flag=value`
-forms are supported. The parser identifies the target app type using the `--app-data-dir` flag (e.g., `antigravity`, `antigravity-cli`, or `antigravity-ide`).
+2. **Recorded usage:** SQLite conversation databases and previously captured status-line events contain historical token counts.
+3. **Legacy cache:** Older opaque `.pb` blobs can only contribute values already present in CodeBurn's current or prior historical cache. A miss means there are no decodable counts for that file, not proof of zero usage.
 
 For Antigravity CLI (`agy`), CodeBurn can also install an opt-in status line
 hook with `codeburn antigravity-hook install`. The hook records the CLI's
-sanitized `context_window.current_usage` payload while `agy` is still alive,
-without prompts or local working-directory paths. It also attempts a best-effort
-RPC snapshot for full response metadata. The installed command points at a
+sanitized `context_window.current_usage` payload the CLI itself supplies,
+without prompts or local working-directory paths. The installed command points at a
 persistent `codeburn` binary from PATH rather than a local build artifact, and
 running `codeburn antigravity-hook install` again repairs older CodeBurn-owned
 statusLine commands that used stale absolute paths. Remove it with `codeburn
@@ -63,13 +56,12 @@ Native Antigravity Desktop, IDE, and CLI sessions store structured state in SQLi
    - In-flight steps (`status = 2`) settle into subsequent generation records once completed.
    - User-cancelled turns (`status = 7`) commit partial token spend to `gen_metadata`.
 
-For older `.pb` files, cascade and response objects map to `ParsedProviderCall` directly via the language-server RPC.
+Older opaque `.pb` files are never queried. Retained cache entries keep their recorded timestamps.
 
 ## Accuracy
 
 The usage message is `exa.codeium_common_pb.ModelUsageStats`; field numbers
-come from the descriptor embedded in the `language_server` binary and match the
-RPC JSON names:
+in archived SQLite records are decoded as follows:
 
 | Field | Name | CodeBurn |
 |---|---|---|
@@ -84,18 +76,16 @@ RPC JSON names:
 | 11 | `response_id` | dedup key |
 
 - **Exact:** call count, input, output, thinking and cache-read tokens, from
-  both `.db` files and the RPC. Cache read is separate from input (it is often
+  the SQLite files. Cache read is separate from input (it is often
   larger), so it is priced at the cache-read rate on top of input.
 - **Estimated:** the model of `.db` calls that carry only a placeholder. The
   standalone app writes `model_enum=MODEL_PLACEHOLDER_M16` and
   `gemini-pro-default`, with no display name. CodeBurn maps the placeholder
-  through a small table taken from the app's own `GetAvailableModels` catalog
-  (6 Oct 2026, app 2.19.1): `M16` and `M37` are Gemini 3.1 Pro (High), `M36`
+  through a small table of prior observed model names: `M16` and `M37` are Gemini 3.1 Pro (High), `M36`
   Gemini 3.1 Pro (Low), `M84` Gemini 3.5 Flash (High), `M18` Gemini 3 Flash,
   `M35` Claude Sonnet 4.6, `M26` Claude Opus 4.6 (Thinking). These calls carry
   `costIsEstimated`, because a later app build can repoint a placeholder.
-  `.pb` calls resolve the placeholder through the live catalog at parse time
-  and are not flagged. Gemini 3.1 Pro prices as `gemini-3.1-pro-preview`:
+  Cached `.pb` values keep their original recorded attribution. Gemini 3.1 Pro prices as `gemini-3.1-pro-preview`:
   $2/M input, $12/M output, $0.20/M cache read, and $4/$18/$0.40 per request
   whose prompt (input + cache read) reaches 200,000 tokens. Google's rule is
   "over 200k", so a prompt of exactly 200,000 gets the higher rate one token
@@ -104,36 +94,24 @@ RPC JSON names:
   rows leave it out; they take the time of the generation's first step
   (`steps.metadata` #1), which equals `created_at` to the second wherever both
   exist. The file mtime is the last resort.
-- A placeholder that is in neither the table nor the live catalog stays
+- An unmapped placeholder stays
   unpriced and shows as `$0` under `codeburn models --unpriced`.
 
 ## Caching
 
-Custom file cache at `$CODEBURN_CACHE_DIR/antigravity-results.v<n>.json` (version 8, defaults to `~/.cache/codeburn/`). The unsuffixed `antigravity-results.json` is left for older binaries; a matching-version copy is adopted once and never overwritten. The cache is also used as the data source when the RPC endpoint is unavailable, not just as an optimization. Bumping the cache version forces a recompute.
+Custom file cache at `$CODEBURN_CACHE_DIR/antigravity-results.v<n>.json` (version 11, defaults to `~/.cache/codeburn/`). The unsuffixed `antigravity-results.json` is left for older binaries; a matching-version copy is adopted once and never overwritten. The cache can retain historical data for opaque files that cannot be decoded directly.
 
 ## Deduplication
 
-Per `<cascadeId>:<responseId>` for RPC data. The status line fallback collapses
+Per `<cascadeId>:<responseId>` for conversation data. The status line fallback collapses
 repeated identical usage snapshots, ignores singleton intermediate snapshots
 when a later stabilized usage total is observed for the same conversation, and
 uses positive deltas for monotonic snapshots so cumulative counters are not
 double-counted.
 
-## Quirks
+## Operational notes
 
-- **`.pb` conversations need the live process.** `.db` conversations are read straight from SQLite; `.pb` ones only through the RPC, so with Antigravity closed they come from the results cache. After a cache-version bump, a `.pb` cascade missing from the new file is served from the previous version's file (stored with `mtimeMs: -1`) until a run with Antigravity open re-fetches it.
-- `~/.gemini/antigravity-backup` is not scanned. On the machine checked it held only a copy of a conversation also under `antigravity` and `antigravity-ide`, which the cascade-id dedup would drop anyway.
-- **Antigravity CLI has a shorter capture window than the desktop app.** `agy`
-  exposes its language server only while the CLI session is active. The status
-  line hook closes that gap for future sessions; older CLI `.pb` files still
-  cannot be priced exactly unless an RPC snapshot was captured.
-- The 16 MB cap on RPC responses is necessary because individual cascades can balloon. Raising it risks OOM on the user's machine.
-
-## When fixing a bug here
-
-1. Reproducing the full provider path requires Antigravity running locally.
-   The unit tests cover process flag parsing and wrapped/unwrapped RPC response
-   extraction, but they do not stand up a live Antigravity RPC endpoint.
-2. Before any change, capture a sample protobuf response (anonymized) so future regressions can be tested against a recording.
-3. If the bug is "no data after Antigravity update", the protobuf schema may have shifted. The parser's response handling is the place to look.
-4. If the bug is "stale data", check whether the RPC is reachable; the cache fallback can mask connectivity issues.
+- `~/.gemini/antigravity-backup` is not scanned.
+- An opaque file with no saved history cannot contribute usage. This is not a measured zero. Usage analytics never launch Antigravity or attempt a network fallback.
+- Quota is separate: supported macOS Electron builds and their widgets use only the official `agy usage --json` subcommand where available. The standalone native menu bar, Windows, and repository quota CLI do not query Antigravity quotas.
+- Use synthetic SQLite, status-line, and cache fixtures to validate regressions without a live provider session.

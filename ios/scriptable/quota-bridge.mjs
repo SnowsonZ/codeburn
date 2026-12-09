@@ -44,13 +44,19 @@ function isoDate(value) {
 
 function quotaFields(quota) {
   if (!isDate(quota?.updatedAt) || !Array.isArray(quota.agents)) return null
-  const agents = quotaAgentIds.map(id => {
-    const row = quota.agents.find(entry => entry?.id === id)
-    const windows = Array.isArray(row?.windows) ? row.windows : []
+  const ids = quota.agents.length === agentIds.length ? agentIds : quotaAgentIds
+  if (quota.agents.length !== ids.length || !ids.every(id => quota.agents.filter(row => row?.id === id).length === 1)) return null
+  // Older producers published an undocumented optional row. Preserve the
+  // required commit but do not surface that row as an official balance.
+  const agents = ids.filter(id => id !== 'antigravity'
+    || quota.agents.find(row => row.id === id)?.source === 'antigravity-cli').map(id => {
+    const row = quota.agents.find(entry => entry.id === id)
+    const windows = Array.isArray(row.windows) ? row.windows : []
     return {
       id,
       stale: row?.stale === true,
-      windows: windows.slice(0, 2).filter(window =>
+      ...(id === 'antigravity' ? { source: 'antigravity-cli' } : {}),
+      windows: windows.slice(0, id === 'antigravity' ? 24 : 2).filter(window =>
         typeof window?.label === 'string' && window.label.length <= 120 &&
         Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1 &&
         (window.resetsAt === null || isDate(window.resetsAt))
@@ -87,8 +93,7 @@ function committedSnapshot(snapshot) {
   const quota = quotaFields(snapshot.quota)
   if (!usage || !quota || !agentIds.every(id =>
     snapshot.usage.agents.filter(row => row?.id === id).length === 1
-  ) || !quotaAgentIds.every(id => snapshot.quota.agents.filter(row => row?.id === id).length === 1) || snapshot.usage.agents.length !== agentIds.length ||
-      snapshot.quota.agents.length !== quotaAgentIds.length ||
+  ) || snapshot.usage.agents.length !== agentIds.length ||
       usage.agents.some(row => row.tokens === null || row.input === null || row.cached === null ||
         row.cached > row.input || row.input > row.tokens) ||
       quota.agents.some(row => row.stale || row.windows.length === 0 ||

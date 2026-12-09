@@ -15,7 +15,6 @@ export const MENUBAR_QUOTA_PROVIDERS = [
   'ClinePass',
   'Cursor',
   'Gemini',
-  'Antigravity',
   'Copilot',
   'Devin',
   'Z.ai',
