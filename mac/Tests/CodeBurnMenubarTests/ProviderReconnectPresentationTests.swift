@@ -7,7 +7,6 @@ struct ProviderReconnectPresentationTests {
         ProviderFilter.claude,
         .codex,
         .kimiCode,
-        .gemini,
         .copilot,
     ])
     func providerSpecificRecoveryCopy(_ provider: ProviderFilter) {

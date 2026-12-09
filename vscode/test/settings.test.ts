@@ -16,7 +16,7 @@ describe('readSettings', () => {
       statusBarFormat: 'cost',
       currency: '',
       provider: 'all',
-      quotaProviders: ['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot'],
+      quotaProviders: ['claude', 'codex', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot'],
       nodePath: '',
     })
   })
@@ -29,7 +29,7 @@ describe('readSettings', () => {
       'statusBar.format': 'loud',
       currency: 'eur',
       provider: '--provider; rm',
-      quotaProviders: ['codex', 'nope', 'claude'],
+      quotaProviders: ['codex', 'gemini', 'nope', 'claude'],
       nodePath: '  /usr/local/bin/node ',
     }))
     expect(settings.workspaceOnly).toBe(false)
@@ -61,7 +61,7 @@ describe('webviewSeed', () => {
     const seed = webviewSeed(readSettings(from({ defaultPeriod: 'week', refreshInterval: '5m', quotaProviders: ['claude'] })))
     expect(seed['codeburn.defaultPeriod']).toBe('week')
     expect(seed['codeburn.refreshInterval']).toBe('5m')
-    expect(JSON.parse(seed['codeburn.quotaDisabled']!)).toEqual(['codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot'])
+    expect(JSON.parse(seed['codeburn.quotaDisabled']!)).toEqual(['codex', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot'])
   })
 })
 

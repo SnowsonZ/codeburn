@@ -138,8 +138,8 @@ enum CapacityDockProviderSelection {
         isConnected: Bool,
         hasSavedCredential: Bool
     ) -> Bool {
-        isConnected || (
-            provider.catalogEntry.hasLiveCodeBurnQuotaAdapter && hasSavedCredential
+        CapacityDockPreferences.supportedProviders.contains(provider) && (
+            isConnected || (provider.catalogEntry.hasLiveCodeBurnQuotaAdapter && hasSavedCredential)
         )
     }
 
@@ -186,7 +186,7 @@ enum CapacityDockPreferences {
     static let manualSelectionKey = "CodeBurnCapacityDockManualSelection"
 
     static let defaultProvider: CapacityDockProvider = .codex
-    static let supportedProviders = CapacityDockProvider.allCases.filter { $0 != .antigravity }
+    static let supportedProviders = CapacityDockProvider.allCases.filter { $0 != .antigravity && $0 != .gemini }
     static let maxAutoProviders = 5
     static let defaultScale = 0.6
     static let scaleRange = 0.6 ... 1.2
@@ -331,7 +331,9 @@ enum CapacityDockPreferences {
         // ZCode app would otherwise seed two rings reporting the same numbers.
         // The deliberately configured Z.ai credential wins; pinning ZCode in
         // Settings always shows it regardless.
-        var seeded = connected.filter { !ProviderExplicitDisconnect.isSet($0.id, defaults: defaults) }
+        var seeded = connected.filter {
+            supportedProviders.contains($0) && !ProviderExplicitDisconnect.isSet($0.id, defaults: defaults)
+        }
         if seeded.contains(where: { $0.id == "zai" }) {
             seeded.removeAll { $0.id == "zcode" }
         }

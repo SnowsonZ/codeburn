@@ -20,7 +20,7 @@ Subscription tracking for Claude Pro, Claude Max, Cursor Pro, Copilot (AI credit
 
 ## Provider quota
 
-`codeburn quota` reads how much of each provider's plan you have already spent, from the credentials the tools themselves keep on this machine. Claude, Codex, Gemini, GitHub Copilot and Kimi are read from their own signed-in sessions.
+`codeburn quota` reads how much of each provider's plan you have already spent, from the credentials the tools themselves keep on this machine. Claude, Codex, GitHub Copilot and Kimi are read from their own signed-in sessions. CodeBurn no longer reads live Gemini Code Assist quota or reuses Gemini CLI sign-in. Historical Gemini usage from local session records is unaffected; Google’s developer APIs are separate. On Windows, use the matching official CodeBurn CLI. If the dock reports that the CLI is outdated, update the selected CLI before refreshing quota. Custom `CODEBURN_BIN` wrappers that drop the required quota capability flag are not supported for quota or its verification.
 
 ```bash
 codeburn quota               # table of every provider and its windows

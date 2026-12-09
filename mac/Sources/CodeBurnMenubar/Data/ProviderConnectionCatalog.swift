@@ -11,9 +11,8 @@ enum ProviderReferenceSourceMode: String, Codable, CaseIterable, Hashable, Senda
 
 /// User-facing connection semantics behind a provider's fetch sources.
 ///
-/// These are broader than raw fetch modes. Gemini's local OAuth probe is stored
-/// as an `api` source, while the credential the user experiences is still a
-/// local CLI OAuth session.
+/// Catalog modes describe available provider methods, not permission for
+/// CodeBurn to reuse a different application's credentials.
 enum ProviderAuthMethod: String, Codable, CaseIterable, Hashable, Sendable {
     case localAppOrCLI
     case oauth
@@ -68,7 +67,7 @@ enum ProviderConnectionCatalog {
         entry("factory", "Droid", [.automatic, .api, .web, .cli],
               [.localAppOrCLI, .apiTokenOrCloudCredentials, .cookieOrWebSession]),
         entry("fireworks", "Fireworks", [.automatic, .api], [.apiTokenOrCloudCredentials]),
-        entry("gemini", "Gemini", [.automatic, .api], [.localAppOrCLI, .oauth], live: true),
+        entry("gemini", "Gemini", [.automatic, .api], [.apiTokenOrCloudCredentials]),
         entry("antigravity", "Antigravity", [.automatic], [.none]),
         entry("copilot", "Copilot", [.automatic, .api],
               [.oauth, .apiTokenOrCloudCredentials, .cookieOrWebSession], live: true),

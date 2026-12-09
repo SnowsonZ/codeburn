@@ -73,7 +73,7 @@ On an older editor whose Node is below 22.15, CodeBurn looks for a Node.js 22.15
 - The extension has no telemetry.
 - The bundled CLI makes the same few requests it makes anywhere: model prices from LiteLLM and exchange rates (for a non-USD currency), each at most once a day, and, if you use Cursor, your own usage export from cursor.com with the Cursor app's login. `"cursorSync": false` in `~/.config/codeburn/config.json` turns that off.
 - Some dashboard actions reach the network only when you run them: scanning your local network for other devices, sharing a report, pushing usage to your own OTLP endpoint (sync, off until you set it up) and adding a plugin.
-- Plan quotas are read from each provider's own API with the login already on your machine, the same requests the CodeBurn desktop app makes. Remove a provider from `codeburn.quotaProviders` to stop them.
+- Plan quotas are read from each provider's own API with the login already on your machine, the same requests the CodeBurn desktop app makes. Remove a provider from `codeburn.quotaProviders` to stop them. Gemini local usage remains visible; live Gemini Code Assist quota is not queried.
 
 ## Works in
 

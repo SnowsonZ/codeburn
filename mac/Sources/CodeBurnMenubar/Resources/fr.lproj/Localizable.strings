@@ -126,8 +126,6 @@
 "Run `codex login` in your terminal, then click Reconnect." = "Exécutez `codex login` dans votre terminal, puis cliquez sur Reconnecter.";
 "Kimi Code credentials need to be refreshed." = "Les identifiants Kimi Code doivent être actualisés.";
 "Run the Kimi CLI once to refresh your login, then click Reconnect." = "Lancez la CLI Kimi une fois pour actualiser votre connexion, puis cliquez sur Reconnecter.";
-"Gemini credentials need to be refreshed." = "Les identifiants Gemini doivent être actualisés.";
-"Run the Gemini CLI once to refresh your login, then click Reconnect." = "Lancez la CLI Gemini une fois pour actualiser votre connexion, puis cliquez sur Reconnecter.";
 "Copilot credentials need to be refreshed." = "Les identifiants Copilot doivent être actualisés.";
 "Sign in with the Copilot CLI, an editor plugin, or `gh auth login`, then click Reconnect." = "Connectez-vous via la CLI Copilot, un plugin d'éditeur, ou `gh auth login`, puis cliquez sur Reconnecter.";
 "%@ credentials need to be refreshed." = "Les identifiants %@ doivent être actualisés.";
@@ -402,13 +400,6 @@
 "Parallel sessions" = "Sessions parallèles";
 "Login idle. Run the Kimi CLI to refresh." = "Connexion inactive. Lancez la CLI Kimi pour l'actualiser.";
 "as of %@" = "au %@";
-"No Gemini credentials found" = "Aucun identifiant Gemini trouvé";
-"Sign in with the Gemini CLI first. Then click Try Again." = "Connectez-vous d'abord via la CLI Gemini. Puis cliquez sur Réessayer.";
-"Reading Gemini credentials..." = "Lecture des identifiants Gemini…";
-"Gemini temporarily unreachable. Retrying." = "Gemini temporairement injoignable. Nouvel essai.";
-"Refresh Gemini login" = "Actualiser la connexion Gemini";
-"Your Gemini login has expired. Run the Gemini CLI once to refresh it, then click Reconnect." = "Votre connexion Gemini a expiré. Lancez la CLI Gemini une fois pour l'actualiser, puis cliquez sur Reconnecter.";
-"Login idle. Run the Gemini CLI to refresh." = "Connexion inactive. Lancez la CLI Gemini pour l'actualiser.";
 "Reading Copilot credentials..." = "Lecture des identifiants Copilot…";
 "GitHub temporarily unreachable. Retrying." = "GitHub temporairement injoignable. Nouvel essai.";
 "Refresh Copilot login" = "Actualiser la connexion Copilot";
@@ -443,7 +434,6 @@
 "Show %@ usage" = "Afficher l'usage %@";
 "none running" = "aucune en cours";
 "Kimi Code" = "Kimi Code";
-"Gemini" = "Gemini";
 "Copilot" = "Copilot";
 "1 running" = "1 en cours";
 "%lld running" = "%lld en cours";
@@ -557,15 +547,6 @@
 "Sign in with the Kimi CLI first, then click Connect." = "Connectez-vous d'abord via la CLI Kimi, puis cliquez sur Connecter.";
 "Disconnect Kimi Code?" = "Déconnecter Kimi Code ?";
 "CodeBurn will stop tracking Kimi Code quota. Your ~/.kimi-code credentials are untouched. The Kimi CLI keeps working." = "CodeBurn arrêtera de suivre le quota Kimi Code. Vos identifiants ~/.kimi-code restent inchangés. La CLI Kimi continue de fonctionner.";
-"Gemini live-quota tracking reads `~/.gemini/oauth_creds.json` read-only. Nothing is copied or stored, and tokens stay in memory. If the connection shows as expired, run the Gemini CLI once to refresh your login, then click Reconnect." = "Le suivi du quota en direct de Gemini lit `~/.gemini/oauth_creds.json` en lecture seule. Rien n'est copié ni stocké, et les jetons restent en mémoire. Si la connexion apparaît expirée, lancez la CLI Gemini une fois pour actualiser votre connexion, puis cliquez sur Reconnecter.";
-"Couldn't load Gemini quota" = "Impossible de charger le quota Gemini";
-"Live quota tracked from Google Code Assist." = "Quota en direct suivi depuis Google Code Assist.";
-"Gemini rate-limited; auto-retrying." = "Gemini limite le débit ; nouvel essai automatique.";
-"Reading ~/.gemini credentials." = "Lecture des identifiants ~/.gemini.";
-"Tap Load Quota to fetch live usage from Google Code Assist." = "Appuyez sur Charger le quota pour récupérer l'usage en direct depuis Google Code Assist.";
-"Sign in with the Gemini CLI first, then click Connect." = "Connectez-vous d'abord via la CLI Gemini, puis cliquez sur Connecter.";
-"Disconnect Gemini?" = "Déconnecter Gemini ?";
-"CodeBurn will stop tracking Gemini quota. Your ~/.gemini credentials are untouched. The Gemini CLI keeps working." = "CodeBurn arrêtera de suivre le quota Gemini. Vos identifiants ~/.gemini restent inchangés. La CLI Gemini continue de fonctionner.";
 "Copilot live-quota tracking reads a GitHub token that is already on this Mac, read-only. Nothing is copied or stored. CodeBurn looks at the editor plugin files in `~/.config/github-copilot`, the Copilot CLI's `~/.copilot` files, the COPILOT_GITHUB_TOKEN, GH_TOKEN and GITHUB_TOKEN variables, `gh auth token`, and finally a token you paste below. Usage tracking works without any of this; only the live quota bars need a token. Every one of those carries the GitHub host it belongs to — the plugin files are keyed by host, the variables are read with GH_HOST, the `gh` login with the host in gh's own hosts.yml, and a pasted token with the host you type beside it — and a credential for a GitHub Enterprise Cloud host is queried on that tenant's own API (api.<tenant>.ghe.com), never sent to api.github.com." = "Le suivi du quota en direct de Copilot lit en lecture seule un jeton GitHub déjà présent sur ce Mac. Rien n'est copié ni stocké. CodeBurn regarde les fichiers de plugin d'éditeur dans `~/.config/github-copilot`, les fichiers `~/.copilot` de la CLI Copilot, les variables COPILOT_GITHUB_TOKEN, GH_TOKEN et GITHUB_TOKEN, `gh auth token`, et enfin un jeton que vous collez ci-dessous. Le suivi d'usage fonctionne sans tout cela ; seules les barres de quota en direct ont besoin d'un jeton. Chacune de ces sources porte l'hôte GitHub auquel elle appartient — les fichiers de plugin sont classés par hôte, les variables sont lues avec GH_HOST, la connexion `gh` avec l'hôte du hosts.yml de gh, et un jeton collé avec l'hôte que vous saisissez à côté — et un identifiant pour un hôte GitHub Enterprise Cloud est interrogé sur l'API propre à ce locataire (api.<tenant>.ghe.com), jamais envoyé à api.github.com.";
 "GitHub token" = "Jeton GitHub";
 "GitHub host" = "Hôte GitHub";
