@@ -1,3 +1,5 @@
+import { buildExactUsage } from './sharing/exact-usage.js'
+import { parseReportQuery } from './sharing/report-window.js'
 import { createServer, type Server } from 'http'
 import { exec } from 'child_process'
 import { readFile } from 'fs/promises'
@@ -148,7 +150,8 @@ export async function runWebDashboard(opts: {
 
   // Sharing this device serves the SANITIZED aggregate (no project names/paths
   // or per-session detail), unlike the local /api/usage which shows everything.
-  const shareGetUsage = async (q: { period?: string; from?: string; to?: string }) => {
+  const shareGetUsage = async (q: { period?: string; from?: string; to?: string; report?: string }) => {
+    if (q.report !== undefined) return buildExactUsage(parseReportQuery(q.report))
     const periodInfo = periodInfoFromQuery(q, opts.period)
     return sanitizeForSharing(await buildMenubarPayloadForRange(periodInfo, { provider: 'all', optimize: false }))
   }

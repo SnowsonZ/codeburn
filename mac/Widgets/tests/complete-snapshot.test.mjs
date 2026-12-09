@@ -67,6 +67,41 @@ struct SnapshotValidationTest {
         precondition(!mixed.isComplete)
         let short = try decode(["version": 1, "updatedAt": timestamp, "usage": usage.merging(["agents": []]) { _, new in new }, "quota": quota])
         precondition(!short.isComplete)
+        let scratch = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()
+        let usageFile = scratch.appending(path: "usage-v2.json")
+        let quotaFile = scratch.appending(path: "quota-v2.json")
+        var combinedUsage = usage
+        combinedUsage["version"] = 2
+        combinedUsage["scope"] = "combined"
+        combinedUsage["provider"] = "all"
+        combinedUsage["timeZone"] = "Asia/Taipei"
+        combinedUsage["coverage"] = "partial"
+        combinedUsage["included"] = 2
+        combinedUsage["devices"] = 2
+        combinedUsage["reachable"] = 1
+        let scopedDay = "2026-11-21"
+        combinedUsage["day"] = scopedDay
+        combinedUsage["agents"] = (usage["agents"] as! [[String: Any]]) + [
+            ["id": "other", "tokens": 40, "input": 30, "cached": 10]
+        ]
+        combinedUsage["days"] = (15...21).map { ["day": "2026-11-\\($0)", "tokens": $0 == 21 ? 40 : 0] as [String: Any] }
+        try JSONSerialization.data(withJSONObject: combinedUsage).write(to: usageFile)
+        var localQuota = expandedQuota
+        localQuota["version"] = 2
+        localQuota["scope"] = "account-local"
+        localQuota["updatedAt"] = "2026-11-20T15:00:00.000Z"
+        try JSONSerialization.data(withJSONObject: localQuota).write(to: quotaFile)
+        let separate = Snapshot.load(directory: scratch)
+        precondition(separate?.usage?.total == 40 && separate?.quota?.agents.count == 3)
+        precondition(separate?.usage?.updatedAt != separate?.quota?.updatedAt)
+        precondition(Entry(date: parseDate(timestamp)!, snapshot: separate).historicalUsageDay == nil)
+        localQuota["agents"] = required + [["id": "antigravity", "source": "antigravity-cli",
+            "windows": [["label": "Malformed", "percent": "NaN", "resetsAt": NSNull()]]]]
+        try JSONSerialization.data(withJSONObject: localQuota).write(to: quotaFile)
+        precondition(Snapshot.load(directory: scratch)?.quota?.agents.count == 2)
+        precondition(Snapshot.load(directory: scratch)?.usage?.total == 40)
+        try FileManager.default.removeItem(at: usageFile)
+        try FileManager.default.removeItem(at: quotaFile)
         let invalidCount = try decode(["version": 1, "updatedAt": timestamp,
             "usage": usage.merging(["agents": ids.map { ["id": $0, "tokens": 0, "input": 0, "cached": NSNull()] as [String: Any] }]) { _, new in new },
             "quota": quota])
@@ -86,6 +121,8 @@ struct SnapshotValidationTest {
         precondition(QuotaAgent(id: .codex, windows: []).preferredWindow(atCommit: commit) == nil)
         let grid = WidgetCard(card: .quota, entry: .init(date: after, snapshot: full))
         _ = grid.body
+        let todayCard = WidgetCard(card: .today, entry: .init(date: after, snapshot: .sample(now: after)))
+        _ = todayCard.body
 
         let file = URL(fileURLWithPath: CommandLine.arguments[1])
         try? FileManager.default.removeItem(at: file)

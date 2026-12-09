@@ -53,6 +53,7 @@ private func menubarPayload(cost: Double,
                             providers: [String: Double]? = nil,
                             providerDetails: [ProviderDetail] = [],
                             combined: CombinedUsage? = nil,
+                            exact: CombinedReport? = nil,
                             claudeConfigs: ClaudeConfigSelector? = nil) -> MenubarPayload {
     MenubarPayload(
         generated: "test",
@@ -84,8 +85,28 @@ private func menubarPayload(cost: Double,
         optimize: OptimizeBlock(findingCount: 0, savingsUSD: 0, topFindings: []),
         history: HistoryBlock(daily: []),
         combined: combined,
+        combinedReport: exact,
         claudeConfigs: claudeConfigs
     )
+}
+
+@MainActor
+private func exactCombined(cost: Double, provider: String = "all", now: Date = Date(), period: Period = .today) -> CombinedReport {
+    let dummy = menubarPayload(cost: cost)
+    let day = AppStore.dayString(from: now)
+    let calendar = Calendar.current
+    let monthStart = calendar.dateInterval(of: .month, for: now)!.start
+    let from: String = switch period {
+    case .today: day
+    case .sevenDays: AppStore.dayString(from: calendar.date(byAdding: .day, value: -6, to: now)!)
+    case .thirtyDays: AppStore.dayString(from: calendar.date(byAdding: .day, value: -29, to: now)!)
+    case .month: AppStore.dayString(from: monthStart)
+    case .all: AppStore.dayString(from: calendar.date(byAdding: .month, value: -5, to: monthStart)!)
+    case .lifetime: "1970-01-01"
+    }
+    return CombinedReport(generated: now.ISO8601Format(), current: dummy.current, history: dummy.history,
+        optimize: dummy.optimize, usageReport: .init(window: .init(version: 1, timeZone: TimeZone.current.identifier,
+            provider: provider, from: from, to: day), coverage: "available"))
 }
 
 @Suite("AppStore refresh recovery")
@@ -465,7 +486,7 @@ struct AppStoreRefreshRecoveryTests {
             fetchedAt: Date()
         )
         store.setCachedPayloadForTesting(
-            menubarPayload(cost: 99, combined: combinedUsage(cost: 42)),
+            menubarPayload(cost: 99, combined: combinedUsage(cost: 42), exact: exactCombined(cost: 42)),
             scope: .combined,
             period: .today,
             provider: .all,
@@ -477,7 +498,7 @@ struct AppStoreRefreshRecoveryTests {
 
         store.selectedScope = .combined
 
-        #expect(store.payload.current.cost == 10)
+        #expect(store.payload.current.cost == 42)
         #expect(store.payload.combined?.combined.cost == 42)
     }
 
@@ -530,8 +551,8 @@ struct AppStoreRefreshRecoveryTests {
 
         #expect(store.lastError == "timeout")
         #expect(store.menubarPayload?.current.cost == 31)
-        #expect(!store.needsStatusPayloadRefresh)
-        #expect(store.payload.current.cost == 31)
+        #expect(store.needsStatusPayloadRefresh)
+        #expect(!store.hasCachedData)
         #expect(store.payload.combined == nil)
     }
 
@@ -550,7 +571,7 @@ struct AppStoreRefreshRecoveryTests {
             fetchedAt: Date()
         )
         store.setCachedPayloadForTesting(
-            menubarPayload(cost: 30, combined: combinedUsage(cost: 75)),
+            menubarPayload(cost: 30, combined: combinedUsage(cost: 75), exact: exactCombined(cost: 75, period: period)),
             scope: .combined,
             period: period,
             provider: .all,
@@ -590,7 +611,7 @@ struct AppStoreRefreshRecoveryTests {
             )
         )
         store.setCachedPayloadForTesting(
-            menubarPayload(cost: 30, combined: degraded),
+            menubarPayload(cost: 30, combined: degraded, exact: exactCombined(cost: 30, period: period)),
             scope: .combined,
             period: period,
             provider: .all,
@@ -610,7 +631,7 @@ struct AppStoreRefreshRecoveryTests {
         let period = store.menubarPeriod
         // combinedUsage() carries deviceCount == reachableCount == 1.
         store.setCachedPayloadForTesting(
-            menubarPayload(cost: 30, combined: combinedUsage(cost: 30)),
+            menubarPayload(cost: 30, combined: combinedUsage(cost: 30), exact: exactCombined(cost: 30, period: period)),
             scope: .combined,
             period: period,
             provider: .all,
@@ -624,8 +645,8 @@ struct AppStoreRefreshRecoveryTests {
         #expect(store.menubarBadgeDeviceShortfall == nil)
     }
 
-    @Test("menubar badge falls back to local when no combined payload is cached")
-    func menubarBadgeFallsBackWhenCombinedMissing() {
+    @Test("menu bar never substitutes local data for a missing combined report")
+    func menubarBadgeIsUnavailableWhenCombinedMissing() {
         let store = AppStore()
         store.suppressRefreshesForTesting()
         let period = store.menubarPeriod
@@ -636,14 +657,13 @@ struct AppStoreRefreshRecoveryTests {
             provider: .all,
             fetchedAt: Date()
         )
-        // Combined scope selected but no combined payload cached yet (cold cache
-        // or an unreachable peer): the badge must fall back to the local figure.
+        // Combined is cold and unavailable even though local data exists.
         store.selectedScope = .combined
         #expect(store.menubarBadgeCombined == nil)
     }
 
-    @Test("switching to combined resets selected provider to all")
-    func switchingToCombinedResetsSelectedProviderToAll() {
+    @Test("switching to combined preserves the selected provider")
+    func switchingToCombinedPreservesProvider() {
         let store = AppStore()
         store.suppressRefreshesForTesting()
         store.selectedScope = .local
@@ -652,7 +672,37 @@ struct AppStoreRefreshRecoveryTests {
         store.switchTo(scope: .combined)
 
         #expect(store.selectedScope == .combined)
-        #expect(store.selectedProvider == .all)
+        #expect(store.selectedProvider == .claude)
+    }
+
+    @Test("combined badge and popover share provider scope and fence off prior-day or legacy results")
+    func combinedViewsRequireSameProviderAndDate() {
+        let store = AppStore()
+        store.suppressRefreshesForTesting()
+        let old = Calendar.current.date(byAdding: .day, value: -1, to: Date())!
+        let badgePeriod = store.menubarPeriod
+        store.selectedScope = .combined
+        store.selectedProvider = .codex
+        for period in Set([Period.today, badgePeriod]) {
+            store.setCachedPayloadForTesting(menubarPayload(cost: 91, combined: combinedUsage(cost: 91), exact: exactCombined(cost: 91, period: period)),
+                scope: .combined, period: period, provider: .all, fetchedAt: Date())
+            store.setCachedPayloadForTesting(menubarPayload(cost: 12, combined: combinedUsage(cost: 12)),
+                scope: .combined, period: period, provider: .codex, fetchedAt: Date())
+        }
+        #expect(store.menubarBadgeCombined == nil)
+        #expect(store.payload.combined == nil)
+        for period in Set([Period.today, badgePeriod]) {
+            store.setCachedPayloadForTesting(menubarPayload(cost: 19, combined: combinedUsage(cost: 19), exact: exactCombined(cost: 19, provider: "codex", now: old, period: period)),
+                scope: .combined, period: period, provider: .codex, fetchedAt: Date())
+        }
+        #expect(store.menubarBadgeCombined == nil)
+        #expect(store.payload.combined == nil)
+        for period in Set([Period.today, badgePeriod]) {
+            store.setCachedPayloadForTesting(menubarPayload(cost: 12, combined: combinedUsage(cost: 55), exact: exactCombined(cost: 55, provider: "codex", period: period)),
+                scope: .combined, period: period, provider: .codex, fetchedAt: Date())
+        }
+        #expect(store.menubarBadgeCombined?.cost == 55)
+        #expect(store.payload.current.cost == 55)
     }
 
     @Test("selected Claude config partitions payload cache")

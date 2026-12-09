@@ -13,6 +13,7 @@ struct MenubarPayload: Codable, Sendable {
     let optimize: OptimizeBlock
     let history: HistoryBlock
     let combined: CombinedUsage?
+    let combinedReport: CombinedReport?
     let claudeConfigs: ClaudeConfigSelector?
     /// Sessions whose transcript was appended inside the CLI's liveness window.
     /// Absent on payloads from a CLI that predates the block, so absence means
@@ -31,6 +32,7 @@ struct MenubarPayload: Codable, Sendable {
          optimize: OptimizeBlock,
          history: HistoryBlock,
          combined: CombinedUsage?,
+         combinedReport: CombinedReport? = nil,
          claudeConfigs: ClaudeConfigSelector? = nil,
          stale: Bool? = nil,
          liveSessions: LiveSessionsBlock? = nil,
@@ -45,12 +47,13 @@ struct MenubarPayload: Codable, Sendable {
         self.optimize = optimize
         self.history = history
         self.combined = combined
+        self.combinedReport = combinedReport
         self.claudeConfigs = claudeConfigs
     }
 
     enum CodingKeys: String, CodingKey {
         case generated, stale, current, optimize, history, combined, claudeConfigs, liveSessions
-        case telemetrySnapshot, cursorSync
+        case telemetrySnapshot, cursorSync, combinedReport
     }
 
     init(from decoder: Decoder) throws {
@@ -61,6 +64,7 @@ struct MenubarPayload: Codable, Sendable {
         optimize = try c.decode(OptimizeBlock.self, forKey: .optimize)
         history = try c.decode(HistoryBlock.self, forKey: .history)
         combined = try c.decodeIfPresent(CombinedUsage.self, forKey: .combined)
+        combinedReport = try? c.decodeIfPresent(CombinedReport.self, forKey: .combinedReport)
         claudeConfigs = try c.decodeIfPresent(ClaudeConfigSelector.self, forKey: .claudeConfigs)
         liveSessions = try c.decodeIfPresent(LiveSessionsBlock.self, forKey: .liveSessions)
         telemetrySnapshot = try c.decodeIfPresent(JSONValue.self, forKey: .telemetrySnapshot)
@@ -183,6 +187,27 @@ struct ClaudeConfigOption: Codable, Identifiable, Hashable, Sendable {
     let path: String
 }
 
+struct CombinedReport: Codable, Sendable {
+    let generated: String
+    let current: CurrentBlock
+    let history: HistoryBlock
+    let optimize: OptimizeBlock
+    let usageReport: UsageMetadata
+
+    struct UsageMetadata: Codable, Sendable {
+        let window: Window
+        let coverage: String
+    }
+
+    struct Window: Codable, Sendable {
+        let version: Int
+        let timeZone: String
+        let provider: String
+        let from: String
+        let to: String
+    }
+}
+
 struct CombinedUsage: Codable, Sendable {
     let perDevice: [CombinedDeviceUsage]
     let combined: CombinedUsageTotals
@@ -201,6 +226,8 @@ struct CombinedDeviceUsage: Codable, Sendable {
     let cacheCreateTokens: Int
     let cacheReadTokens: Int
     let totalTokens: Int
+    var availability: String? = nil
+    var observedAt: String? = nil
 }
 
 struct CombinedUsageTotals: Codable, Sendable {
@@ -214,6 +241,7 @@ struct CombinedUsageTotals: Codable, Sendable {
     let totalTokens: Int
     let deviceCount: Int
     let reachableCount: Int
+    var includedCount: Int? = nil
 }
 
 struct HistoryBlock: Codable, Sendable {

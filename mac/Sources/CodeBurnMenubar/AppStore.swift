@@ -20,6 +20,10 @@ private func quotaFetchWasCancelled(_ error: Error) -> Bool {
     return false
 }
 
+private struct UnavailableCombinedReport: LocalizedError {
+    var errorDescription: String? { L("Combined usage is unavailable for this window.") }
+}
+
 struct CachedPayload {
     let payload: MenubarPayload
     let fetchedAt: Date
@@ -163,8 +167,7 @@ final class AppStore {
     var isLoading: Bool { loadingCountsByKey.values.contains { $0 > 0 } }
     var isCurrentKeyLoading: Bool { loadingCountsByKey[currentKey, default: 0] > 0 }
     var hasAttemptedCurrentKeyLoad: Bool {
-        attemptedKeys.contains(currentKey) ||
-            (effectiveSelectedScope == .combined && attemptedKeys.contains(localCurrentKey))
+        attemptedKeys.contains(currentKey)
     }
     var lastError: String? { lastErrorByKey[currentKey] }
     private var loadingCountsByKey: [PayloadCacheKey: Int] = [:]
@@ -363,23 +366,10 @@ final class AppStore {
 
     var payload: MenubarPayload {
         if effectiveSelectedScope == .combined {
-            let combinedPayload = cache[currentKey]?.payload
-            if let localPayload = consistentCachedPayload(for: localCurrentKey) {
-                if let combined = combinedPayload?.combined {
-                    return MenubarPayload(
-                        generated: combinedPayload?.generated ?? localPayload.generated,
-                        current: localPayload.current,
-                        optimize: localPayload.optimize,
-                        history: localPayload.history,
-                        combined: combined,
-                        claudeConfigs: localPayload.claudeConfigs
-                    )
-                }
-                return localPayload
-            }
-            if let combinedPayload {
-                return combinedPayload
-            }
+            guard let payload = consistentCachedPayload(for: currentKey), let report = payload.combinedReport else { return .empty }
+            return MenubarPayload(generated: report.generated, current: report.current,
+                                  optimize: report.optimize, history: report.history,
+                                  combined: payload.combined)
         }
         // No fallback to the PREVIOUS selection's payload. It belonged to a
         // different provider, so serving it under this tab printed another
@@ -404,7 +394,10 @@ final class AppStore {
     }
 
     var needsStatusPayloadRefresh: Bool {
-        cache[menubarStatusKey]?.isFresh != true
+        if effectiveSelectedScope == .combined {
+            return cache[menubarCombinedKey]?.isFresh != true || consistentCachedPayload(for: menubarCombinedKey) == nil
+        }
+        return cache[menubarStatusKey]?.isFresh != true
     }
 
     var menubarPayload: MenubarPayload? {
@@ -412,17 +405,21 @@ final class AppStore {
     }
 
     private var menubarCombinedKey: PayloadCacheKey {
-        PayloadCacheKey(scope: .combined, period: menubarPeriod, provider: .all, day: nil, claudeConfigSourceId: selectedClaudeConfigSourceId)
+        combinedBadgeKey(period: menubarPeriod, provider: selectedProvider)
+    }
+
+    private func combinedBadgeKey(period: Period, provider: ProviderFilter) -> PayloadCacheKey {
+        PayloadCacheKey(scope: .combined, period: period, provider: provider, day: nil)
     }
 
     /// Cross-device totals for the menubar badge's period, used so the badge
     /// figure matches the popover hero under combined scope. `nil` under local
     /// scope, or when no combined payload for the badge period is cached yet
-    /// (cold start, or the peer is unreachable) — the badge then falls back to
-    /// the local figure, exactly like the popover.
+    /// (cold start, a legacy CLI, or rollover). The badge then shows
+    /// unavailable, never a local substitute.
     var menubarBadgeCombined: CombinedUsageTotals? {
         guard effectiveSelectedScope == .combined else { return nil }
-        return cache[menubarCombinedKey]?.payload.combined?.combined
+        return consistentCachedPayload(for: menubarCombinedKey)?.combined?.combined
     }
 
     /// `(reachable, total)` only when combined scope is active and fewer paired
@@ -438,20 +435,21 @@ final class AppStore {
 
     /// Refresh the payloads the badge renders for `period`: always the local
     /// figure, plus the combined cross-device total when combined scope is
-    /// active. Combined is best-effort — a slow or unreachable peer degrades to
-    /// the local figure — so the local fetch alone determines success.
+    /// active. An unreachable peer is marked as partial coverage rather than
+    /// replaced by unrelated local data.
     @discardableResult
     func refreshMenubarBadge(period: Period, force: Bool = false, qualityOfService: QualityOfService = .userInitiated) async -> Bool {
         async let local = refreshQuietly(period: period, force: force, qualityOfService: qualityOfService)
         guard effectiveSelectedScope == .combined else { return await local }
+        let combinedKey = combinedBadgeKey(period: period, provider: selectedProvider)
         async let combined = refreshQuietly(
-            key: PayloadCacheKey(scope: .combined, period: period, provider: .all, day: nil, claudeConfigSourceId: selectedClaudeConfigSourceId),
+            key: combinedKey,
             includeOptimize: false,
             force: force,
             qualityOfService: qualityOfService
         )
-        let (localSucceeded, _) = await (local, combined)
-        return localSucceeded
+        let (_, combinedSucceeded) = await (local, combined)
+        return combinedSucceeded
     }
 
     /// All-provider payload for the selected period. Used by the tab strip to show
@@ -486,10 +484,7 @@ final class AppStore {
         isDayMode ? .today : selectedPeriod
     }
 
-    var hasCachedData: Bool {
-        consistentCachedPayload(for: currentKey) != nil
-            || (effectiveSelectedScope == .combined && consistentCachedPayload(for: localCurrentKey) != nil)
-    }
+    var hasCachedData: Bool { consistentCachedPayload(for: currentKey) != nil }
 
     var hasStaleLoading: Bool {
         let now = Date()
@@ -532,7 +527,7 @@ final class AppStore {
         }
         return requiredKeys.contains { key in
             guard let cached = cache[key], cached.isFresh else { return true }
-            return providerPayloadContradictsAll(cached.payload, for: key)
+            return !cachedPayloadIsUsable(cached, for: key)
         } || hasStaleLoading
     }
 
@@ -694,28 +689,21 @@ final class AppStore {
         guard menubarPeriod != period else { return }
         menubarPeriod = period
         Task { [weak self] in
-            await self?.refreshQuietly(period: period)
+            await self?.refreshMenubarBadge(period: period)
         }
     }
 
     func setMenubarScope(_ scope: MenubarScope) {
-        let shouldResetProvider = scope == .combined && selectedProvider != .all
-        guard menubarScope != scope || selectedScope != scope || shouldResetProvider else { return }
+        guard menubarScope != scope || selectedScope != scope else { return }
         menubarScope = scope
         selectedScope = scope
-        if shouldResetProvider {
-            selectedProvider = .all
-        }
         if scope == .combined {
             selectedClaudeConfigSourceId = nil
         }
 #if DEBUG
         if refreshSuppressedForTesting { return }
 #endif
-        Task { [weak self] in
-            guard let self else { return }
-            await self.refreshSelectionQuietly(scope: self.effectiveSelectedScope, force: true)
-        }
+        startInteractiveSelectionRefresh()
     }
 
     /// Switch to a provider filter immediately, then refresh stale data quietly.
@@ -742,12 +730,8 @@ final class AppStore {
     }
 
     func switchTo(scope: MenubarScope) {
-        let shouldResetProvider = scope == .combined && selectedProvider != .all
-        guard selectedScope != scope || shouldResetProvider else { return }
+        guard selectedScope != scope else { return }
         selectedScope = scope
-        if shouldResetProvider {
-            selectedProvider = .all
-        }
         if scope == .combined {
             selectedClaudeConfigSourceId = nil
         }
@@ -768,6 +752,7 @@ final class AppStore {
         let key = PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
         let localKey = PayloadCacheKey(scope: .local, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
         let allKey = PayloadCacheKey(scope: .local, period: period, provider: .all, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
+        let badgeKey = combinedBadgeKey(period: menubarPeriod, provider: provider)
         switchTask = Task { [weak self] in
             guard let self else { return }
             // The all-provider slice is the evidence that lets a scoped false
@@ -782,6 +767,11 @@ final class AppStore {
             if scope == .combined {
                 async let local = self.refresh(key: localKey, includeOptimize: false, force: false, showLoading: false, acceptAfter: gate)
                 async let combined = self.refresh(key: key, includeOptimize: false, force: false, showLoading: false, acceptAfter: gate)
+                // If the popup shows a different period or a pinned date, the
+                // same provider still needs an independent badge-window refresh.
+                if badgeKey != key {
+                    _ = await self.refreshQuietly(key: badgeKey, includeOptimize: false)
+                }
                 _ = await (local, combined)
             } else {
                 await self.refresh(key: key, includeOptimize: false, force: false, showLoading: false, acceptAfter: gate)
@@ -969,12 +959,43 @@ final class AppStore {
     /// A cached payload the refresh paths may keep instead of refetching. A
     /// contradicting one is refetched; one already VERIFIED as contradicting is
     /// not, or every poll would re-run the expensive one-shot parse forever.
+    private func usableCombinedReport(_ payload: MenubarPayload, for key: PayloadCacheKey, now: Date = Date()) -> Bool {
+        guard let report = payload.combinedReport, payload.combined != nil else { return false }
+        let window = report.usageReport.window
+        guard window.version == 1, window.provider == key.provider.cliArg,
+              window.from <= window.to, let zone = TimeZone(identifier: window.timeZone),
+              ["available", "partial"].contains(report.usageReport.coverage) else { return false }
+        if let explicit = key.day { return window.from == explicit && window.to == explicit }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        // A TTL or a matching end day cannot prove today's/week's exact range.
+        let today = calendar.startOfDay(for: now)
+        let monthStart = calendar.dateInterval(of: .month, for: today)?.start
+        func dayLabel(_ date: Date) -> String {
+            let civil = calendar.dateComponents([.year, .month, .day], from: date)
+            return String(format: "%04d-%02d-%02d", civil.year ?? 0, civil.month ?? 0, civil.day ?? 0)
+        }
+        guard window.to == dayLabel(today) else { return false }
+        let from: Date?
+        switch key.period {
+        case .today: from = today
+        case .sevenDays: from = calendar.date(byAdding: .day, value: -6, to: today)
+        case .thirtyDays: from = calendar.date(byAdding: .day, value: -29, to: today)
+        case .month: from = monthStart
+        case .all: from = monthStart.flatMap { calendar.date(byAdding: .month, value: -5, to: $0) }
+        case .lifetime: return window.from == "1970-01-01"
+        }
+        return from.map { window.from == dayLabel($0) } ?? false
+    }
+
     private func cachedPayloadIsUsable(_ cached: CachedPayload, for key: PayloadCacheKey) -> Bool {
-        cached.contradictsAll || !providerPayloadContradictsAll(cached.payload, for: key)
+        if key.scope == .combined { return usableCombinedReport(cached.payload, for: key) }
+        return cached.contradictsAll || !providerPayloadContradictsAll(cached.payload, for: key)
     }
 
     private func consistentCachedPayload(for key: PayloadCacheKey) -> MenubarPayload? {
         guard let cached = cache[key] else { return nil }
+        if key.scope == .combined { return usableCombinedReport(cached.payload, for: key) ? cached.payload : nil }
         // A payload already verified by a resident-bypassing re-parse is served
         // even though it still disagrees: it is the CLI's real answer, and
         // `selectedPayloadMayBeIncomplete` is what tells the user so.
@@ -1060,6 +1081,7 @@ final class AppStore {
         // two parses overlap and only the ACCEPTANCE is ordered. Waiting for it
         // before starting cost a full serialized parse on every tab click.
         await acceptAfter?()
+        if key.scope == .combined && !usableCombinedReport(fresh, for: key) { throw UnavailableCombinedReport() }
         guard providerPayloadContradictsAll(fresh, for: key) else { return (fresh, false) }
 
         NSLog("CodeBurn: resident %@ payload contradicted its all-provider slice; verifying with a one-shot parse",

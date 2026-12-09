@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, powerMonitor, shell, type MenuItemConstructorOptions } from 'electron'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -12,8 +12,10 @@ import { getQuota, quotaService } from './quota'
 import { Telemetry } from './telemetry'
 import { autoUpdateSupported, createAutoUpdateChecker, releaseFeedOverride, type AutoUpdateChecker } from './auto-update'
 import { createCompanionUpdater, type CompanionUpdater, type CompanionUpdateStatus } from './companion-update'
-import { reportWidgetDiagnostic, startWidgetSnapshots, type WidgetDiagnostic } from './widget-snapshot'
+import { reportWidgetDiagnostic, type WidgetDiagnostic } from './widget-snapshot'
 import { createWidgetQuotaReader } from './quota/widget-refresh'
+import { parseUsageSelection, startScopedWidgetSnapshots, type WidgetUsageSelection } from './scoped-widget-snapshot'
+import { writeFileAtomic } from './tray-settings'
 import { fetchAntigravityCliQuota } from './quota/antigravity-cli'
 import { createUpdateChecker, type UpdateChecker, type UpdateStatus } from './updates'
 
@@ -159,11 +161,34 @@ export function createBridgeHandlers(deps: Deps = { spawnCli, spawnCliAction, re
   return createHandlers(deps)
 }
 
+const widgetSelectionFile = () => path.join(app.getPath('userData'), 'widget-usage-selection.json')
+function widgetSelection(): WidgetUsageSelection {
+  try {
+    const value = parseUsageSelection(JSON.parse(readFileSync(widgetSelectionFile(), 'utf8')))
+    if (value) return value
+  } catch { /* an older app defaults to local usage */ }
+  return { scope: 'local', provider: 'all' }
+}
+
 function registerHandlers(): void {
   const handlers = createBridgeHandlers()
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.handle(channel, (_event, ...args) => handler(...args))
   }
+  ipcMain.handle('codeburn:setWidgetUsageSelection', (event, scope: unknown, provider: unknown) => {
+    const frame = event.senderFrame
+    const devUrl = process.env.VITE_DEV_SERVER_URL
+    const rendererUrl = devUrl ? new URL(devUrl).href : pathToFileURL(path.join(__dirname, '..', 'renderer', 'index.html')).href
+    if (process.platform !== 'darwin' || frame?.parent !== null || frame.url !== rendererUrl) return { ok: true, value: undefined }
+    try {
+      const value = parseUsageSelection({ scope, provider })
+      const current = widgetSelection()
+      if (value && (current.scope !== value.scope || current.provider !== value.provider)) {
+        writeFileAtomic(widgetSelectionFile(), JSON.stringify(value), 0o600)
+      }
+    } catch { /* The scope remains on the last saved selection. */ }
+    return { ok: true, value: undefined }
+  })
   ipcMain.handle('codeburn:setBigModelApiKey', async (event, value: unknown) => {
     const frame = event.senderFrame
     const devUrl = process.env.VITE_DEV_SERVER_URL
@@ -370,8 +395,9 @@ function bootstrap(): void {
     } else if (!existsSync(widget)) {
       reportWidgetDiagnostic(diagnostic, { stage: 'startup', result: 'extension_missing' })
     } else {
-      app.once('will-quit', startWidgetSnapshots(app.getPath('home'), spawnCli,
-        createWidgetQuotaReader({ diagnostic, pollAntigravity: fetchAntigravityCliQuota }), { diagnostic }))
+      app.once('will-quit', startScopedWidgetSnapshots(app.getPath('home'), spawnCli,
+        createWidgetQuotaReader({ diagnostic, pollAntigravity: fetchAntigravityCliQuota }),
+        { diagnostic, selection: widgetSelection }))
     }
     // Consent-gated anonymous telemetry (desktop only). Nothing transmits until
     // the onboarding consent screen is completed and the toggle is on; EU/EEA/

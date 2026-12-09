@@ -45,6 +45,7 @@ import { detectedProviders as detectedProviderList, providerLabel, readDisabledP
 import { reportMemoKey } from './lib/reportMemoKey'
 import { persistRefreshValue, readRefreshValue, resolveCadenceMs, useOnBattery, RefreshCadenceContext, type RefreshCadence } from './lib/refreshCadence'
 import { OverviewContent, type InvestigateRequest } from './sections/Overview'
+import { CombinedUsageContent, isCombinedSection } from './sections/CombinedUsage'
 import { OptimizeContent } from './sections/Optimize'
 import { Models } from './sections/Models'
 import { INITIAL_VISIBLE, Sessions, type SessionSort } from './sections/Sessions'
@@ -460,10 +461,8 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
 
   // Preserve the 2/3-arg call shapes when no config is scoped so the CLI argv
   // stays flag-free; only add --claude-config-source once a config is picked.
-  // Combined scope aggregates paired-device usage; the CLI rejects it alongside
-  // a provider/config filter, so onScopeChange forces provider='all' and clears
-  // the config scope before this poll runs. Passing scope='local' produces the
-  // same flag-free argv as before, so local users are unaffected.
+  // A combined report supports provider filtering but not a device-private
+  // project or Claude configuration. The local call shape remains unchanged.
   const activeOverviewKey = overviewMemoKey(provider, period, customRange, claudeConfigSource, scope, new Date())
   // Provider membership is period/range-specific. Keep the catalog tied to the
   // exact unscoped local overview that produced it so a scoped view cannot leak
@@ -471,7 +470,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   const allProviderOverviewKey = overviewMemoKey('all', period, customRange, null, 'local', new Date())
   const overview = usePolled<MenubarPayload>(
     () => scope === 'combined'
-      ? codeburn.getOverview(period, 'all', customRange ?? undefined, undefined, undefined, 'combined')
+      ? codeburn.getOverview(period, provider, customRange ?? undefined, undefined, undefined, 'combined')
       : claudeConfigSource
       ? codeburn.getOverview(period, provider, customRange ?? undefined, claudeConfigSource)
       : customRange
@@ -896,12 +895,9 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     persistConfigSource(next)
   }
 
-  // Symmetric direction: picking a non-Claude provider while a config is
-  // scoped would hit the same CLI rejection, so drop the config scope. A
-  // specific provider filter is a device-specific view, so it also drops
-  // combined scope back to local (combined reports unfiltered usage).
+  // A non-Claude tool clears an incompatible device-private config. The
+  // shared tool filter is no longer a reason to abandon combined scope.
   const onProviderSelect = (value: string) => {
-    if (value !== 'all' && scope === 'combined') { setScopeState('local'); persistScope('local') }
     if (claudeConfigSource && value !== 'all' && value !== 'claude') {
       setClaudeConfigSource(null)
       persistConfigSource(null)
@@ -941,13 +937,10 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     persistScope('local')
   }, [projectFiltered, requestedScope])
 
-  // Combined scope reports unfiltered, all-provider usage across paired devices,
-  // so switching to it resets the provider filter and Claude-config scope (which
-  // the CLI would otherwise reject), mirroring the menubar's setMenubarScope.
+  // A tool filter can combine; a device-specific Claude config cannot.
   const onScopeChange = (value: string) => {
     const next: Scope = value === 'combined' ? 'combined' : 'local'
     if (next === 'combined') {
-      if (provider !== 'all') commitNav({ provider: 'all' })
       if (claudeConfigSource) { setClaudeConfigSource(null); persistConfigSource(null) }
     }
     setScopeState(next)
@@ -963,11 +956,9 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   const activeConfigLabel = claudeConfigSource
     ? claudeConfigs?.options.find(option => option.id === claudeConfigSource)?.label ?? null
     : null
-  // Combined scope reports unfiltered all-device usage, so the caption reads
-  // "Combined" in place of the (forced-'all') provider label.
-  const scopeCaption = scope === 'combined'
-    ? `${customRange ? rangeLabel(customRange) : PERIOD_LABELS[period]} · ${t('shell.scope.combined')}`
-    : `${customRange ? rangeLabel(customRange) : PERIOD_LABELS[period]} · ${activeProviderLabel}${activeConfigLabel ? ` · ${activeConfigLabel}` : ''}${transientProject ? ` · ${transientProject.label ?? shortenProjectPath(transientProject.path, 2)}` : ''}`
+  const visibleScope = scope === 'combined' && isCombinedSection(section) ? 'combined' : 'local'
+  const scopeCaption = `${customRange ? rangeLabel(customRange) : PERIOD_LABELS[period]} · ${activeProviderLabel}${visibleScope === 'combined' ? ` · ${t('shell.scope.combined')}` : scope === 'combined' ? ` · ${t('shell.scope.local')}` : ''}${activeConfigLabel ? ` · ${activeConfigLabel}` : ''}${transientProject ? ` · ${transientProject.label ?? shortenProjectPath(transientProject.path, 2)}` : ''}`
+  useEffect(() => { void codeburn.setWidgetUsageSelection?.(requestedScope, provider)?.catch(() => {}) }, [requestedScope, provider])
   const refreshing = usePolledInFlight() || overview.switching || (!!headlineSnapshot && overview.loading)
   const selectedReportKeys = selectedReportMemoKeys(section, period, provider, customRange, activeOverviewKey)
   const selectedReportTimestamps = selectedReportKeys.map(polledMemoTimestamp)
@@ -1000,7 +991,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
         <div className={refreshing ? 'switch-line on' : 'switch-line'} aria-hidden="true" />
         <UpdateBanner />
         <IndexingBanner payload={overview.degraded ?? overview.data ?? null} />
-        <DailyBudgetBanner payload={overview.data ?? null} provider={provider} />
+        {scope === 'local' && <DailyBudgetBanner payload={overview.data ?? null} provider={provider} />}
         <ErrorBoundary key={section}>
         {section === 'plans' ? (
           <Plans period={period} refreshToken={refreshToken} userRefreshToken={userRefreshToken} onNavigate={navigate} ready={ready} />
@@ -1034,7 +1025,9 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
             />
             {/* A project switch remounts the section, so no panel keeps the last project's rows. */}
             <div key={transientProject?.path ?? ''} className={motionClass('body', 'section-fade')}>
-              {section === 'overview' ? (
+              {scope === 'combined' && isCombinedSection(section) ? (
+                <CombinedUsageContent section={section} value={overview.dataKey === activeOverviewKey ? overview.data : null} loading={overview.loading || overview.switching} />
+              ) : section === 'overview' ? (
                 <OverviewContent period={period} provider={provider} range={customRange} overview={overview} onNavigate={navigate} onInvestigate={investigate} ready={ready} scope={scope} configSource={claudeConfigSource} refreshToken={refreshToken} headlineSnapshot={headlineSnapshot} />
               ) : section === 'sessions' ? (
                 // A new sort or a changed selection reorders the whole list, so

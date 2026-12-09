@@ -282,8 +282,8 @@ function client(settings, diskFiles = new Map()) {
       return result.body
     }
   }
-  const api = runInNewContext('(() => {' + functions + '; return { loadData, isCompleteSnapshot } })()',
-    { agentIds, quotaAgentIds, settings, FileManager: { local: () => disk }, Request })
+  const api = runInNewContext('(() => {' + functions + '; return { loadData, loadLegacyData, isCompleteSnapshot } })()',
+    { agentIds, quotaAgentIds, scopedAgentIds: [...agentIds, 'other'], sum: values => values.reduce((a, b) => a + b, 0), settings, FileManager: { local: () => disk }, Request })
   return { api, pending, urls, diskFiles }
 }
 const settings = { endpoint: 'https://host.ts.net/codeburn-quota', accessKey: 'not-a-secret' }
@@ -297,12 +297,12 @@ test('coherent shared widgets reject legacy and partial generations and retain l
   missing.usage.agents[1].cached = null
   const old = fixture(oldStamp, 4)
   c.pending.push(ok(old), ok(missing), { code: 503, body: {} })
-  assert.equal((await c.api.loadData('today')).data.agents[0].tokens, 4)
-  const quota = await c.api.loadData('quota')
+  assert.equal((await c.api.loadLegacyData('today')).data.agents[0].tokens, 4)
+  const quota = await c.api.loadLegacyData('quota')
   assert.equal(quota.status, '显示缓存')
   assert.equal(quota.updatedAt, oldStamp)
   assert.equal(quota.data.agents[0].windows[0].percent, 0.4)
-  const trend = await c.api.loadData('trend')
+  const trend = await c.api.loadLegacyData('trend')
   assert.equal(trend.data.day, old.usage.day)
   assert.equal(trend.updatedAt, oldStamp)
   assert.equal(new Set(c.urls).size, 1)
@@ -314,27 +314,56 @@ test('older concurrent responses or same-stamp conflicts do not replace a newer 
   const other = client(settings, c.diskFiles)
   let respondOlder
   c.pending.push(new Promise(resolve => { respondOlder = resolve }))
-  const slow = c.api.loadData('today')
+  const slow = c.api.loadLegacyData('today')
   other.pending.push(ok(fixture(newStamp, 5)))
-  assert.equal((await other.api.loadData('quota')).updatedAt, newStamp)
+  assert.equal((await other.api.loadLegacyData('quota')).updatedAt, newStamp)
   respondOlder(ok(fixture(oldStamp, 3)))
   assert.equal((await slow).updatedAt, newStamp)
   c.pending.push(ok(fixture(newStamp, 8)))
-  assert.equal((await c.api.loadData('today')).data.agents[0].tokens, 5)
+  assert.equal((await c.api.loadLegacyData('today')).data.agents[0].tokens, 5)
   c.pending.push(ok(fixture(newerStamp, 9)))
-  assert.equal((await c.api.loadData('today')).data.agents[0].tokens, 9)
+  assert.equal((await c.api.loadLegacyData('today')).data.agents[0].tokens, 9)
   other.pending.push(new Error('offline'))
-  assert.equal((await other.api.loadData('quota')).updatedAt, newerStamp)
+  assert.equal((await other.api.loadLegacyData('quota')).updatedAt, newerStamp)
 })
 
 test('unauthorized never falls back; different configured hosts do not share cache', async () => {
   const c = client({ ...settings, endpoint: 'https://a-b.ts.net/codeburn-quota' })
   const other = client({ ...settings, endpoint: 'https://a.b.ts.net/codeburn-quota' }, c.diskFiles)
   c.pending.push(ok(fixture(oldStamp)), { code: 401, body: {} })
-  await c.api.loadData('quota')
-  assert.equal((await c.api.loadData('quota')).data, null)
+  await c.api.loadLegacyData('quota')
+  assert.equal((await c.api.loadLegacyData('quota')).data, null)
   other.pending.push(new Error('offline'))
-  assert.equal((await other.api.loadData('today')).data, null)
+  assert.equal((await other.api.loadLegacyData('today')).data, null)
+})
+
+test('v2 usage and official account quota have independent caches; an old local snapshot is never Combined', async () => {
+  const c = client(settings)
+  const base = fixture(newStamp, 4)
+  const p = { id: 'antigravity', source: 'antigravity-cli',
+    windows: [{ label: 'Gemini · Weekly · weekly', percent: 0.35, resetsAt: null }] }
+  const usage = { ...base.usage, version: 2, scope: 'combined', provider: 'all', timeZone: 'Asia/Taipei',
+    included: 2, devices: 2, reachable: 1, coverage: 'partial',
+    agents: [...base.usage.agents, { id: 'other', tokens: 5, input: 3, cached: 1 }],
+    days: base.usage.days.map((row, index) => index < 6 ? row : { ...row, tokens: 17 }) }
+  const quota = { ...base.quota, version: 2, scope: 'account-local', updatedAt: oldStamp, agents: [...base.quota.agents, p] }
+  c.pending.push(ok(usage), ok(quota))
+  assert.equal((await c.api.loadData('today')).data.reachable, 1)
+  const account = await c.api.loadData('quota')
+  assert.equal(account.updatedAt, oldStamp)
+  assert.equal(account.data.agents.at(-1).source, 'antigravity-cli')
+  const bad = { ...quota, updatedAt: newerStamp, agents: [...base.quota.agents, { ...p, windows: [...p.windows, ...p.windows] }] }
+  c.pending.push(ok(bad), { code: 503, body: {} })
+  assert.deepEqual(Array.from((await c.api.loadData('quota')).data.agents, row => row.id), quotaAgentIds)
+  assert.equal((await c.api.loadData('trend')).updatedAt, newStamp)
+  assert.deepEqual([...new Set(c.urls)], ['https://host.ts.net/codeburn-v2-usage', 'https://host.ts.net/codeburn-v2-quota'])
+
+  const old = client(settings)
+  old.pending.push({ code: 404, body: {} }, ok(base))
+  const local = await old.api.loadData('today')
+  assert.equal(local.data.legacy, true)
+  assert.notEqual(local.data.scope, 'combined')
+  assert.equal(local.updatedAt, newStamp)
 })
 
 test('Scriptable keeps the snapshot-selected bucket, numerical value and bar after reset', () => {

@@ -1190,6 +1190,33 @@ export async function preloadAntigravityCache(cacheDir: string): Promise<void> {
   await loadCache(resolve(cacheDir))
 }
 
+/** Missing decoded evidence for a discovered conversation must not look like a measured zero. */
+export async function hasUnresolvedAntigravityHistory(): Promise<boolean> {
+  const cache = (await loadCache(currentCacheDir())).cache
+  const sources = await discoverAntigravitySessionSources()
+  for (const source of sources) {
+    const lower = source.path.toLowerCase()
+    if (!lower.endsWith('.pb') && !lower.endsWith('.db')) continue
+    const cached = cache.cascades[antigravityCascadeIdFromPath(source.path)]
+    const info = await stat(source.path).catch(() => null)
+    if (!info) return true
+    if (cached?.calls.length && cached.mtimeMs === info.mtimeMs && cached.sizeBytes === info.size) continue
+    if (lower.endsWith('.pb') || !isSqliteAvailable()) return true
+    // Missing parsed calls can mean an empty, valid conversation or a decoder
+    // miss. Only an observable, empty generation table proves the former.
+    let db: ReturnType<typeof openDatabase> | null = null
+    try {
+      db = openDatabase(source.path)
+      if (db.query<{ present: number }>('SELECT 1 AS present FROM gen_metadata LIMIT 1').length) return true
+    } catch {
+      return true
+    } finally {
+      db?.close()
+    }
+  }
+  return false
+}
+
 async function extractWorkspacePath(filePath: string): Promise<string | undefined> {
   let text = ''
   if (filePath.endsWith('.db') && isSqliteAvailable()) {

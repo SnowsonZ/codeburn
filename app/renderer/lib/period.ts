@@ -31,9 +31,9 @@ export function periodWindowStart(period: Period, now = new Date()): string {
     case 'today':
       return localDateKey(now)
     case 'week':
-      return localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7))
+      return localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6))
     case '30days':
-      return localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 30))
+      return localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29))
     case 'month':
       return localDateKey(new Date(now.getFullYear(), now.getMonth(), 1))
     case 'all':
