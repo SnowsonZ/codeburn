@@ -130,8 +130,6 @@
 "Run the Gemini CLI once to refresh your login, then click Reconnect." = "Lancez la CLI Gemini une fois pour actualiser votre connexion, puis cliquez sur Reconnecter.";
 "Copilot credentials need to be refreshed." = "Les identifiants Copilot doivent être actualisés.";
 "Sign in with the Copilot CLI, an editor plugin, or `gh auth login`, then click Reconnect." = "Connectez-vous via la CLI Copilot, un plugin d'éditeur, ou `gh auth login`, puis cliquez sur Reconnecter.";
-"The local Antigravity service is unavailable." = "Le service Antigravity local est indisponible.";
-"Start the Antigravity app, then click Reconnect." = "Démarrez l'app Antigravity, puis cliquez sur Reconnecter.";
 "%@ credentials need to be refreshed." = "Les identifiants %@ doivent être actualisés.";
 "Sign in to %@ again, then retry." = "Reconnectez-vous à %@, puis réessayez.";
 
@@ -416,12 +414,6 @@
 "Refresh Copilot login" = "Actualiser la connexion Copilot";
 "Your Copilot sign-in has expired. Sign in via an editor's Copilot plugin again, then click Reconnect." = "Votre connexion Copilot a expiré. Reconnectez-vous via le plugin Copilot d'un éditeur, puis cliquez sur Reconnecter.";
 "Login idle. Sign in via an editor's Copilot plugin to refresh." = "Connexion inactive. Connectez-vous via le plugin Copilot d'un éditeur pour l'actualiser.";
-"No local Antigravity server found" = "Aucun serveur Antigravity local trouvé";
-"Start the Antigravity app, then click Try Again." = "Démarrez l'app Antigravity, puis cliquez sur Réessayer.";
-"Probing the local Antigravity server..." = "Sondage du serveur Antigravity local…";
-"Local Antigravity server unreachable. Retrying." = "Serveur Antigravity local injoignable. Nouvel essai.";
-"Reconnect Antigravity" = "Reconnecter Antigravity";
-"Server disconnected. Start the Antigravity app to refresh." = "Serveur déconnecté. Démarrez l'app Antigravity pour actualiser.";
 "On pace" = "En rythme";
 "On pace: %@ at reset" = "En rythme : %@ à la réinitialisation";
 "%@%% in deficit" = "%@%% de déficit";
@@ -453,7 +445,6 @@
 "Kimi Code" = "Kimi Code";
 "Gemini" = "Gemini";
 "Copilot" = "Copilot";
-"Antigravity" = "Antigravity";
 "1 running" = "1 en cours";
 "%lld running" = "%lld en cours";
 "%@ left" = "%@ restant";
@@ -593,16 +584,6 @@
 "CodeBurn cannot read Copilot quota for %@. Use github.com or a GitHub Enterprise Cloud host (*.ghe.com)." = "CodeBurn ne peut pas lire le quota Copilot pour %@. Utilisez github.com ou un hôte GitHub Enterprise Cloud (*.ghe.com).";
 "Disconnect Copilot?" = "Déconnecter Copilot ?";
 "CodeBurn will stop tracking Copilot quota. Every credential it read stays untouched, and your Copilot clients keep working." = "CodeBurn arrêtera de suivre le quota Copilot. Tous les identifiants lus restent inchangés, et vos clients Copilot continuent de fonctionner.";
-"Antigravity live-quota tracking talks to the Antigravity app's local language server on 127.0.0.1 only. Nothing leaves the machine and no credential files are read. If it shows as disconnected, start the Antigravity app, then click Reconnect." = "Le suivi du quota en direct d'Antigravity communique uniquement avec le serveur de langage local de l'app Antigravity sur 127.0.0.1. Rien ne quitte la machine et aucun fichier d'identifiants n'est lu. Si la connexion apparaît coupée, démarrez l'app Antigravity, puis cliquez sur Reconnecter.";
-"Couldn't load Antigravity quota" = "Impossible de charger le quota Antigravity";
-"Live quota tracked from the local Antigravity server." = "Quota en direct suivi depuis le serveur Antigravity local.";
-"Local probe failed; auto-retrying." = "Échec du sondage local ; nouvel essai automatique.";
-"Probing the local Antigravity language server." = "Sondage du serveur de langage Antigravity local.";
-"Tap Load Quota to probe the local Antigravity server." = "Appuyez sur Charger le quota pour sonder le serveur Antigravity local.";
-"Start the Antigravity app first, then click Connect." = "Démarrez d'abord l'app Antigravity, puis cliquez sur Connecter.";
-"No local Antigravity server found. Start the Antigravity app, then click Reconnect." = "Aucun serveur Antigravity local trouvé. Démarrez l'app Antigravity, puis cliquez sur Reconnecter.";
-"Disconnect Antigravity?" = "Déconnecter Antigravity ?";
-"CodeBurn will stop tracking Antigravity quota. Nothing is read from or written to disk. The Antigravity app keeps working." = "CodeBurn arrêtera de suivre le quota Antigravity. Rien n'est lu ni écrit sur le disque. L'app Antigravity continue de fonctionner.";
 "Not yet supported" = "Pas encore pris en charge";
 "Automatic connection uses the provider's existing app, CLI, OAuth, browser session, or environment credentials first. CodeBurn does not copy those source credentials into its Keychain." = "La connexion automatique utilise d'abord l'app, la CLI, l'OAuth, la session navigateur ou les identifiants d'environnement existants du fournisseur. CodeBurn ne copie pas ces identifiants source dans son trousseau.";
 "Authentication methods are listed for reference. A native CodeBurn quota adapter is required before this provider can connect to Capacity Dock." = "Les méthodes d'authentification sont listées à titre indicatif. Un adaptateur de quota CodeBurn natif est requis avant que ce fournisseur puisse se connecter au Capacity Dock.";

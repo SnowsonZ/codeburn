@@ -130,8 +130,6 @@
 "Run the Gemini CLI once to refresh your login, then click Reconnect." = "Gemini CLIを一度実行してログインを更新してから、「再接続」をクリックしてください。";
 "Copilot credentials need to be refreshed." = "Copilotの認証情報を更新する必要があります。";
 "Sign in with the Copilot CLI, an editor plugin, or `gh auth login`, then click Reconnect." = "Copilot CLI、エディタプラグイン、または `gh auth login` でサインインしてから、「再接続」をクリックしてください。";
-"The local Antigravity service is unavailable." = "ローカルのAntigravityサービスが利用できません。";
-"Start the Antigravity app, then click Reconnect." = "Antigravityアプリを起動してから、「再接続」をクリックしてください。";
 "%@ credentials need to be refreshed." = "%@の認証情報を更新する必要があります。";
 "Sign in to %@ again, then retry." = "%@に再度サインインしてから、再試行してください。";
 
@@ -416,12 +414,6 @@
 "Refresh Copilot login" = "Copilotのログインを更新";
 "Your Copilot sign-in has expired. Sign in via an editor's Copilot plugin again, then click Reconnect." = "Copilotのサインインが期限切れです。エディタのCopilotプラグインで再度サインインしてから、「再接続」をクリックしてください。";
 "Login idle. Sign in via an editor's Copilot plugin to refresh." = "ログインが休止中です。エディタのCopilotプラグインでサインインして更新してください。";
-"No local Antigravity server found" = "ローカルのAntigravityサーバーが見つかりません";
-"Start the Antigravity app, then click Try Again." = "Antigravityアプリを起動してから、「再試行」をクリックしてください。";
-"Probing the local Antigravity server..." = "ローカルのAntigravityサーバーを確認中…";
-"Local Antigravity server unreachable. Retrying." = "ローカルのAntigravityサーバーに接続できません。再試行しています。";
-"Reconnect Antigravity" = "Antigravityに再接続";
-"Server disconnected. Start the Antigravity app to refresh." = "サーバーが切断されました。Antigravityアプリを起動して更新してください。";
 "On pace" = "順調なペース";
 "On pace: %@ at reset" = "順調なペース：リセット時点で%@";
 "%@%% in deficit" = "%@%%超過";
@@ -453,7 +445,6 @@
 "Kimi Code" = "Kimi Code";
 "Gemini" = "Gemini";
 "Copilot" = "Copilot";
-"Antigravity" = "Antigravity";
 "1 running" = "1件実行中";
 "%lld running" = "%lld件実行中";
 "%@ left" = "残り%@";
@@ -593,16 +584,6 @@
 "CodeBurn cannot read Copilot quota for %@. Use github.com or a GitHub Enterprise Cloud host (*.ghe.com)." = "CodeBurnは%@のCopilotクォータを読み取れません。github.comまたはGitHub Enterprise Cloudホスト（*.ghe.com）を使用してください。";
 "Disconnect Copilot?" = "Copilotを切断しますか？";
 "CodeBurn will stop tracking Copilot quota. Every credential it read stays untouched, and your Copilot clients keep working." = "CodeBurnはCopilotのクォータ追跡を停止します。読み取った認証情報はすべて変更されず、Copilotクライアントは引き続き使用できます。";
-"Antigravity live-quota tracking talks to the Antigravity app's local language server on 127.0.0.1 only. Nothing leaves the machine and no credential files are read. If it shows as disconnected, start the Antigravity app, then click Reconnect." = "Antigravityのリアルタイムクォータ追跡は、Antigravityアプリのローカル言語サーバー（127.0.0.1）のみと通信します。データが外部に送信されることはなく、認証情報ファイルも読み取りません。切断中と表示された場合は、Antigravityアプリを起動してから、「再接続」をクリックしてください。";
-"Couldn't load Antigravity quota" = "Antigravityのクォータを読み込めませんでした";
-"Live quota tracked from the local Antigravity server." = "ローカルのAntigravityサーバーからリアルタイムのクォータを追跡しています。";
-"Local probe failed; auto-retrying." = "ローカルの確認に失敗しました。自動的に再試行しています。";
-"Probing the local Antigravity language server." = "ローカルのAntigravity言語サーバーを確認中です。";
-"Tap Load Quota to probe the local Antigravity server." = "「クォータを読み込む」をクリックしてローカルのAntigravityサーバーを確認してください。";
-"Start the Antigravity app first, then click Connect." = "まずAntigravityアプリを起動してから、「接続」をクリックしてください。";
-"No local Antigravity server found. Start the Antigravity app, then click Reconnect." = "ローカルのAntigravityサーバーが見つかりません。Antigravityアプリを起動してから、「再接続」をクリックしてください。";
-"Disconnect Antigravity?" = "Antigravityを切断しますか？";
-"CodeBurn will stop tracking Antigravity quota. Nothing is read from or written to disk. The Antigravity app keeps working." = "CodeBurnはAntigravityのクォータ追跡を停止します。ディスクへの読み書きは一切行いません。Antigravityアプリは引き続き使用できます。";
 "Not yet supported" = "未対応";
 "Automatic connection uses the provider's existing app, CLI, OAuth, browser session, or environment credentials first. CodeBurn does not copy those source credentials into its Keychain." = "自動接続では、まずプロバイダーの既存のアプリ、CLI、OAuth、ブラウザセッション、または環境変数の認証情報を使用します。CodeBurnはこれらの元の認証情報を自身のキーチェーンにコピーしません。";
 "Authentication methods are listed for reference. A native CodeBurn quota adapter is required before this provider can connect to Capacity Dock." = "認証方式は参考として掲載されています。このプロバイダーが容量ドックに接続するには、専用のCodeBurnクォータアダプターが必要です。";

@@ -131,8 +131,6 @@
 "Run the Gemini CLI once to refresh your login, then click Reconnect." = "运行一次 Gemini 命令行工具以刷新登录，然后点按“重新连接”。";
 "Copilot credentials need to be refreshed." = "Copilot 凭证需要刷新。";
 "Sign in with the Copilot CLI, an editor plugin, or `gh auth login`, then click Reconnect." = "通过 Copilot 命令行工具、编辑器插件或 `gh auth login` 登录，然后点按“重新连接”。";
-"The local Antigravity service is unavailable." = "本地 Antigravity 服务不可用。";
-"Start the Antigravity app, then click Reconnect." = "启动 Antigravity 应用，然后点按“重新连接”。";
 "%@ credentials need to be refreshed." = "%@ 凭证需要刷新。";
 "Sign in to %@ again, then retry." = "请重新登录 %@，然后重试。";
 
@@ -417,12 +415,6 @@
 "Refresh Copilot login" = "刷新 Copilot 登录";
 "Your Copilot sign-in has expired. Sign in via an editor's Copilot plugin again, then click Reconnect." = "你的 Copilot 登录已过期。请重新通过编辑器的 Copilot 插件登录，然后点按“重新连接”。";
 "Login idle. Sign in via an editor's Copilot plugin to refresh." = "登录已闲置。通过编辑器的 Copilot 插件登录以刷新。";
-"No local Antigravity server found" = "未找到本地 Antigravity 服务";
-"Start the Antigravity app, then click Try Again." = "启动 Antigravity 应用，然后点按“再试一次”。";
-"Probing the local Antigravity server..." = "正在探测本地 Antigravity 服务…";
-"Local Antigravity server unreachable. Retrying." = "无法连接本地 Antigravity 服务，正在重试。";
-"Reconnect Antigravity" = "重新连接 Antigravity";
-"Server disconnected. Start the Antigravity app to refresh." = "服务已断开。启动 Antigravity 应用以刷新。";
 "On pace" = "符合节奏";
 "On pace: %@ at reset" = "符合节奏：重置时 %@";
 "%@%% in deficit" = "超出 %@%%";
@@ -455,7 +447,6 @@
 "Kimi Code" = "Kimi Code";
 "Gemini" = "Gemini";
 "Copilot" = "Copilot";
-"Antigravity" = "Antigravity";
 "%lld running" = "%lld 个运行中";
 "%@ left" = "剩余 %@";
 /* 运行中会话行的提示。%@ 为终端应用自身的名称，保持原样。 */
@@ -592,16 +583,6 @@
 "CodeBurn cannot read Copilot quota for %@. Use github.com or a GitHub Enterprise Cloud host (*.ghe.com)." = "CodeBurn 无法读取 %@ 的 Copilot 配额。请使用 github.com 或 GitHub Enterprise Cloud 主机（*.ghe.com）。";
 "Disconnect Copilot?" = "要断开 Copilot 连接吗？";
 "CodeBurn will stop tracking Copilot quota. Every credential it read stays untouched, and your Copilot clients keep working." = "CodeBurn 将停止跟踪 Copilot 配额。它读取过的所有凭证都不会受到影响，你的 Copilot 客户端仍可正常使用。";
-"Antigravity live-quota tracking talks to the Antigravity app's local language server on 127.0.0.1 only. Nothing leaves the machine and no credential files are read. If it shows as disconnected, start the Antigravity app, then click Reconnect." = "Antigravity 实时配额跟踪仅通过 127.0.0.1 与 Antigravity 应用的本地语言服务通信。没有任何数据离开这台机器，也不会读取凭证文件。若显示为已断开，请启动 Antigravity 应用，然后点按“重新连接”。";
-"Couldn't load Antigravity quota" = "无法载入 Antigravity 配额";
-"Live quota tracked from the local Antigravity server." = "实时配额来自本地 Antigravity 服务。";
-"Local probe failed; auto-retrying." = "本地探测失败，正在自动重试。";
-"Probing the local Antigravity language server." = "正在探测本地 Antigravity 语言服务。";
-"Tap Load Quota to probe the local Antigravity server." = "点按“载入配额”以探测本地 Antigravity 服务。";
-"Start the Antigravity app first, then click Connect." = "请先启动 Antigravity 应用，然后点按“连接”。";
-"No local Antigravity server found. Start the Antigravity app, then click Reconnect." = "未找到本地 Antigravity 服务。启动 Antigravity 应用，然后点按“重新连接”。";
-"Disconnect Antigravity?" = "要断开 Antigravity 连接吗？";
-"CodeBurn will stop tracking Antigravity quota. Nothing is read from or written to disk. The Antigravity app keeps working." = "CodeBurn 将停止跟踪 Antigravity 配额。不会从磁盘读取或写入任何内容，Antigravity 应用仍可正常使用。";
 "Not yet supported" = "暂不支持";
 "Automatic connection uses the provider's existing app, CLI, OAuth, browser session, or environment credentials first. CodeBurn does not copy those source credentials into its Keychain." = "自动连接会优先使用服务商已有的应用、命令行工具、OAuth、浏览器会话或环境凭证。CodeBurn 不会把这些来源凭证复制到自己的钥匙串中。";
 "Authentication methods are listed for reference. A native CodeBurn quota adapter is required before this provider can connect to Capacity Dock." = "此处列出的认证方式仅供参考。该服务商需要原生的 CodeBurn 配额适配器，才能连接到容量 Dock。";
