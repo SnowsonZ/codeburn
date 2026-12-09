@@ -672,7 +672,9 @@ function DevicesPane({ period, refreshToken }: { period: Period; refreshToken: n
   const identity = usePolled<Identity>(() => codeburn.getIdentity(), [refreshToken])
   const shareStatus = usePolled<ShareStatus>(() => codeburn.getShareStatus(), [refreshToken])
   const scan = usePolled<DeviceScanResult>(() => codeburn.getDevicesScan(), [refreshToken, nonce])
-  const devices = usePolled<CombinedUsage>(() => codeburn.getDevices(period), [period, refreshToken, nonce])
+  const devices = usePolled<CombinedUsage>(() => codeburn.getDevices(period), [period, refreshToken, nonce], {
+    memoKey: reportMemoKey('paired-devices', period),
+  })
   const refresh = () => setNonce(value => value + 1)
   return <section className="set-p on"><div><h3 className="set-h">{t('settings.devices.heading')}</h3><p className="set-sub">{t('settings.devices.subtitle')}</p></div><ThisDevicePanel identity={identity} shareStatus={shareStatus} /><DiscoveredPanel scan={scan} /><PairedPanel devices={devices} period={period} onRefresh={refresh} /></section>
 }
@@ -800,6 +802,7 @@ function PairedPanel({ devices, period, onRefresh }: { devices: ReturnType<typeo
     void codeburn.removeDevice(name).then(result => {
       if (!result.ok) { setError(result.stderr || t('settings.devices.removeFailed')); return }
       setError('')
+      clearPolledMemo()
       onRefresh()
     }).catch(toastRejection(t('settings.devices.removeFailed')))
   }
