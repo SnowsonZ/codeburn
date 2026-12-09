@@ -1,9 +1,11 @@
 # Combined device usage: reporting and rollout
 
-The cloud candidate is based on the fork branch that retired automatic Antigravity
-quota. Antigravity historical token usage is still a normal local input. No quota
-producer calls Antigravity. Existing Devices reopening/cache behavior remains an
-independent desktop change in the candidate.
+Antigravity historical token usage remains a local input. On supported macOS
+builds, the Electron desktop app reads Antigravity account quota only via the
+official `agy usage --json` command. The previous private quota polling path is
+retired, with no unofficial fallback. Widgets read the published quota snapshot;
+neither they nor the standalone native menu bar query Antigravity directly.
+The Devices reopening/cache fix remains an independent desktop change.
 
 ## One contract
 
@@ -24,10 +26,9 @@ independent desktop change in the candidate.
   session and optimization details stay on the current device. Combined cost is an
   API-equivalent estimate, not a statement; sessions are not deduplicated across
   devices. Quota is account-scoped and must never be summed across machines.
-  Antigravity usage analytics read saved local history without opening a service.
-  Unreadable historical inputs reduce coverage, not fabricated zeros. On the
-  supported macOS Electron app, the single quota reader uses the official
-  `agy usage --json` command; other native surfaces do not poll Antigravity.
+  Antigravity historical usage analytics read saved local data without opening a
+  service or invoking the quota command. Unreadable historical inputs reduce
+  coverage; they are not counted as zero.
 
 - App Overview, Spend and Models use the canonical result rather than blending the
   legacy local report with a combined headline. Model comparison is aggregate-only.
