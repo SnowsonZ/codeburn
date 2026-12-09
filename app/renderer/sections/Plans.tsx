@@ -111,7 +111,7 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['p
     }
     // Only debounce a provider we last saw connected reporting `disconnected`;
     // a provider that was never connected shows disconnected immediately.
-    if (provider.connection === 'disconnected' && prev?.last.connection === 'connected') {
+    if (provider.provider !== 'antigravity' && provider.connection === 'disconnected' && prev?.last.connection === 'connected') {
       const strikes = prev.strikes + 1
       if (strikes < DISCONNECT_DEBOUNCE) {
         known.set(provider.provider, { last: prev.last, strikes })
@@ -123,7 +123,7 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['p
       // A provider that has already shown real numbers keeps them through a
       // transient miss (e.g. a manual Refresh where the serve was busy bringing
       // another provider online): never blank connected bars back to "Waiting…".
-      if (prev?.last.connection === 'connected') {
+      if (provider.provider !== 'antigravity' && prev?.last.connection === 'connected') {
         known.set(provider.provider, { last: prev.last, strikes: 0 })
         out.push(prev.last)
         continue
@@ -147,7 +147,7 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['p
   // A provider missing from this poll (empty/slow serve) is a transient miss,
   // never a disconnect: keep its last known row.
   for (const [provider, entry] of known) {
-    if (!seen.has(provider)) out.push(entry.last)
+    if (!seen.has(provider) && provider !== 'antigravity') out.push(entry.last)
   }
   return out
 }
@@ -176,7 +176,7 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
   const [bigModelRevision, setBigModelRevision] = useState(0)
   const lastForced = useRef(`${userRefreshToken}:${reconnectNonce}`)
   const disabledProviders = readDisabledProviders()
-  const quotaMemoKey = `quota|${[...disabledProviders].sort().join(',')}`
+  const quotaMemoKey = `quota-agy-usage-v1|${[...disabledProviders].sort().join(',')}`
   const quota = usePolled<QuotaProvider[]>(() => {
     const key = `${userRefreshToken}:${reconnectNonce}`
     const force = key !== lastForced.current
@@ -190,6 +190,11 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
   })
   const manualPlans = budgetReport.data ? manualPlanSummaries(budgetReport.data) : []
   const stableQuota = useStableQuota(quota.data, bigModelRevision)
+  // Keep the durable memo for the other providers, but do not paint an old
+  // Antigravity percentage as live before this app has fetched it.
+  const visibleQuota = quota.lastSuccessAt === null || quota.error
+    ? stableQuota?.filter(row => row.provider !== 'antigravity') ?? null
+    : stableQuota
 
   return (
     <>
@@ -203,7 +208,7 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
       </div>
       <div className={motionClass('body', 'section-fade')}>
         {budgetReport.data && budgetReport.error && <StaleBanner error={budgetReport.error} />}
-        {renderQuota(stableQuota, quota.error, reconnect, () => setBigModelRevision(value => value + 1))}
+        {renderQuota(visibleQuota, quota.error, reconnect, () => setBigModelRevision(value => value + 1))}
         {renderBudgetPlans(budgetReport.data, budgetReport.error, manualPlans)}
       </div>
     </>

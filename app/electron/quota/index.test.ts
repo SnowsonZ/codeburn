@@ -42,8 +42,6 @@ describe('QuotaService', () => {
     const results = await service.getQuota({ force: true })
     expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot'])
     for (const fetcher of Object.values(fetchers)) expect(fetcher).toHaveBeenCalledTimes(1)
-    // Antigravity is local-only; it must not receive keychain permission.
-    expect(fetchers.antigravity).toHaveBeenCalledWith({ signal: expect.any(AbortSignal), allowKeychain: false })
   })
 
   it('lets a keychain-allowed refresh ask again after an earlier refusal, and a background poll not', async () => {
@@ -115,6 +113,7 @@ describe('QuotaService', () => {
       expect(await first).toEqual(rows)
     })
   })
+
 
   it('holds a live connection through an unchecked-keychain background poll', async () => {
     const fetchers = noopFetchers()

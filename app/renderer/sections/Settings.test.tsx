@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { __resetPolledMemo } from '../hooks/usePolled'
 import type { ActionResult, AliasRow, CombinedUsage, DeviceScanResult, ExportResult, Identity, MenubarPayload, PriceOverrideList, PriceRates, ProjectFilter, ProjectsReport, QuotaProvider, ShareStatus, StatusJson, TelemetryStatus } from '../lib/types'
 import { Settings } from './Settings'
 
@@ -121,6 +122,7 @@ describe('Settings', () => {
     mocks.companionStatus.mockResolvedValue({ supported: false, menuBar: false, sidebar: false, store: false })
     mocks.trayPrefs.mockResolvedValue(trayPrefs)
     localStorage.clear()
+    __resetPolledMemo()
     document.documentElement.removeAttribute('data-theme')
   })
 
@@ -883,10 +885,36 @@ describe('Settings', () => {
     expect(screen.getByText(/Pairing is interactive/)).toBeInTheDocument()
     expect(screen.queryByText('Approve')).not.toBeInTheDocument()
     expect(screen.queryByText('Pull now')).not.toBeInTheDocument()
+    expect(screen.getByText('Combined view active · 2 devices')).toBeInTheDocument()
+    mocks.getDevices.mockResolvedValue({ perDevice: [devices.perDevice[0]!], combined: { ...devices.combined, deviceCount: 1, reachableCount: 1 } })
     await user.click(screen.getByRole('button', { name: 'Remove' }))
     await user.click(screen.getByRole('button', { name: 'Confirm' }))
     expect(mocks.removeDevice).toHaveBeenCalledWith('studio-mini')
-    expect(screen.getByText('Combined view active · 2 devices')).toBeInTheDocument()
+    expect(await screen.findByText('No paired devices yet.')).toBeInTheDocument()
+    expect(screen.queryByText('studio-mini')).not.toBeInTheDocument()
+  })
+
+  it('shows the last paired devices immediately when Settings is reopened', async () => {
+    const user = userEvent.setup()
+    const first = render(<Settings period="month" initialPane="devices" />)
+    expect(await screen.findByText('studio-mini')).toBeInTheDocument()
+    first.unmount()
+
+    const refreshed = {
+      ...devices,
+      perDevice: [devices.perDevice[0]!, { ...devices.perDevice[1]!, cost: 42.1 }],
+    }
+    let finishRefresh!: (value: CombinedUsage) => void
+    mocks.getDevices.mockReturnValue(new Promise(resolve => { finishRefresh = resolve }))
+    render(<Settings period="month" initialPane="devices" />)
+    expect(screen.getByText('34 sessions · $41.20 this month')).toBeInTheDocument()
+    expect(screen.queryByText('Loading paired devices…')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(mocks.getDevices).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('studio-mini')).toBeInTheDocument()
+    finishRefresh(refreshed)
+    expect(await screen.findByText('34 sessions · $42.10 this month')).toBeInTheDocument()
   })
 
   it('excludes already-paired scans and renders empty device states', async () => {

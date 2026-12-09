@@ -4,6 +4,7 @@ One line per file in this directory, recursively.
 
 ## docs/
 
+- [agent-token-usage-tools.md](agent-token-usage-tools.md) — CodeBurn 选型调研及三款客户端的本机用量实测。
 - [architecture.md](architecture.md) — A map of the codebase.
 - [by-branch.md](by-branch.md) — The Spend view in CodeBurn Desktop has a By branch panel: pick a project and see where its AI spend went, per git branch, with the recorded worktrees and the individual sessions behind each branch.
 - [cli.md](cli.md) — Every CodeBurn command and keyboard shortcut, plus the report-focused flags for filtering, JSON output, and diagnosing detection.

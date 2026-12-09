@@ -2,7 +2,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { readBigModelApiKey } from '../bigmodel-key'
-import { fetchAntigravityQuota } from './antigravity'
+import { fetchAntigravityCliQuota } from './antigravity-cli'
 import { claudeConfigDir, fetchClaudeQuota } from './claude'
 import { fetchCodexQuota } from './codex'
 import { fetchCopilotQuota } from './copilot'
@@ -43,9 +43,7 @@ const defaultDeps: QuotaDeps = {
   codex: fetchCodexQuota,
   gemini: fetchGeminiQuota,
   copilot: fetchCopilotQuota,
-  // The Antigravity probe talks only to localhost surfaces (no credentials,
-  // no remote endpoints), so it ignores the abort/keychain options entirely.
-  antigravity: async () => ({ quota: await fetchAntigravityQuota() }),
+  antigravity: async ({ signal }) => ({ quota: await fetchAntigravityCliQuota(signal, true) }),
   kimi: fetchKimiQuota,
   zcode: options => fetchZcodeQuota({
     ...options,
@@ -96,6 +94,7 @@ export class QuotaService {
   invalidate(provider?: ProviderName): void {
     const providers: ProviderName[] = provider ? [provider] : PROVIDERS
     for (const p of providers) {
+      if (!PROVIDERS.includes(p)) continue
       this.generations[p] += 1
       this.controllers[p]?.abort()
       this.controllers[p] = undefined
@@ -166,7 +165,7 @@ export class QuotaService {
         if (!allowKeychain && next.connection === 'keychainUnchecked'
           && (previous?.connection === 'connected' || previous?.connection === 'accessDenied'
             || previous?.connection === 'terminalFailure')) return previous
-        if (previous?.connection !== 'connected') return next
+        if (previous?.connection !== 'connected' || previous.source === 'antigravity-cli') return next
         // Keychain-only credentials are invisible to a background (keychain-less)
         // poll; keep showing the live connection rather than flapping to
         // disconnected. A forced refresh re-reads the keychain and reveals truth.
