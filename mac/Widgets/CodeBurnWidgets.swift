@@ -662,33 +662,55 @@ private struct WidgetCard: View {
     }
 
     private func today(_ usage: UsageSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let rows = usage.rankedAgents
+        return VStack(alignment: .leading, spacing: 4) {
             usageTotal(usage.total).frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 0)
             GeometryReader { geometry in
+                let rowWidth = todayAgentRowWidth(geometry.size.width)
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(usage.rankedAgents, id: \.id.rawValue) { row in
-                        HStack(spacing: 4) {
-                            quotaLogo("provider-" + row.id.rawValue, fallback: "terminal", size: 10)
-                                .foregroundStyle(finish.ink)
-                            if !wide { Spacer(minLength: 2) }
-                            tokenValue(row.tokens, numberSize: wide ? 10 : 9, unitSize: 7, detail: true)
-                            if wide, let rate = row.cacheRate {
-                                Text(percent(rate)).foregroundStyle(secondaryColor)
-                            }
-                        }
-                        .font(.system(size: wide ? 10 : 9, weight: .semibold, design: .monospaced))
-                        .monospacedDigit().lineLimit(1)
-                        .frame(width: wide ? min(geometry.size.width, 150) : geometry.size.width * 0.48, alignment: .leading)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(row.id.name + " " + compact(row.tokens) + " Tokens"
-                            + (row.cacheRate.map { " · " + copy("缓存命中", "Cache hit") + " " + percent($0) } ?? ""))
+                    ForEach(rows, id: \.id.rawValue) { row in
+                        todayAgentRow(row, width: rowWidth)
                     }
                 }
             }
-            .frame(height: CGFloat(max(1, usage.rankedAgents.count)) * 13)
+            .frame(height: CGFloat(max(1, rows.count)) * 13)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func todayAgentRowWidth(_ available: CGFloat) -> CGFloat {
+        wide ? min(available, 150) : available * 0.48
+    }
+
+    private func todayAgentRow(_ row: UsageAgent, width: CGFloat) -> some View {
+        let numberSize: CGFloat = wide ? 10 : 9
+        let label = todayAgentAccessibilityLabel(row)
+        return HStack(spacing: 4) {
+            quotaLogo("provider-" + row.id.rawValue, fallback: "terminal", size: 10)
+                .foregroundStyle(finish.ink)
+            if !wide { Spacer(minLength: 2) }
+            tokenValue(row.tokens, numberSize: numberSize, unitSize: 7, detail: true)
+            todayAgentCacheRate(row)
+        }
+        .font(.system(size: numberSize, weight: .semibold, design: .monospaced))
+        .monospacedDigit().lineLimit(1)
+        .frame(width: width, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+
+    @ViewBuilder
+    private func todayAgentCacheRate(_ row: UsageAgent) -> some View {
+        if wide, let rate = row.cacheRate {
+            Text(percent(rate)).foregroundStyle(secondaryColor)
+        }
+    }
+
+    private func todayAgentAccessibilityLabel(_ row: UsageAgent) -> String {
+        let amount = row.id.name + " " + compact(row.tokens) + " Tokens"
+        guard let rate = row.cacheRate else { return amount }
+        return amount + " · " + copy("缓存命中", "Cache hit") + " " + percent(rate)
     }
 
     private func platter(_ usage: UsageSnapshot) -> some View {
