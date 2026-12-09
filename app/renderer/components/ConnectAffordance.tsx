@@ -10,10 +10,9 @@ import type { QuotaProvider } from '../lib/types'
 // Antigravity is local-only; ZCode signs in inside its own app) get a note
 // instead of a command.
 // hint/note are translation keys (resolved with t() at render time), not text.
-const LOGIN: Record<QuotaProvider['provider'], { command?: string; hintKey?: string; noteKey?: string }> = {
+const LOGIN: Record<Exclude<QuotaProvider['provider'], 'gemini'>, { command?: string; hintKey?: string; noteKey?: string }> = {
   claude: { command: 'claude', hintKey: 'shell.connect.claude.hint' },
   codex: { command: 'codex login' },
-  gemini: { command: 'gemini', hintKey: 'shell.connect.signInPrompt' },
   copilot: { noteKey: 'shell.connect.copilot.note' },
   antigravity: { noteKey: 'shell.connect.antigravity.note' },
   kimi: { command: 'kimi', hintKey: 'shell.connect.signInPrompt' },
@@ -34,6 +33,7 @@ export function ConnectAffordance({ provider, connection, onRefresh, message: me
   message?: string
 }) {
   const [open, setOpen] = useState(false)
+  if (provider === 'gemini') return null
   const name = PROVIDER_NAMES[provider]
   const message = messageOverride ?? (connection === 'accessDenied'
     ? t('shell.connect.accessDenied')

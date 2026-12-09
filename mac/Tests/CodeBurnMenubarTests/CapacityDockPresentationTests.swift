@@ -27,7 +27,7 @@ struct CapacityDockPresentationTests {
     func presentationLengthInterpolates() {
         let (defaults, suite) = TestDefaults.make("CodeBurnMenubarTests.CapacityDock.Presentation")
         defer { TestDefaults.forget(suite) }
-        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .gemini], defaults: defaults)
+        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .copilot], defaults: defaults)
         let model = CapacityDockViewModel(preferences: CapacityDockPreferences.load(defaults: defaults))
         model.interaction.setRailHovered(true)
         model.isRailPresentationExpanded = true
@@ -44,14 +44,14 @@ struct CapacityDockPresentationTests {
     func restingProviderFollowsExpansionAnchor() {
         let (defaults, suite) = TestDefaults.make("CodeBurnMenubarTests.CapacityDock.AnchorOrder")
         defer { TestDefaults.forget(suite) }
-        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .gemini], defaults: defaults)
+        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .copilot], defaults: defaults)
         let model = CapacityDockViewModel(preferences: CapacityDockPreferences.load(defaults: defaults))
         model.isRailPresentationExpanded = true
 
         model.expansionAnchor = .start
-        #expect(model.displayedProviders == [.codex, .claude, .gemini])
+        #expect(model.displayedProviders == [.codex, .claude, .copilot])
         model.expansionAnchor = .end
-        #expect(model.displayedProviders == [.gemini, .claude, .codex])
+        #expect(model.displayedProviders == [.copilot, .claude, .codex])
     }
 
     @MainActor
@@ -78,7 +78,7 @@ struct CapacityDockPresentationTests {
     func supportedSettledGeometryIsIntegral() {
         let (defaults, suite) = TestDefaults.make("CodeBurnMenubarTests.CapacityDock.IntegralGeometry")
         defer { TestDefaults.forget(suite) }
-        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .gemini], defaults: defaults)
+        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .copilot], defaults: defaults)
 
         for step in 0...12 {
             let scale = 0.6 + Double(step) * 0.05
@@ -226,7 +226,7 @@ struct CapacityDockPresentationTests {
     func selectedProviderIdentityStaysStable() {
         let (defaults, suite) = TestDefaults.make("CodeBurnMenubarTests.CapacityDock.Identity")
         defer { TestDefaults.forget(suite) }
-        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .gemini], defaults: defaults)
+        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .copilot], defaults: defaults)
         CapacityDockPreferences.setPreferredProvider(.codex, defaults: defaults)
         let model = CapacityDockViewModel(preferences: CapacityDockPreferences.load(defaults: defaults))
         model.hoveredProvider = .codex
@@ -249,16 +249,16 @@ struct CapacityDockPresentationTests {
     func restingProviderNeverFlashesToAnotherIcon() {
         let (defaults, suite) = TestDefaults.make("CodeBurnMenubarTests.CapacityDock.NoIconFlash")
         defer { TestDefaults.forget(suite) }
-        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .gemini], defaults: defaults)
+        CapacityDockPreferences.setSelectedProviders([.codex, .claude, .copilot], defaults: defaults)
         CapacityDockPreferences.setPreferredProvider(.codex, defaults: defaults)
         let model = CapacityDockViewModel(preferences: CapacityDockPreferences.load(defaults: defaults))
         model.isRailPresentationExpanded = true
         model.expansionAnchor = .end
         model.railPresentationProgress = 0
 
-        #expect(model.displayedProviders == [.gemini, .claude, .codex])
+        #expect(model.displayedProviders == [.copilot, .claude, .codex])
         #expect(model.presentationOpacity(for: .codex) == 1)
-        #expect(model.presentationOpacity(for: .gemini) == 0)
+        #expect(model.presentationOpacity(for: .copilot) == 0)
         #expect(model.presentationOpacity(for: .claude) == 0)
     }
 
@@ -369,7 +369,7 @@ struct CapacityDockPresentationTests {
             eligibleIDs.contains($0.id)
         }
 
-        #expect(providers.map(\.id) == ["codex", "claude", "antigravity"])
+        #expect(providers.map(\.id) == ["codex", "claude"])
         #expect(!providers.contains { $0.id == "clinepass" })
     }
 

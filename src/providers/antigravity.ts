@@ -1,12 +1,10 @@
 import { createReadStream } from 'fs'
 import { readdir, readFile, mkdir, stat, open, rename, unlink } from 'fs/promises'
 import { createInterface } from 'readline'
-import { execFile } from 'child_process'
 import { randomBytes } from 'crypto'
 import { basename, dirname, join, resolve } from 'path'
 import { homedir } from 'os'
 import { fileURLToPath } from 'url'
-import https from 'https'
 
 import { extractBashCommands } from '../bash-utils.js'
 import { getCodeburnCacheDir, readExistingTextFile } from '../cache-dir.js'
@@ -57,57 +55,6 @@ export const ANTIGRAVITY_CACHE_VERSION = CACHE_VERSION
 export const ANTIGRAVITY_LEGACY_CACHE_FILE = 'antigravity-results.json'
 export function antigravityCacheFileName(version = CACHE_VERSION): string {
   return `antigravity-results.v${version}.json`
-}
-
-const RPC_TIMEOUT_MS = 5000
-const MAX_RESPONSE_BYTES = 16 * 1024 * 1024
-
-export type ServerInfo = {
-  port: number
-  csrfToken: string
-}
-
-type ServerCandidate = ServerInfo & {
-  appDataDir?: 'antigravity' | 'antigravity-cli' | 'antigravity-ide'
-}
-
-type ModelMap = Record<string, string>
-
-type UsageEntry = {
-  model: string
-  inputTokens: string
-  outputTokens: string
-  thinkingOutputTokens?: string
-  responseOutputTokens?: string
-  cacheReadTokens?: string
-  cacheWriteTokens?: string
-  apiProvider: string
-  responseId?: string
-}
-
-export type GeneratorMetadata = {
-  stepIndices?: number[]
-  chatModel?: {
-    model: string
-    usage: UsageEntry
-    chatStartMetadata?: {
-      createdAt?: string
-    }
-  }
-}
-
-type ModelMapResponse = {
-  models?: Record<string, { model?: string; displayName?: string }>
-  response?: {
-    models?: Record<string, { model?: string; displayName?: string }>
-  }
-}
-
-type GeneratorMetadataResponse = {
-  generatorMetadata?: GeneratorMetadata[]
-  response?: {
-    generatorMetadata?: GeneratorMetadata[]
-  }
 }
 
 type StatusLineCurrentUsage = {
@@ -182,44 +129,20 @@ type TurnTools = {
   subagentTypes?: string[]
 }
 
-// Server discovery and model maps are memoized for the process lifetime, which
-// in the resident `serve` daemon means a single transient miss (or an
-// Antigravity restart onto a new port/CSRF) would otherwise disable RPC
-// enrichment forever. Re-probe on a TTL: a good result is trusted for a while,
-// a null/empty (failed) one is retried soon.
-const DETECT_SUCCESS_TTL_MS = 60_000
-const DETECT_FAILURE_TTL_MS = 5_000
-type Cached<T> = { value: T; at: number }
-const cachedServers = new Map<string, Cached<ServerInfo | null>>()
-const cachedModelMaps = new Map<string, Cached<ModelMap>>()
 type AntigravityCacheState = { cache: AntigravityCache; dirty: boolean }
 const cacheStates = new Map<string, AntigravityCacheState>()
 const previousVersionCascades = new Map<string, Record<string, CachedCascade>>()
 
 // Dropped by the resident RSS guard. A dirty state holds cascades not yet on
-// disk, so it stays resident until its own flush publishes it. The server and
-// model-map memos carry no unflushed data, so drop them wholesale — the next
-// call re-probes.
+// disk, so it stays resident until its own flush publishes it.
 export function clearAntigravityCacheStates(): void {
-  cachedServers.clear()
-  cachedModelMaps.clear()
   previousVersionCascades.clear()
   for (const [dir, state] of cacheStates) {
     if (!state.dirty) cacheStates.delete(dir)
   }
 }
 
-let httpsAgent: https.Agent | undefined
 const protoTextDecoder = new TextDecoder('utf-8', { fatal: false })
-
-const SERVER_PORT_FLAGS = ['https_server_port', 'extension_server_port', 'https-server-port', 'extension-server-port']
-const CSRF_TOKEN_FLAGS = ['csrf_token', 'extension_server_csrf_token', 'csrf-token', 'extension-server-csrf-token']
-const APP_DATA_DIR_FLAGS = ['app_data_dir', 'app-data-dir']
-
-function getAgent(): https.Agent {
-  if (!httpsAgent) httpsAgent = new https.Agent({ rejectUnauthorized: false })
-  return httpsAgent
-}
 
 function currentCacheDir(): string {
   return resolve(getCodeburnCacheDir())
@@ -239,79 +162,6 @@ function isCurrentCache(cache: AntigravityCache): boolean {
 
 export function getAntigravityStatusLineEventsPath(): string {
   return join(getCodeburnCacheDir(), 'antigravity-statusline.jsonl')
-}
-
-function execFileText(command: string, args: string[], timeout = 3000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(command, args, { encoding: 'utf-8', timeout, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-      if (err) reject(err)
-      else resolve(stdout)
-    })
-  })
-}
-
-function getFlagValue(line: string, names: string[]): string | null {
-  for (const name of names) {
-    const match = line.match(new RegExp(`--${name}(?:=|\\s+)(?:"([^"]+)"|'([^']+)'|([^\\s]+))`, 'i'))
-    const value = match?.[1] ?? match?.[2] ?? match?.[3]
-    if (value && !value.startsWith('--')) return value
-  }
-  return null
-}
-
-function isLikelyCsrfToken(value: string): boolean {
-  return value.length >= 16 && /^[A-Za-z0-9._~:/+=-]+$/.test(value)
-}
-
-function normalizeAppDataDir(value: string | null): 'antigravity' | 'antigravity-cli' | 'antigravity-ide' | undefined {
-  if (!value) return undefined
-  const normalized = value.replace(/\\/g, '/').toLowerCase()
-  if (normalized.includes('antigravity-ide')) return 'antigravity-ide'
-  if (normalized.includes('antigravity-cli')) return 'antigravity-cli'
-  if (normalized.includes('antigravity')) return 'antigravity'
-  return undefined
-}
-
-export function extractAntigravityAppDataDirFromLine(line: string): 'antigravity' | 'antigravity-cli' | 'antigravity-ide' | undefined {
-  return normalizeAppDataDir(getFlagValue(line, APP_DATA_DIR_FLAGS))
-}
-
-function parseAntigravityServerCandidateFromLine(line: string): ServerCandidate | null {
-  const lower = line.toLowerCase()
-  if (!lower.includes('language_server') || !lower.includes('antigravity')) return null
-
-  const rawPort = getFlagValue(line, SERVER_PORT_FLAGS)
-  const csrfToken = getFlagValue(line, CSRF_TOKEN_FLAGS)
-  if (!rawPort || !csrfToken) return null
-  if (!isLikelyCsrfToken(csrfToken)) return null
-
-  const port = Number(rawPort)
-  if (!Number.isInteger(port) || port < 0 || port > 65535) return null
-
-  return {
-    port,
-    csrfToken,
-    appDataDir: extractAntigravityAppDataDirFromLine(line),
-  }
-}
-
-export function parseAntigravityServerInfoFromLine(line: string): ServerInfo | { port: 0; csrfToken: string } | null {
-  const candidate = parseAntigravityServerCandidateFromLine(line)
-  return candidate ? { port: candidate.port, csrfToken: candidate.csrfToken } : null
-}
-
-export function parseAntigravityServerInfo(lines: string[]): ServerInfo | null {
-  for (const line of lines) {
-    const server = parseAntigravityServerInfoFromLine(line)
-    if (server) return server
-  }
-  return null
-}
-
-function parseAntigravityServerCandidates(lines: string[]): ServerCandidate[] {
-  return lines
-    .map(parseAntigravityServerCandidateFromLine)
-    .filter((server): server is ServerCandidate => server !== null)
 }
 
 // Antigravity's own model-map config sometimes hasn't caught up with a new
@@ -354,28 +204,6 @@ function getCanonicalModelId(key: string, displayName?: string): string {
     }
   }
   return dropPlaceholderModelId(key)
-}
-
-export function extractAntigravityModelMap(resp: unknown): ModelMap {
-  if (!resp || typeof resp !== 'object') return {}
-  const data = resp as ModelMapResponse
-  const models = data.response?.models ?? data.models
-  const map = new Map<string, string>()
-  if (!models) return {}
-  for (const [key, info] of Object.entries(models)) {
-    if (info && typeof info === 'object' && typeof info.model === 'string') {
-      const canonicalKey = getCanonicalModelId(key, info.displayName)
-      map.set(info.model, canonicalKey)
-    }
-  }
-  return Object.fromEntries(map)
-}
-
-export function extractAntigravityGeneratorMetadata(resp: unknown): GeneratorMetadata[] {
-  if (!resp || typeof resp !== 'object') return []
-  const data = resp as GeneratorMetadataResponse
-  const metadata = data.response?.generatorMetadata ?? data.generatorMetadata
-  return Array.isArray(metadata) ? metadata : []
 }
 
 async function loadCache(cacheDir: string): Promise<AntigravityCacheState> {
@@ -425,10 +253,8 @@ async function loadCache(cacheDir: string): Promise<AntigravityCacheState> {
   return state
 }
 
-// A cache-version bump drops every .pb cascade, and .pb files are readable
-// only through the RPC, so with Antigravity closed they would vanish until it
-// is next opened. Serve the previous version's entry meanwhile; mtimeMs -1
-// makes the next run with the server up re-fetch it.
+// Older opaque .pb files may still have historical figures in a prior cache.
+// The sentinel marks retained history that cannot be verified against the file.
 async function adoptPreviousVersionCascade(cacheDir: string, state: AntigravityCacheState, cascadeId: string): Promise<CachedCascade | undefined> {
   let cascades = previousVersionCascades.get(cacheDir)
   if (!cascades) {
@@ -485,203 +311,11 @@ async function flushCache(liveCascadeIds?: Set<string>, cacheDir = currentCacheD
   } catch { /* best-effort */ }
 }
 
-async function readProcessCommandLines(): Promise<string[]> {
-  if (process.platform === 'win32') {
-    const script = [
-      "$ErrorActionPreference = 'SilentlyContinue'",
-      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-      "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -like '*language_server*' -and $_.CommandLine -like '*antigravity*' } | ForEach-Object { $_.CommandLine }",
-    ].join('; ')
-    const output = await execFileText('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], 5000)
-    return output.split(/\r?\n/)
-  }
-
-  const output = await execFileText('ps', ['-ww', '-eo', 'args'])
-  return output.split('\n')
-}
-
-async function resolveEphemeralPort(csrfToken: string, appDataDir?: 'antigravity' | 'antigravity-cli' | 'antigravity-ide'): Promise<ServerInfo | null> {
-  if (process.platform === 'win32') {
-    try {
-      const script = [
-        "$ErrorActionPreference = 'SilentlyContinue'",
-        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -like '*language_server*' -and $_.CommandLine -like '*antigravity*' } | ForEach-Object { @{ PID = $_.ProcessId; Cmd = $_.CommandLine } | ConvertTo-Json -Compress }"
-      ].join('; ')
-      const output = await execFileText('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], 5000)
-      
-      let targetPid = 0
-      for (const line of output.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        try {
-          const proc = JSON.parse(line) as { PID: number; Cmd: string }
-          const candidate = parseAntigravityServerCandidateFromLine(proc.Cmd)
-          if (candidate && candidate.csrfToken === csrfToken) {
-            if (!appDataDir || !candidate.appDataDir || candidate.appDataDir === appDataDir) {
-              targetPid = proc.PID
-              break
-            }
-          }
-        } catch { /* skip invalid parse */ }
-      }
-      
-      if (targetPid === 0) return null
-      
-      const portScript = `Get-NetTCPConnection -State Listen -OwningProcess ${targetPid} | Select-Object -ExpandProperty LocalPort`
-      const portOutput = await execFileText('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', portScript], 5000)
-      const ports = portOutput.split(/\r?\n/)
-        .map(p => Number(p.trim()))
-        .filter(p => Number.isInteger(p) && p > 0)
-      
-      for (const port of ports) {
-        try {
-          await new Promise((resolve, reject) => {
-            const req = https.request({
-              hostname: '127.0.0.1',
-              port: port,
-              path: '/exa.language_server_pb.LanguageServerService/GetAvailableModels',
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Connect-Protocol-Version': '1',
-                'X-Codeium-Csrf-Token': csrfToken,
-                'Content-Length': 2,
-              },
-              agent: getAgent(),
-              timeout: 1000,
-            }, (res) => {
-              if (res.statusCode === 200) resolve(true)
-              else reject(new Error())
-            })
-            req.on('error', reject)
-            req.write('{}')
-            req.end()
-          })
-          return { port, csrfToken }
-        } catch { /* try next port */ }
-      }
-    } catch { /* best-effort */ }
-    return null
-  }
-
-  try {
-    const processOutput = await execFileText('ps', ['-ww', '-eo', 'pid=,args='])
-    let pid = ''
-    for (const line of processOutput.split('\n')) {
-      const match = line.trim().match(/^(\d+)\s+(.+)$/)
-      if (!match) continue
-      const candidate = parseAntigravityServerCandidateFromLine(match[2]!)
-      if (!candidate) continue
-      if (candidate.csrfToken !== csrfToken) continue
-      if (appDataDir && candidate.appDataDir && candidate.appDataDir !== appDataDir) continue
-      pid = match[1]!
-      break
-    }
-    if (!pid) return null
-    const lsofOutput = await execFileText('lsof', ['-a', '-i', '-P', '-n', '-p', pid])
-    for (const line of lsofOutput.split('\n')) {
-      if (!line.includes('LISTEN')) continue
-      const match = line.match(/:(\d+)\s+\(LISTEN\)/)
-      if (match) {
-        const port = Number(match[1])
-        if (port > 0) return { port, csrfToken }
-      }
-    }
-  } catch { /* best-effort */ }
-  return null
-}
-
 export function antigravityAppDataDirFromSourcePath(path: string): 'antigravity' | 'antigravity-cli' | 'antigravity-ide' {
   const lower = path.replace(/\\/g, '/').toLowerCase()
   if (lower.includes('/.gemini/antigravity-ide/')) return 'antigravity-ide'
   if (lower.includes('/.gemini/antigravity-cli/')) return 'antigravity-cli'
   return 'antigravity'
-}
-
-function cachedValueIsFresh<T>(cached: Cached<T> | undefined, failed: (value: T) => boolean): boolean {
-  if (!cached) return false
-  const ttl = failed(cached.value) ? DETECT_FAILURE_TTL_MS : DETECT_SUCCESS_TTL_MS
-  return Date.now() - cached.at < ttl
-}
-
-async function detectServer(appDataDir: 'antigravity' | 'antigravity-cli' | 'antigravity-ide' = 'antigravity'): Promise<ServerInfo | null> {
-  const cached = cachedServers.get(appDataDir)
-  if (cachedValueIsFresh(cached, value => value === null)) return cached!.value
-  let resolved: ServerInfo | null = null
-  try {
-    const candidates = parseAntigravityServerCandidates(await readProcessCommandLines())
-    const info = candidates.find(candidate => candidate.appDataDir === appDataDir)
-      ?? (appDataDir === 'antigravity' ? candidates.find(candidate => candidate.appDataDir === undefined) : undefined)
-      ?? null
-    if (info && info.port > 0 && appDataDir !== 'antigravity-ide') {
-      resolved = { port: info.port, csrfToken: info.csrfToken }
-    } else if (info) {
-      resolved = await resolveEphemeralPort(info.csrfToken, appDataDir)
-    }
-  } catch { /* process discovery failed or timed out */ }
-  cachedServers.set(appDataDir, { value: resolved, at: Date.now() })
-  return resolved
-}
-
-async function rpc(server: ServerInfo, method: string, body: Record<string, unknown> = {}): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const data = JSON.stringify(body)
-    const req = https.request({
-      hostname: '127.0.0.1',
-      port: server.port,
-      path: `/exa.language_server_pb.LanguageServerService/${method}`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'X-Codeium-Csrf-Token': server.csrfToken,
-        'Content-Length': Buffer.byteLength(data),
-      },
-      agent: getAgent(),
-      timeout: RPC_TIMEOUT_MS,
-    }, (res) => {
-      const chunks: Buffer[] = []
-      let totalBytes = 0
-      res.on('data', (chunk: Buffer) => {
-        totalBytes += chunk.length
-        if (totalBytes > MAX_RESPONSE_BYTES) {
-          res.destroy()
-          reject(new Error(`RPC ${method}: response too large`))
-          return
-        }
-        chunks.push(chunk)
-      })
-      res.on('end', () => {
-        if (res.statusCode !== 200) {
-          reject(new Error(`RPC ${method}: HTTP ${res.statusCode}`))
-          return
-        }
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf-8')))
-        } catch {
-          reject(new Error(`RPC ${method}: invalid JSON`))
-        }
-      })
-      res.on('error', reject)
-    })
-    req.on('error', reject)
-    req.on('timeout', () => { req.destroy(); reject(new Error(`RPC ${method}: timeout`)) })
-    req.write(data)
-    req.end()
-  })
-}
-
-async function getModelMap(server: ServerInfo): Promise<ModelMap> {
-  const cacheKey = `${server.port}:${server.csrfToken}`
-  const cached = cachedModelMaps.get(cacheKey)
-  if (cachedValueIsFresh(cached, value => Object.keys(value).length === 0)) return cached!.value
-  try {
-    const modelMap = extractAntigravityModelMap(await rpc(server, 'GetAvailableModels'))
-    cachedModelMaps.set(cacheKey, { value: modelMap, at: Date.now() })
-    return modelMap
-  } catch { /* best-effort */ }
-  cachedModelMaps.set(cacheKey, { value: {}, at: Date.now() })
-  return {}
 }
 
 // Strip Antigravity-specific suffixes so the pricing DB can match
@@ -815,10 +449,9 @@ function antigravitySqliteMetadataAttributes(chatFields: readonly ProtoField[]):
 }
 
 // The standalone app (2.19) writes only the placeholder enum and a generic
-// "gemini-pro-default" into gen_metadata, no display name. These are the ids
-// its own GetAvailableModels catalog resolved those placeholders to on 6 Oct
-// 2026 (the same ids the RPC path derives). A later app build can repoint a
-// placeholder, so calls resolved here are flagged as estimated.
+// "gemini-pro-default" into gen_metadata, no display name. These model names
+// are mapped from prior observed data. A later build can change a placeholder,
+// so calls resolved here are flagged as estimated.
 const PLACEHOLDER_MODELS: Record<string, string> = {
   MODEL_PLACEHOLDER_M16: 'gemini-3.1-pro-high',
   MODEL_PLACEHOLDER_M37: 'gemini-3.1-pro-high',
@@ -1318,64 +951,6 @@ export function antigravityCascadeIdFromPath(path: string): string {
   return basename(path).replace(/\.(pb|db)$/i, '')
 }
 
-export function buildCallsFromGeneratorMetadata(
-  cascadeId: string,
-  metadata: GeneratorMetadata[],
-  modelMap: ModelMap,
-  userMessage = '',
-): ParsedProviderCall[] {
-  const results: ParsedProviderCall[] = []
-
-  for (let i = 0; i < metadata.length; i++) {
-    const entry = metadata[i]!
-    const usage = entry.chatModel?.usage
-    if (!usage) continue
-
-    const inputTokens = parseInt(usage.inputTokens ?? '0', 10)
-    const outputTokens = parseInt(usage.outputTokens ?? '0', 10)
-    const [responseTokens, thinkingTokens] = reconcileOutputSplit(
-      usage.outputTokens !== undefined && Number.isFinite(outputTokens) ? outputTokens : undefined,
-      parseInt(usage.thinkingOutputTokens ?? '0', 10),
-      parseInt(usage.responseOutputTokens ?? '0', 10),
-    )
-    const cacheReadTokens = parseInt(usage.cacheReadTokens ?? '0', 10)
-    const cacheWriteTokens = parseInt(usage.cacheWriteTokens ?? '0', 10)
-
-    if (inputTokens === 0 && outputTokens === 0) continue
-
-    const responseId = usage.responseId || String(i)
-    const dedupKey = `antigravity:${cascadeId}:${responseId}`
-
-    const rawModel = usage.model || entry.chatModel?.model || ''
-    const model = dropPlaceholderModelId(ownValue(modelMap, rawModel) ?? rawModel)
-    const pricingModel = normalizePricingModel(model)
-    const timestamp = entry.chatModel?.chatStartMetadata?.createdAt ?? ''
-    const costUSD = calculateCost(pricingModel, inputTokens, responseTokens + thinkingTokens, cacheWriteTokens, cacheReadTokens, 0, 'standard', 0, 'antigravity')
-
-    results.push({
-      provider: 'antigravity',
-      model,
-      inputTokens,
-      outputTokens: responseTokens,
-      cacheCreationInputTokens: cacheWriteTokens,
-      cacheReadInputTokens: cacheReadTokens,
-      cachedInputTokens: 0,
-      reasoningTokens: thinkingTokens,
-      webSearchRequests: 0,
-      costUSD,
-      tools: [],
-      bashCommands: [],
-      timestamp,
-      speed: 'standard',
-      deduplicationKey: dedupKey,
-      userMessage,
-      sessionId: cascadeId,
-    })
-  }
-
-  return results
-}
-
 function isConversationFile(file: string, extensions: readonly string[]): boolean {
   const lowerFile = file.toLowerCase()
   return extensions.some(ext => lowerFile.endsWith(ext))
@@ -1505,7 +1080,7 @@ function parseStatusLineEvent(input: unknown): StatusLineEvent | null {
   }
 }
 
-function hasRpcCacheForConversation(seenKeys: Set<string>, conversationId: string): boolean {
+function hasConversationUsage(seenKeys: Set<string>, conversationId: string): boolean {
   const prefix = `antigravity:${conversationId}:`
   for (const key of seenKeys) {
     if (key.startsWith(prefix)) return true
@@ -1528,7 +1103,7 @@ async function parseStatusLineCalls(source: SessionSource, seenKeys: Set<string>
 
     const event = parseStatusLineEvent(parsed)
     if (!event) continue
-    if (hasRpcCacheForConversation(seenKeys, event.conversationId)) continue
+    if (hasConversationUsage(seenKeys, event.conversationId)) continue
 
     const signature = usageSignature(event)
     const runs = runsByConversation.get(event.conversationId) ?? []
@@ -1610,62 +1185,9 @@ export function shouldReparseAntigravitySource(path: string, cachedTurnCount: nu
 }
 
 // Loads the results cache before the session cache decides which sources to
-// reparse, so a cascade served from the previous cache version is retried.
+// reparse, so opaque history from the previous version can be preserved.
 export async function preloadAntigravityCache(cacheDir: string): Promise<void> {
   await loadCache(resolve(cacheDir))
-}
-
-async function findCascadeSource(cascadeId: string): Promise<SessionSource | null> {
-  const sources = await discoverAntigravitySessionSources()
-  return sources.find(source => {
-    const lower = source.path.replace(/\\/g, '/').toLowerCase()
-    return (lower.includes('/.gemini/antigravity-cli/') || lower.includes('/.gemini/antigravity-ide/')) &&
-      antigravityCascadeIdFromPath(source.path) === cascadeId
-  }) ?? null
-}
-
-export async function snapshotAntigravityStatusLinePayload(input: unknown): Promise<boolean> {
-  const event = parseStatusLinePayload(input)
-  if (!event) return false
-
-  const cascadeId = event.conversationId
-  const source = await findCascadeSource(cascadeId)
-  if (!source) return false
-
-  const s = await stat(source.path).catch(() => null)
-  if (!s) return false
-
-  const cacheDir = currentCacheDir()
-  const state = await loadCache(cacheDir)
-  const cache = state.cache
-  const cached = cache.cascades[cascadeId]
-  if (cached && cached.mtimeMs === s.mtimeMs && cached.sizeBytes === s.size && cached.calls.length > 0) {
-    return true
-  }
-
-  const server = await detectServer(antigravityAppDataDirFromSourcePath(source.path))
-  if (!server) return false
-
-  let metadata: GeneratorMetadata[]
-  try {
-    const modelMap = await getModelMap(server)
-    metadata = extractAntigravityGeneratorMetadata(
-      await rpc(server, 'GetCascadeTrajectoryGeneratorMetadata', { cascadeId }),
-    )
-    const userMessage = await extractAntigravityUserPrompt(cascadeId, source.path)
-    const snapshotCalls = buildCallsFromGeneratorMetadata(cascadeId, metadata, modelMap, userMessage)
-    assignStableTimestamps(snapshotCalls, cached?.calls, new Date(s.mtimeMs).toISOString())
-    cache.cascades[cascadeId] = {
-      mtimeMs: s.mtimeMs,
-      sizeBytes: s.size,
-      calls: snapshotCalls,
-    }
-    state.dirty = true
-    await flushCache(undefined, cacheDir)
-    return cache.cascades[cascadeId]!.calls.length > 0
-  } catch {
-    return false
-  }
 }
 
 async function extractWorkspacePath(filePath: string): Promise<string | undefined> {
@@ -1712,7 +1234,7 @@ function applyAntigravityProject(call: ParsedProviderCall, source: SessionSource
   call.project = source.project
 }
 
-// gen_metadata rows and RPC entries without a real ChatStartMetadata.created_at
+// gen_metadata rows without a real ChatStartMetadata.created_at
 // carry no per-call timestamp. Left empty, those calls are dropped by the
 // date-range filters in parser.ts (`if (!callTs) continue`), so each needs a
 // fallback. The fallback must be *stable* across file rewrites: the generic
@@ -1801,59 +1323,16 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
         return
       }
 
-      const server = await detectServer(antigravityAppDataDirFromSourcePath(source.path))
-      if (!server) {
-        const fallback = cached ?? (source.path.toLowerCase().endsWith('.pb')
-          ? await adoptPreviousVersionCascade(currentCacheDir(), state, cascadeId)
-          : undefined)
-        if (fallback) {
-          for (const call of fallback.calls) {
-            applyAntigravityProject(call, source, projectPath)
-            if (seenKeys.has(call.deduplicationKey)) continue
-            seenKeys.add(call.deduplicationKey)
-            yield withFallbackTimestamp(call, fallbackTimestamp)
-          }
-        }
-        return
-      }
-
-      const modelMap = await getModelMap(server)
-
-      let metadata: GeneratorMetadata[]
-      try {
-        metadata = extractAntigravityGeneratorMetadata(
-          await rpc(server, 'GetCascadeTrajectoryGeneratorMetadata', { cascadeId }),
-        )
-      } catch {
-        if (cached) {
-          for (const call of cached.calls) {
-            applyAntigravityProject(call, source, projectPath)
-            if (seenKeys.has(call.deduplicationKey)) continue
-            seenKeys.add(call.deduplicationKey)
-            yield withFallbackTimestamp(call, fallbackTimestamp)
-          }
-        }
-        return
-      }
-
-      const userMessage = await extractAntigravityUserPrompt(cascadeId, source.path)
-      const results = buildCallsFromGeneratorMetadata(cascadeId, metadata, modelMap, userMessage)
-      assignStableTimestamps(results, cached?.calls, fallbackTimestamp)
-      for (const call of results) {
+      // A missing decoder or older opaque blob must never trigger live
+      // discovery or network access. Keep any data already saved on this host.
+      const fallback = cached?.calls.length ? cached : (source.path.toLowerCase().endsWith('.pb')
+        ? await adoptPreviousVersionCascade(currentCacheDir(), state, cascadeId)
+        : undefined)
+      for (const call of fallback?.calls ?? []) {
         applyAntigravityProject(call, source, projectPath)
-      }
-
-      cache.cascades[cascadeId] = {
-        mtimeMs: s.mtimeMs,
-        sizeBytes: s.size,
-        calls: results,
-      }
-      state.dirty = true
-
-      for (const call of results) {
         if (seenKeys.has(call.deduplicationKey)) continue
         seenKeys.add(call.deduplicationKey)
-        yield call
+        yield withFallbackTimestamp(call, fallbackTimestamp)
       }
     },
   }

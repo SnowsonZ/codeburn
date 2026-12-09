@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { MenubarPayload, QuotaProvider } from '../../app/renderer/lib/types'
-import { buildSummary, figureOf, quotaLines, statusText, summaryText, tooltipMarkdown } from '../../app/renderer/vscode/summary'
+import { buildSummary, figureOf, hydrateCachedSummary, quotaLines, statusText, summaryText, tooltipMarkdown, type QuotaLine } from '../../app/renderer/vscode/summary'
 
 function payload(cost: number, opts: { estimated?: number; currency?: MenubarPayload['currency']; models?: Array<{ name: string; cost: number; estimatedCostUSD?: number }> } = {}): MenubarPayload {
   return {
@@ -103,6 +103,54 @@ describe('statusText', () => {
     expect(text).toContain('Today: ~$12.40')
     expect(text).toContain('codeburn: $3.10')
     expect(text).toContain('3 findings')
+  })
+})
+
+describe('quota cache migration', () => {
+  const legacyGemini: QuotaLine = {
+    provider: 'gemini', plan: 'Legacy Code Assist', label: 'Private Daily', percent: 0.99, resetsAt: null,
+  }
+  const legacyAntigravity: QuotaLine = {
+    provider: 'antigravity', plan: 'Legacy Antigravity', label: 'Private Weekly', percent: 0.98, resetsAt: null,
+  }
+
+  it('is safe on the first paint and if refresh never replaces the cached summary', () => {
+    const today = payload(12, { models: [{ name: 'Gemini 2.5 Pro', cost: 7 }] })
+    const clean = buildSummary({ today, week: null, month: null, workspace: null, quota, optimize: null, now: 123 })
+    const cached = { ...clean, quota: [...clean.quota, legacyGemini, legacyAntigravity] }
+    const hydrated = hydrateCachedSummary(cached)!
+    expect(hydrated).toEqual(clean)
+    expect(hydrated.quota).toEqual(clean.quota) // the sidebar's actual list
+    expect(statusText(hydrated, 'costAndQuota')).toBe('$(flame) $12.00 · 61%')
+    for (const text of [tooltipMarkdown(hydrated), summaryText(hydrated)]) {
+      expect(text).toContain('Claude Max · Weekly · 61% used')
+      expect(text).toContain('Gemini 2.5 Pro')
+      expect(text).not.toMatch(/Legacy Code Assist|Private Daily|Private Weekly|99%|98%/)
+    }
+    expect(cached.quota).toHaveLength(3) // no mutation to the original storage object
+    expect(hydrateCachedSummary(hydrated)).toBe(hydrated)
+    expect(hydrateCachedSummary(null)).toBeNull()
+  })
+
+  it('rejects old incoming quota rows but keeps and round-trips official Antigravity', () => {
+    const legacy: QuotaProvider = {
+      provider: 'gemini', planLabel: 'Legacy', connection: 'connected', details: [], footerLines: [],
+      primary: { label: 'Daily', percent: 0.99, resetsAt: null },
+    }
+    const unsigned: QuotaProvider = { ...legacy, provider: 'antigravity' }
+    const official: QuotaProvider = {
+      ...unsigned, source: 'antigravity-cli', planLabel: null,
+      primary: { label: 'Weekly', percent: 0.4, resetsAt: null },
+    }
+    const summary = buildSummary({
+      today: payload(12), week: null, month: null, workspace: null,
+      quota: [legacy, unsigned, official, ...quota], optimize: null,
+    })
+    expect(summary.quota.map(line => line.provider)).toEqual(['antigravity', 'claude'])
+    expect(summary.quota[0]).toMatchObject({ source: 'antigravity-cli', percent: 0.4 })
+    const persisted = JSON.parse(JSON.stringify(summary))
+    expect(hydrateCachedSummary(persisted)).toBe(persisted)
+    expect(summaryText(persisted)).toContain('Antigravity · Weekly · 40% used')
   })
 })
 

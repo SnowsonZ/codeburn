@@ -194,27 +194,12 @@ final class AppStore {
     // first refresh tick.
     var kimiLoadState: SubscriptionLoadState = KimiSubscriptionService.hasCredential ? .dormant : .notBootstrapped
 
-    var geminiUsage: GeminiUsage?
-    var geminiError: String?
-    // Same file-based activation as Kimi — reading ~/.gemini/oauth_creds.json
-    // is prompt-free, so we start dormant and auto-activate on the first
-    // refresh tick.
-    var geminiLoadState: SubscriptionLoadState = GeminiSubscriptionService.hasCredential ? .dormant : .notBootstrapped
-
     var copilotUsage: CopilotUsage?
     var copilotError: String?
-    // Same file-based activation as Kimi/Gemini — reading
     // Copilot discovery never raises a keychain prompt, so we start dormant and
     // auto-activate on the first refresh tick unless the user explicitly
     // disconnected. That opt-out is persisted and applied in `init`.
     var copilotLoadState: SubscriptionLoadState = .notBootstrapped
-
-    var antigravityUsage: AntigravityUsage?
-    var antigravityError: String?
-    // No credential file at all — quota comes from probing the Antigravity
-    // app's local language server, which is prompt-free, so we start dormant
-    // and auto-activate (probe) on the first refresh tick.
-    var antigravityLoadState: SubscriptionLoadState = .dormant
 
     /// Runtime state for providers that do not use one of the original native
     /// bespoke CodeBurn adapter. Keys are stable provider IDs from
@@ -290,9 +275,7 @@ final class AppStore {
     private var claudeRefreshRestoreState: SubscriptionLoadState?
     private var codexRefreshRestoreState: SubscriptionLoadState?
     private var kimiRefreshGen: Int = 0
-    private var geminiRefreshGen: Int = 0
     private var copilotRefreshGen: Int = 0
-    private var antigravityRefreshGen: Int = 0
 
     private var cache: [PayloadCacheKey: CachedPayload] = [:]
     private var cacheDate: String = ""
@@ -1843,94 +1826,9 @@ final class AppStore {
         }
     }
 
-    // MARK: - Gemini
-
-    /// Same prompt-free activation as Kimi: reading the CLI's credential file
-    /// needs no keychain, so the first refresh tick activates dormant state.
-    func bootstrapGemini() async {
-        // Capture the generation before the await so a disconnect that lands
-        // mid-fetch cannot be resurrected into .loaded when the fetch returns.
-        let gen = geminiRefreshGen
-        geminiLoadState = .bootstrapping
-        do {
-            let usage = try await GeminiSubscriptionService.refresh()
-            guard gen == geminiRefreshGen else { return }
-            geminiUsage = usage
-            geminiError = nil
-            geminiLoadState = .loaded
-        } catch let err as GeminiSubscriptionService.FetchError {
-            guard gen == geminiRefreshGen else { return }
-            applyGeminiFetchError(err)
-        } catch {
-            guard gen == geminiRefreshGen else { return }
-            geminiError = sanitizeForUI(error.localizedDescription)
-            geminiLoadState = .failed
-        }
-    }
-
-    func refreshGemini() async {
-        _ = await refreshGeminiReportingSuccess()
-    }
-
-    @discardableResult
-    func refreshGeminiReportingSuccess() async -> Bool {
-        if case .dormant = geminiLoadState {
-            await bootstrapGemini()
-            return geminiLoadState == .loaded
-        }
-        guard GeminiSubscriptionService.hasCredential else {
-            if geminiLoadState != .notBootstrapped { geminiLoadState = .notBootstrapped }
-            return false
-        }
-        let gen = geminiRefreshGen
-        if geminiUsage == nil { geminiLoadState = .loading }
-        do {
-            let usage = try await GeminiSubscriptionService.refresh()
-            guard gen == geminiRefreshGen else { return false }
-            geminiUsage = usage
-            geminiError = nil
-            geminiLoadState = .loaded
-            return true
-        } catch let err as GeminiSubscriptionService.FetchError {
-            guard gen == geminiRefreshGen else { return false }
-            applyGeminiFetchError(err)
-            return false
-        } catch {
-            guard gen == geminiRefreshGen else { return false }
-            geminiError = sanitizeForUI(error.localizedDescription)
-            geminiLoadState = .failed
-            return false
-        }
-    }
-
-    func disconnectGemini() {
-        GeminiSubscriptionService.disconnect()
-        geminiRefreshGen &+= 1
-        geminiUsage = nil
-        geminiError = nil
-        geminiLoadState = .notBootstrapped
-        NotificationCenter.default.post(name: .codeBurnSubscriptionDisconnected, object: nil)
-    }
-
-    private func applyGeminiFetchError(_ err: GeminiSubscriptionService.FetchError) {
-        let sanitized = sanitizeForUI(err.errorDescription)
-        geminiError = sanitized
-        if case .noCredentials = err {
-            geminiLoadState = .noCredentials
-        } else if err.isTerminal {
-            geminiLoadState = .terminalFailure(reason: sanitized)
-        } else if let retryAt = err.rateLimitRetryAt {
-            geminiLoadState = .transientFailure(retryAt: retryAt)
-        } else {
-            // 5xx / network blips back off automatically, mirroring the
-            // Electron provider's transientFailure mapping.
-            geminiLoadState = .transientFailure(retryAt: nil)
-        }
-    }
-
     // MARK: - Copilot
 
-    /// Same prompt-free activation as Kimi/Gemini: the whole Copilot discovery
+    /// Same prompt-free activation as Kimi: the whole Copilot discovery
     /// chain is prompt-free, so the first refresh tick activates dormant state.
     /// Automatic cadence must not clear an explicit disconnect; that happens
     /// only in `connectCopilot`.
@@ -2032,88 +1930,6 @@ final class AppStore {
         }
     }
 
-    // MARK: - Antigravity
-
-    /// No credential dance at all: discovery is `ps` + loopback probes of the
-    /// local language server, so the first refresh tick activates dormant
-    /// state, like Kimi/Gemini/Copilot.
-    func bootstrapAntigravity() async {
-        // Capture the generation before the await so a disconnect that lands
-        // mid-fetch cannot be resurrected into .loaded when the fetch returns.
-        let gen = antigravityRefreshGen
-        antigravityLoadState = .bootstrapping
-        do {
-            let usage = try await AntigravitySubscriptionService.refresh()
-            guard gen == antigravityRefreshGen else { return }
-            antigravityUsage = usage
-            antigravityError = nil
-            antigravityLoadState = .loaded
-        } catch let err as AntigravitySubscriptionService.FetchError {
-            guard gen == antigravityRefreshGen else { return }
-            applyAntigravityFetchError(err)
-        } catch {
-            guard gen == antigravityRefreshGen else { return }
-            antigravityError = sanitizeForUI(error.localizedDescription)
-            antigravityLoadState = .failed
-        }
-    }
-
-    func refreshAntigravity() async {
-        _ = await refreshAntigravityReportingSuccess()
-    }
-
-    @discardableResult
-    func refreshAntigravityReportingSuccess() async -> Bool {
-        if case .dormant = antigravityLoadState {
-            await bootstrapAntigravity()
-            return antigravityLoadState == .loaded
-        }
-        // Only an explicit Disconnect stops the cadence probe; there is no
-        // credential file to poll for, the probe IS the availability check.
-        if case .notBootstrapped = antigravityLoadState { return false }
-        let gen = antigravityRefreshGen
-        if antigravityUsage == nil { antigravityLoadState = .loading }
-        do {
-            let usage = try await AntigravitySubscriptionService.refresh()
-            guard gen == antigravityRefreshGen else { return false }
-            antigravityUsage = usage
-            antigravityError = nil
-            antigravityLoadState = .loaded
-            return true
-        } catch let err as AntigravitySubscriptionService.FetchError {
-            guard gen == antigravityRefreshGen else { return false }
-            applyAntigravityFetchError(err)
-            return false
-        } catch {
-            guard gen == antigravityRefreshGen else { return false }
-            antigravityError = sanitizeForUI(error.localizedDescription)
-            antigravityLoadState = .failed
-            return false
-        }
-    }
-
-    func disconnectAntigravity() {
-        antigravityRefreshGen &+= 1
-        antigravityUsage = nil
-        antigravityError = nil
-        antigravityLoadState = .notBootstrapped
-        NotificationCenter.default.post(name: .codeBurnSubscriptionDisconnected, object: nil)
-    }
-
-    private func applyAntigravityFetchError(_ err: AntigravitySubscriptionService.FetchError) {
-        let sanitized = sanitizeForUI(err.errorDescription)
-        antigravityError = sanitized
-        if case .disconnected = err {
-            // No local server answered — the routine "app not running" state,
-            // not an error; the UI shows the Connect affordance.
-            antigravityLoadState = .noCredentials
-        } else {
-            // Unexpected discovery/probe failures back off automatically,
-            // mirroring the Electron provider's transientFailure mapping.
-            antigravityLoadState = .transientFailure(retryAt: nil)
-        }
-    }
-
     private func applyFetchError(_ err: ClaudeSubscriptionService.FetchError) {
         let sanitized = sanitizeForUI(err.errorDescription)
         subscriptionError = sanitized
@@ -2206,18 +2022,8 @@ final class AppStore {
             }
             include("Kimi Code", usage.fetchedAt, windows)
         }
-        if let usage = geminiUsage, shouldIncludeCachedQuota(loadState: geminiLoadState) {
-            include("Gemini", usage.fetchedAt, usage.details.map {
-                QuotaWarning.Candidate(label: $0.label, percent: $0.usedPercent, resetsAt: $0.resetsAt)
-            })
-        }
         if let usage = copilotUsage, shouldIncludeCachedQuota(loadState: copilotLoadState) {
             include("Copilot", usage.fetchedAt, usage.details.map {
-                QuotaWarning.Candidate(label: $0.label, percent: $0.usedPercent, resetsAt: $0.resetsAt)
-            })
-        }
-        if let usage = antigravityUsage, shouldIncludeCachedQuota(loadState: antigravityLoadState) {
-            include("Antigravity", usage.fetchedAt, usage.details.map {
                 QuotaWarning.Candidate(label: $0.label, percent: $0.usedPercent, resetsAt: $0.resetsAt)
             })
         }
@@ -2290,9 +2096,8 @@ final class AppStore {
         case .claude: return claudeQuotaSummary(filter: filter)
         case .codex:  return codexQuotaSummary(filter: filter)
         case .kimiCode: return kimiQuotaSummary(filter: filter)
-        case .gemini:  return geminiQuotaSummary(filter: filter)
         case .copilot: return copilotQuotaSummary(filter: filter)
-        case .antigravity: return antigravityQuotaSummary(filter: filter)
+        case .antigravity: return nil
         default:      return nil
         }
     }
@@ -2423,6 +2228,7 @@ final class AppStore {
     }
 
     func capacityDockQuotaSummary(for provider: CapacityDockProvider) -> QuotaSummary? {
+        guard provider != .antigravity else { return nil }
         if let filter = provider.legacyFilter {
             return quotaSummary(for: filter)
         }
@@ -2521,9 +2327,7 @@ final class AppStore {
             case .claude: disconnectSubscription()
             case .codex: disconnectCodex()
             case .kimiCode: disconnectKimi()
-            case .gemini: disconnectGemini()
             case .copilot: disconnectCopilot()
-            case .antigravity: disconnectAntigravity()
             default: break
             }
             return
@@ -2634,9 +2438,7 @@ final class AppStore {
         case .claude: await bootstrapSubscription()
         case .codex: await bootstrapCodex()
         case .kimiCode: await bootstrapKimi()
-        case .gemini: await bootstrapGemini()
         case .copilot: await connectCopilot()
-        case .antigravity: await bootstrapAntigravity()
         default: break
         }
     }
@@ -2851,39 +2653,6 @@ final class AppStore {
         return QuotaSummary(providerFilter: filter, connection: connection, primary: primary, details: details, planLabel: kimiUsage?.plan ?? "Kimi Code", footerLines: [])
     }
 
-    private func geminiQuotaSummary(filter: ProviderFilter) -> QuotaSummary? {
-        if case .notBootstrapped = geminiLoadState { return nil }
-        if case .bootstrapping = geminiLoadState { return nil }
-        if case .noCredentials = geminiLoadState { return nil }
-
-        let connection: QuotaSummary.Connection = {
-            switch geminiLoadState {
-            case .notBootstrapped, .dormant, .bootstrapping, .noCredentials: return .disconnected
-            case .loading: return geminiUsage == nil ? .loading : .stale
-            case .loaded: return .connected
-            case .failed: return geminiUsage == nil ? .loading : .stale
-            // An expired Gemini login without a refresh path sits terminal
-            // until the user runs the CLI. Keep the last-known bars (marked
-            // stale) instead of flapping the chip to a reconnect card.
-            case let .terminalFailure(reason): return geminiUsage == nil ? .terminalFailure(reason: reason) : .stale
-            case .transientFailure: return .transientFailure
-            }
-        }()
-
-        var primary: QuotaSummary.Window?
-        var details: [QuotaSummary.Window] = []
-        if let usage = geminiUsage {
-            // details is sorted most-constrained first, so the first row is
-            // the headline bar.
-            for w in usage.details {
-                let row = QuotaSummary.Window(label: w.label, percent: w.usedPercent / 100, resetsAt: w.resetsAt)
-                if primary == nil { primary = row }
-                details.append(row)
-            }
-        }
-        return QuotaSummary(providerFilter: filter, connection: connection, primary: primary, details: details, planLabel: geminiUsage?.plan ?? "Gemini", footerLines: [])
-    }
-
     private func copilotQuotaSummary(filter: ProviderFilter) -> QuotaSummary? {
         if case .notBootstrapped = copilotLoadState { return nil }
         if case .bootstrapping = copilotLoadState { return nil }
@@ -2915,38 +2684,6 @@ final class AppStore {
             }
         }
         return QuotaSummary(providerFilter: filter, connection: connection, primary: primary, details: details, planLabel: copilotUsage?.plan ?? "Copilot", footerLines: [])
-    }
-
-    private func antigravityQuotaSummary(filter: ProviderFilter) -> QuotaSummary? {
-        if case .notBootstrapped = antigravityLoadState { return nil }
-        if case .bootstrapping = antigravityLoadState { return nil }
-        if case .noCredentials = antigravityLoadState { return nil }
-
-        let connection: QuotaSummary.Connection = {
-            switch antigravityLoadState {
-            case .notBootstrapped, .dormant, .bootstrapping, .noCredentials: return .disconnected
-            case .loading: return antigravityUsage == nil ? .loading : .stale
-            case .loaded: return .connected
-            case .failed: return antigravityUsage == nil ? .loading : .stale
-            // A vanished local server maps to noCredentials above, so terminal
-            // is unreachable today; kept for switch exhaustivity.
-            case let .terminalFailure(reason): return antigravityUsage == nil ? .terminalFailure(reason: reason) : .stale
-            case .transientFailure: return .transientFailure
-            }
-        }()
-
-        var primary: QuotaSummary.Window?
-        var details: [QuotaSummary.Window] = []
-        if let usage = antigravityUsage {
-            // details is sorted most-constrained first, so the first row is
-            // the headline bar.
-            for w in usage.details {
-                let row = QuotaSummary.Window(label: w.label, percent: w.usedPercent / 100, resetsAt: w.resetsAt)
-                if primary == nil { primary = row }
-                details.append(row)
-            }
-        }
-        return QuotaSummary(providerFilter: filter, connection: connection, primary: primary, details: details, planLabel: antigravityUsage?.plan ?? "Antigravity", footerLines: [])
     }
 
     /// Persist one snapshot per window so we can answer "what did the prior cycle end at?"

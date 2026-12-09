@@ -114,6 +114,15 @@ describe('parseTrayAppPrefs', () => {
 })
 
 describe('parseTrayDockPrefs', () => {
+  it('drops stale Gemini quota selection without shifting other providers or profile pins', () => {
+    expect(parseTrayDockPrefs({ providers: ['gemini'], preferred: 'gemini', manualSelection: true }))
+      .toMatchObject({ providers: [], preferred: null, manualSelection: true })
+    expect(parseTrayDockPrefs({ providers: ['gemini', 'codex', 'claude'], preferred: 'gemini' }))
+      .toMatchObject({ providers: ['codex', 'claude'], preferred: 'codex' })
+    expect(parseTrayDockPrefs({ providers: ['claude', 'gemini', 'codex'], preferred: 'claude-config:0123456789abcdef', claudeProfiles: 'separate' }))
+      .toMatchObject({ providers: ['claude', 'codex'], preferred: 'claude-config:0123456789abcdef', claudeProfiles: 'separate' })
+  })
+
   it('reads every key the Capacity Dock pane shows', () => {
     expect(parseTrayDockPrefs({
       enabled: true,
@@ -175,6 +184,14 @@ describe('sanitizeAppPatch', () => {
 })
 
 describe('sanitizeDockPatch', () => {
+  it('never lets an old pane write the retired quota selection back', () => {
+    expect(sanitizeDockPatch({ preferred: 'gemini' })).toEqual({ preferred: null })
+    expect(sanitizeDockPatch({ providers: ['gemini'], preferred: 'gemini' }))
+      .toEqual({ providers: [], preferred: null, manualSelection: true })
+    expect(sanitizeDockPatch({ providers: ['gemini', 'codex', 'claude'], preferred: 'gemini' }))
+      .toEqual({ providers: ['codex', 'claude'], preferred: 'codex', manualSelection: true })
+  })
+
   it('passes each key through, one at a time', () => {
     expect(sanitizeDockPatch({ enabled: true })).toEqual({ enabled: true })
     expect(sanitizeDockPatch({ scale: 1.05 })).toEqual({ scale: 1.05 })

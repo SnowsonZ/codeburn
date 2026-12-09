@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, powerMonitor, shell, type MenuItemConstructorOptions } from 'electron'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -11,6 +12,9 @@ import { getQuota, quotaService } from './quota'
 import { Telemetry } from './telemetry'
 import { autoUpdateSupported, createAutoUpdateChecker, releaseFeedOverride, type AutoUpdateChecker } from './auto-update'
 import { createCompanionUpdater, type CompanionUpdater, type CompanionUpdateStatus } from './companion-update'
+import { reportWidgetDiagnostic, startWidgetSnapshots, type WidgetDiagnostic } from './widget-snapshot'
+import { createWidgetQuotaReader } from './quota/widget-refresh'
+import { fetchAntigravityCliQuota } from './quota/antigravity-cli'
 import { createUpdateChecker, type UpdateChecker, type UpdateStatus } from './updates'
 
 // Initialized in bootstrap() once Electron paths exist; stays null under tests.
@@ -201,7 +205,7 @@ export function createApplicationMenuTemplate(isDev = Boolean(process.env.VITE_D
 
   if (process.platform === 'darwin') {
     template.push({
-      label: app.name,
+      label: 'CodeBurn',
       submenu: [
         { role: 'about' },
         { type: 'separator' },
@@ -357,6 +361,18 @@ function bootstrap(): void {
     const servePidFile = path.join(app.getPath('userData'), 'serve.pid')
     reapOrphanServe(servePidFile)
     startServe(servePidFile)
+    const widget = path.join(process.resourcesPath, '..', 'PlugIns', 'CodeBurnWidgets.appex')
+    const diagnostic: WidgetDiagnostic | undefined = process.env.CODEBURN_WIDGET_DIAGNOSTICS === '1'
+      ? reason => { console.error(JSON.stringify(reason)) }
+      : undefined
+    if (process.platform !== 'darwin' || !app.isPackaged) {
+      reportWidgetDiagnostic(diagnostic, { stage: 'startup', result: 'unsupported' })
+    } else if (!existsSync(widget)) {
+      reportWidgetDiagnostic(diagnostic, { stage: 'startup', result: 'extension_missing' })
+    } else {
+      app.once('will-quit', startWidgetSnapshots(app.getPath('home'), spawnCli,
+        createWidgetQuotaReader({ diagnostic, pollAntigravity: fetchAntigravityCliQuota }), { diagnostic }))
+    }
     // Consent-gated anonymous telemetry (desktop only). Nothing transmits until
     // the onboarding consent screen is completed and the toggle is on; EU/EEA/
     // UK/CH installs default the toggle off. Dev builds never send.

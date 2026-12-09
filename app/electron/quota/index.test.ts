@@ -18,15 +18,14 @@ const quota = (provider: ProviderName): QuotaProvider => ({
   provider, connection: 'connected', primary: null, details: [], planLabel: null, footerLines: [],
 })
 
-// Every construction stubs all eight fetchers: a missing dep falls back to the
+// Every construction stubs all seven fetchers: a missing dep falls back to the
 // real fetcher, which would touch disk or the network inside a test. Grok Bot's
 // install check is stubbed too, so the row does not depend on the host machine.
 const noopFetchers = () => ({
   claude: vi.fn(async (_options: { allowKeychain: boolean }) => ({ quota: quota('claude') })),
   codex: vi.fn(async () => ({ quota: quota('codex') })),
-  gemini: vi.fn(async () => ({ quota: quota('gemini') })),
   copilot: vi.fn(async () => ({ quota: quota('copilot') })),
-  antigravity: vi.fn(async () => ({ quota: quota('antigravity') })),
+  antigravity: vi.fn(async () => ({ quota: { ...quota('antigravity'), source: 'antigravity-cli' } as QuotaProvider })),
   kimi: vi.fn(async () => ({ quota: quota('kimi') })),
   zcode: vi.fn(async () => ({ quota: quota('zcode') })),
   grokbot: vi.fn(async () => ({ quota: quota('grokbot') })),
@@ -40,10 +39,30 @@ describe('QuotaService', () => {
       readFile: vi.fn(async () => null), writeFile: vi.fn(async () => undefined),
     })
     const results = await service.getQuota({ force: true })
-    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot'])
+    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot'])
     for (const fetcher of Object.values(fetchers)) expect(fetcher).toHaveBeenCalledTimes(1)
-    // Antigravity is local-only; it must not receive keychain permission.
-    expect(fetchers.antigravity).toHaveBeenCalledWith({ signal: expect.any(AbortSignal), allowKeychain: false })
+  })
+
+  it('does not publish unverified Antigravity values or retain an official value after authentication fails', async () => {
+    let now = 1000
+    const window = { label: 'Weekly', percent: 0.35, resetsAt: null }
+    const captured = { ...quota('antigravity'), primary: window, details: [window] }
+    const responses: QuotaProvider[] = [
+      captured,
+      { ...captured, source: 'antigravity-cli' },
+      { ...quota('antigravity'), source: 'antigravity-cli', connection: 'transientFailure' },
+    ]
+    const service = new QuotaService({
+      ...noopFetchers(), antigravity: vi.fn(async () => ({ quota: responses.shift()! })),
+      grokbotInstalled: () => false, now: () => now, refreshMs: 100,
+      readFile: vi.fn(async () => null), writeFile: vi.fn(async () => undefined),
+    })
+    const read = async () => (await service.getQuota({})).find(row => row.provider === 'antigravity')
+    expect(await read()).toMatchObject({ connection: 'transientFailure', primary: null, details: [] })
+    now += 1000
+    expect(await read()).toMatchObject({ connection: 'connected', primary: window })
+    now += 1000
+    expect(await read()).toMatchObject({ connection: 'transientFailure', primary: null, details: [] })
   })
 
   it('lets a keychain-allowed refresh ask again after an earlier refusal, and a background poll not', async () => {
@@ -115,6 +134,7 @@ describe('QuotaService', () => {
       expect(await first).toEqual(rows)
     })
   })
+
 
   it('holds a live connection through an unchecked-keychain background poll', async () => {
     const fetchers = noopFetchers()
@@ -201,8 +221,26 @@ describe('QuotaService', () => {
       readFile: vi.fn(async () => null), writeFile: vi.fn(async () => undefined),
     })
     const results = await service.getQuota({ force: true })
-    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode'])
+    expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'copilot', 'antigravity', 'kimi', 'zcode'])
     expect(fetchers.grokbot).not.toHaveBeenCalled()
+  })
+
+  it('does not resurrect Gemini on startup, retry or stale settings changes', async () => {
+    const legacyFetcher = vi.fn(async () => ({ quota: quota('gemini') }))
+    const legacyDeps = {
+      ...noopFetchers(), gemini: legacyFetcher,
+      grokbotInstalled: () => true, now: () => Date.parse('2026-07-12T00:00:00Z'),
+      readFile: vi.fn(async () => JSON.stringify({ gemini: '2026-07-11T00:00:00Z' })),
+      writeFile: vi.fn(async () => undefined),
+    }
+    const service = new QuotaService(legacyDeps)
+    for (const options of [{}, { disabled: ['gemini'] }, { force: true, disabled: [] }]) {
+      if (options.force) service.invalidate('gemini')
+      const rows = await service.getQuota(options)
+      expect(rows.map(row => row.provider)).not.toContain('gemini')
+      expect(rows.some(row => row.provider === 'antigravity' && row.source === 'antigravity-cli')).toBe(true)
+    }
+    expect(legacyFetcher).not.toHaveBeenCalled()
   })
 
   it('omits disabled providers from polling and results', async () => {
@@ -214,7 +252,6 @@ describe('QuotaService', () => {
     // Unknown names are ignored rather than throwing.
     const results = await service.getQuota({ force: true, disabled: ['gemini', 'copilot', 'bogus' as ProviderName] })
     expect(results.map(row => row.provider)).toEqual(['claude', 'codex', 'antigravity', 'kimi', 'zcode', 'grokbot'])
-    expect(fetchers.gemini).not.toHaveBeenCalled()
     expect(fetchers.copilot).not.toHaveBeenCalled()
   })
 
@@ -222,7 +259,7 @@ describe('QuotaService', () => {
     const writes: string[] = []
     const fetchers = noopFetchers()
     fetchers.claude.mockImplementation(async () => ({ quota: quota('claude'), retryAfterSeconds: 60 }))
-    fetchers.gemini.mockImplementation(async () => ({ quota: quota('gemini'), retryAfterSeconds: 120 }))
+    fetchers.copilot.mockImplementation(async () => ({ quota: quota('copilot'), retryAfterSeconds: 120 }))
     const service = new QuotaService({
       ...fetchers, grokbotInstalled: () => true, now: () => Date.parse('2026-07-12T00:00:00Z'),
       readFile: vi.fn(async () => writes.at(-1) ?? null),
@@ -232,10 +269,10 @@ describe('QuotaService', () => {
     await service.getQuota({ force: true })
     const saved = JSON.parse(writes.at(-1)!)
     expect(saved.claude).toBe('2026-07-12T00:01:00.000Z')
-    expect(saved.gemini).toBe('2026-07-12T00:02:00.000Z')
+    expect(saved.copilot).toBe('2026-07-12T00:02:00.000Z')
     await service.getQuota({ force: true })
     expect(fetchers.claude).toHaveBeenCalledTimes(1)
-    expect(fetchers.gemini).toHaveBeenCalledTimes(1)
+    expect(fetchers.copilot).toHaveBeenCalledTimes(1)
     expect(fetchers.codex).toHaveBeenCalledTimes(2)
   })
 
@@ -263,7 +300,7 @@ describe('QuotaService', () => {
     vi.mocked(forgetKeychainRefusals).mockClear()
     try {
       await getQuota({ disabled: ['codex'] })
-      await getQuota({ force: false, disabled: ['gemini'] })
+      await getQuota({ force: false, disabled: ['copilot'] })
       expect(forgetKeychainRefusals).not.toHaveBeenCalled()
       expect(fetchAll.mock.calls.map(call => call[0])).toEqual([false, false])
       await getQuota({ force: true })

@@ -2,11 +2,10 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { readBigModelApiKey } from '../bigmodel-key'
-import { fetchAntigravityQuota } from './antigravity'
+import { fetchAntigravityCliQuota } from './antigravity-cli'
 import { claudeConfigDir, fetchClaudeQuota } from './claude'
 import { fetchCodexQuota } from './codex'
 import { fetchCopilotQuota } from './copilot'
-import { fetchGeminiQuota } from './gemini'
 import { fetchGrokbotQuota, grokbotInstalled } from './grokbot'
 import { fetchKimiQuota } from './kimi'
 import { atomicWriteSecureFile, forgetKeychainRefusals, readSecureFile, sanitizeError } from './security'
@@ -16,13 +15,13 @@ import { fetchZcodeQuota } from './zcode'
 export type { QuotaProvider, QuotaWindow } from './types'
 export { sanitizeError } from './security'
 
-type Blocked = Partial<Record<ProviderName, string>>
+type ActiveProviderName = Exclude<ProviderName, 'gemini'>
+type Blocked = Partial<Record<ActiveProviderName, string>>
 type FetchResult = { quota: QuotaProvider; retryAfterSeconds?: number }
 type FetcherOptions = { signal: AbortSignal; allowKeychain: boolean }
 type QuotaDeps = {
   claude: (options: FetcherOptions) => Promise<FetchResult>
   codex: (options: FetcherOptions) => Promise<FetchResult>
-  gemini: (options: FetcherOptions) => Promise<FetchResult>
   copilot: (options: FetcherOptions) => Promise<FetchResult>
   antigravity: (options: FetcherOptions) => Promise<FetchResult>
   kimi: (options: FetcherOptions) => Promise<FetchResult>
@@ -36,16 +35,17 @@ type QuotaDeps = {
   refreshMs: number
 }
 
-const PROVIDERS: ProviderName[] = ['claude', 'codex', 'gemini', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot']
+const PROVIDERS: readonly ActiveProviderName[] = ['claude', 'codex', 'copilot', 'antigravity', 'kimi', 'zcode', 'grokbot']
+
+function isActiveProvider(value: string): value is ActiveProviderName {
+  return PROVIDERS.some(provider => provider === value)
+}
 
 const defaultDeps: QuotaDeps = {
   claude: options => fetchClaudeQuota({ ...options, configDir: claudeConfigDir() }),
   codex: fetchCodexQuota,
-  gemini: fetchGeminiQuota,
   copilot: fetchCopilotQuota,
-  // The Antigravity probe talks only to localhost surfaces (no credentials,
-  // no remote endpoints), so it ignores the abort/keychain options entirely.
-  antigravity: async () => ({ quota: await fetchAntigravityQuota() }),
+  antigravity: async ({ signal }) => ({ quota: await fetchAntigravityCliQuota(signal, true) }),
   kimi: fetchKimiQuota,
   zcode: options => fetchZcodeQuota({
     ...options,
@@ -63,7 +63,8 @@ const defaultDeps: QuotaDeps = {
 }
 
 function unavailable(provider: ProviderName, connection: QuotaProvider['connection']): QuotaProvider {
-  return { provider, connection, primary: null, details: [], planLabel: null, footerLines: [] }
+  return { provider, connection, primary: null, details: [], planLabel: null, footerLines: [],
+    ...(provider === 'antigravity' ? { source: 'antigravity-cli' as const } : {}) }
 }
 
 /**
@@ -88,14 +89,15 @@ export class QuotaService {
   private flightAllowKeychain = false
   /** The disabled-provider set `flight` was started for; a different set never joins it. */
   private flightDisabledKey = ''
-  private generations: Record<ProviderName, number> = Object.fromEntries(PROVIDERS.map(p => [p, 0])) as Record<ProviderName, number>
+  private generations: Record<ActiveProviderName, number> = Object.fromEntries(PROVIDERS.map(p => [p, 0])) as Record<ActiveProviderName, number>
   private controllers: Partial<Record<ProviderName, AbortController>> = {}
 
   constructor(deps: Partial<QuotaDeps> = {}) { this.deps = { ...defaultDeps, ...deps } }
 
   invalidate(provider?: ProviderName): void {
-    const providers: ProviderName[] = provider ? [provider] : PROVIDERS
+    const providers = provider ? [provider] : PROVIDERS
     for (const p of providers) {
+      if (!isActiveProvider(p)) continue
       this.generations[p] += 1
       this.controllers[p]?.abort()
       this.controllers[p] = undefined
@@ -106,7 +108,7 @@ export class QuotaService {
   async getQuota(options: { force?: boolean; allowKeychain?: boolean; disabled?: string[] } = {}): Promise<QuotaProvider[]> {
     const allowKeychain = Boolean(options.allowKeychain)
     // IPC names are untrusted strings; only known providers may be skipped.
-    const disabled = new Set((options.disabled ?? []).filter((p): p is ProviderName => PROVIDERS.includes(p as ProviderName)))
+    const disabled = new Set((options.disabled ?? []).filter(isActiveProvider))
     // A provider switched back on is not in a cache built without it, and the
     // switch is no keychain consent, so a changed set re-reads unforced.
     const disabledKey = [...disabled].sort().join(',')
@@ -151,12 +153,16 @@ export class QuotaService {
     catch (error) { console.warn(`Quota backoff state not saved: ${sanitizeError(error)}`) }
   }
 
-  private async fetchAll(allowKeychain: boolean, disabled: Set<ProviderName>): Promise<QuotaProvider[]> {
+  private async fetchAll(allowKeychain: boolean, disabled: Set<ActiveProviderName>): Promise<QuotaProvider[]> {
     const startingGenerations = { ...this.generations }
     const prior = this.cache?.value ?? []
     const blocked = await this.readBlocked()
-    const run = async (provider: ProviderName): Promise<QuotaProvider> => {
+    const run = async (provider: ActiveProviderName): Promise<QuotaProvider> => {
       const retainOnFailure = (next: QuotaProvider): QuotaProvider => {
+        // No legacy or expired AGY balance may be carried across a failed poll.
+        if (provider === 'antigravity') {
+          return next.source === 'antigravity-cli' ? next : unavailable(provider, 'transientFailure')
+        }
         const previous = prior.find(item => item.provider === provider)
         // A keychain-less poll reporting `keychainUnchecked` is saying "I did not
         // look", which is never news: it must not overwrite what a forced check

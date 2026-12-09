@@ -11,12 +11,7 @@ import {
   antigravityCascadeIdFromPath,
   createAntigravityProvider,
   discoverAntigravitySessionSources,
-  extractAntigravityAppDataDirFromLine,
-  extractAntigravityGeneratorMetadata,
-  extractAntigravityModelMap,
   getAntigravityStatusLineEventsPath,
-  parseAntigravityServerInfo,
-  parseAntigravityServerInfoFromLine,
   recordAntigravityStatusLinePayload,
   shouldReparseAntigravitySource,
   normalizeAntigravityToolCall,
@@ -24,7 +19,6 @@ import {
   flushAntigravityCache,
   dropPlaceholderModelId,
   normalizePricingModel,
-  buildCallsFromGeneratorMetadata,
   cleanAntigravityUserPrompt,
   extractAntigravityTranscriptPrompt,
   extractAntigravitySqlitePrompt,
@@ -118,159 +112,6 @@ async function withTempAntigravityHome(prefix: string, fn: (tempHome: string) =>
 }
 
 describe('antigravity provider helpers', () => {
-  it('parses legacy https server flags from POSIX process args', () => {
-    const server = parseAntigravityServerInfoFromLine(
-      '/Applications/Antigravity.app/language_server_macos_arm --app_data_dir antigravity --https_server_port 57101 --csrf_token 01234567-89ab-cdef-0123-456789abcdef',
-    )
-
-    expect(server).toEqual({
-      port: 57101,
-      csrfToken: '01234567-89ab-cdef-0123-456789abcdef',
-    })
-  })
-
-  it('parses Windows extension server flags and equals syntax', () => {
-    const server = parseAntigravityServerInfoFromLine(
-      'C:\\Users\\Admin\\AppData\\Local\\Programs\\Antigravity\\resources\\app\\extensions\\antigravity\\bin\\language_server_windows_x64.exe --extension_server_port=62225 --extension_server_csrf_token=abcdef01-2345-6789-abcd-ef0123456789',
-    )
-
-    expect(server).toEqual({
-      port: 62225,
-      csrfToken: 'abcdef01-2345-6789-abcd-ef0123456789',
-    })
-  })
-
-  it('parses Windows extension server flags and space syntax', () => {
-    const server = parseAntigravityServerInfo([
-      'node something-unrelated',
-      'language_server_windows_x64.exe --app_data_dir C:\\Users\\Admin\\.gemini\\antigravity --extension_server_port 62300 --extension_server_csrf_token fedcba98-7654-3210-fedc-ba9876543210',
-    ])
-
-    expect(server).toEqual({
-      port: 62300,
-      csrfToken: 'fedcba98-7654-3210-fedc-ba9876543210',
-    })
-  })
-
-  it('parses quoted flag values', () => {
-    const server = parseAntigravityServerInfoFromLine(
-      'Antigravity language_server_windows_x64.exe --extension_server_port "62301" --extension_server_csrf_token "fedcba98-7654-3210-fedc-ba9876543211"',
-    )
-
-    expect(server).toEqual({
-      port: 62301,
-      csrfToken: 'fedcba98-7654-3210-fedc-ba9876543211',
-    })
-  })
-
-  it('normalizes app_data_dir from app and CLI process args', () => {
-    expect(extractAntigravityAppDataDirFromLine(
-      'language_server --app_data_dir antigravity --https_server_port 0 --csrf_token 01234567-89ab-cdef-0123-456789abcdef',
-    )).toBe('antigravity')
-
-    expect(extractAntigravityAppDataDirFromLine(
-      'language_server --app_data_dir /Users/dev/.gemini/antigravity-cli --https_server_port 0 --csrf_token 01234567-89ab-cdef-0123-456789abcdef',
-    )).toBe('antigravity-cli')
-
-    expect(extractAntigravityAppDataDirFromLine(
-      'language_server.exe --app_data_dir "C:\\Users\\Admin\\.gemini\\antigravity-cli" --extension_server_port 62225 --extension_server_csrf_token abcdef01-2345-6789-abcd-ef0123456789',
-    )).toBe('antigravity-cli')
-
-    expect(extractAntigravityAppDataDirFromLine(
-      'language_server_windows_x64.exe --app_data_dir antigravity-ide --extension_server_port 8720 --extension_server_csrf_token 39800f1b-343a-40b0-8eb5-850702450346',
-    )).toBe('antigravity-ide')
-  })
-
-  it('accepts Antigravity 2 ephemeral port zero', () => {
-    const server = parseAntigravityServerInfoFromLine(
-      'antigravity language_server_macos_arm --https_server_port 0 --csrf_token 01234567-89ab-cdef-0123-456789abcdef',
-    )
-
-    expect(server).toEqual({
-      port: 0,
-      csrfToken: '01234567-89ab-cdef-0123-456789abcdef',
-    })
-  })
-
-  it('matches language-server and antigravity markers case-insensitively', () => {
-    const server = parseAntigravityServerInfoFromLine(
-      'ANTIGRAVITY LANGUAGE_SERVER_WINDOWS_X64.EXE --extension_server_port 62302 --extension_server_csrf_token fedcba98-7654-3210-fedc-ba9876543212',
-    )
-
-    expect(server).toEqual({
-      port: 62302,
-      csrfToken: 'fedcba98-7654-3210-fedc-ba9876543212',
-    })
-  })
-
-  it('ignores process args without an antigravity marker', () => {
-    expect(parseAntigravityServerInfoFromLine(
-      'language_server --extension_server_port 62300 --extension_server_csrf_token fedcba98-7654-3210-fedc-ba9876543210',
-    )).toBeNull()
-  })
-
-  it('ignores invalid ports', () => {
-    expect(parseAntigravityServerInfoFromLine(
-      'antigravity language_server --extension_server_port 99999 --extension_server_csrf_token fedcba98-7654-3210-fedc-ba9876543210',
-    )).toBeNull()
-  })
-
-  it('ignores chained flag names as values', () => {
-    expect(parseAntigravityServerInfoFromLine(
-      'antigravity language_server --extension_server_port=--extension_server_csrf_token --extension_server_csrf_token fedcba98-7654-3210-fedc-ba9876543210',
-    )).toBeNull()
-  })
-
-  it('ignores implausibly short CSRF tokens', () => {
-    expect(parseAntigravityServerInfoFromLine(
-      'antigravity language_server --extension_server_port 62300 --extension_server_csrf_token short',
-    )).toBeNull()
-  })
-
-  it('extracts model maps from wrapped and unwrapped RPC responses', () => {
-    expect(extractAntigravityModelMap({
-      response: { models: { high: { model: 'MODEL_PLACEHOLDER_M7' } } },
-    })).toEqual({ MODEL_PLACEHOLDER_M7: 'high' })
-
-    expect(extractAntigravityModelMap({
-      models: { low: { model: 'MODEL_PLACEHOLDER_M8' } },
-    })).toEqual({ MODEL_PLACEHOLDER_M8: 'low' })
-    expect(extractAntigravityModelMap({
-      models: { bad: null, good: { model: 'MODEL_PLACEHOLDER_M9' } },
-    })).toEqual({ MODEL_PLACEHOLDER_M9: 'good' })
-    expect(extractAntigravityModelMap({
-      models: { 'gemini-3-flash-agent': { model: 'MODEL_PLACEHOLDER_M133', displayName: 'Gemini 3.5 Flash (High)' } },
-    })).toEqual({ MODEL_PLACEHOLDER_M133: 'gemini-3.5-flash-high' })
-    expect(extractAntigravityModelMap(null)).toEqual({})
-  })
-
-  it('never leaks a raw MODEL_PLACEHOLDER id as the canonical model name', () => {
-    // The config key itself is still the unresolved placeholder (Antigravity
-    // hasn't shipped a friendly key/displayName for this model yet).
-    expect(extractAntigravityModelMap({
-      models: { MODEL_PLACEHOLDER_M26: { model: 'MODEL_PLACEHOLDER_M26' } },
-    })).toEqual({ MODEL_PLACEHOLDER_M26: 'unknown' })
-  })
-
-  it('extracts generator metadata from wrapped and unwrapped RPC responses', () => {
-    const metadata = [{
-      chatModel: {
-        model: 'gemini-3-pro',
-        usage: {
-          model: 'gemini-3-pro',
-          inputTokens: '10',
-          outputTokens: '4',
-          apiProvider: 'google',
-        },
-      },
-    }]
-
-    expect(extractAntigravityGeneratorMetadata({ response: { generatorMetadata: metadata } })).toEqual(metadata)
-    expect(extractAntigravityGeneratorMetadata({ generatorMetadata: metadata })).toEqual(metadata)
-    expect(extractAntigravityGeneratorMetadata({ response: { generatorMetadata: null } })).toEqual([])
-    expect(extractAntigravityGeneratorMetadata(null)).toEqual([])
-  })
-
   it('derives cascade ids from legacy .pb and Antigravity 2 .db files', () => {
     expect(antigravityCascadeIdFromPath('/tmp/123.pb')).toBe('123')
     expect(antigravityCascadeIdFromPath('/tmp/456.db')).toBe('456')
@@ -427,7 +268,7 @@ describe('antigravity provider helpers', () => {
     }
   })
 
-  it('skips statusLine fallback calls when RPC cache already covered the conversation', async () => {
+  it('skips statusLine fallback calls when historical cache already covered the conversation', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'codeburn-antigravity-statusline-rpc-dedup-'))
     process.env['CODEBURN_CACHE_DIR'] = dir
 
@@ -787,7 +628,7 @@ describe('antigravity provider helpers', () => {
     })
   })
 
-  it('serves .pb cascades from the previous results cache while the server is down', async () => {
+  it('serves .pb cascades from the previous results cache without live access', async () => {
     await withTempAntigravityHome('codeburn-antigravity-prev-cache-', async (tempHome) => {
       const cacheDir = join(tempHome, 'cache')
       // antigravity-cli: no CLI language server runs during tests, even where the app does.
@@ -836,61 +677,6 @@ describe('antigravity provider helpers', () => {
     expect(normalizePricingModel('gemini-3-flash-d')).toBe('gemini-3-flash-preview')
     expect(normalizePricingModel('gemini-3.8-flash-high')).toBe('gemini-3.8-flash')
     expect(normalizePricingModel('gemini-3.8-flash-low')).toBe('gemini-3.8-flash')
-  })
-
-  it('builds calls from generator metadata with fallback to chatModel.model when usage.model is omitted', () => {
-    const metadata = [
-      {
-        chatModel: {
-          model: 'MODEL_PLACEHOLDER_M8',
-          chatStartMetadata: { createdAt: '2025-12-01T10:00:00.000Z' },
-          usage: {
-            // usage.model is omitted/undefined in legacy Language Server RPC
-            inputTokens: '150',
-            outputTokens: '45',
-            responseOutputTokens: '45',
-          },
-        },
-      },
-      {
-        chatModel: {
-          // both usage.model and chatModel.model are omitted
-          chatStartMetadata: { createdAt: '2025-12-01T10:05:00.000Z' },
-          usage: {
-            inputTokens: '100',
-            outputTokens: '20',
-            responseOutputTokens: '20',
-          },
-        },
-      },
-    ]
-
-    const modelMap = {
-      MODEL_PLACEHOLDER_M8: 'gemini-pro',
-    }
-
-    const calls = buildCallsFromGeneratorMetadata('test-cascade', metadata, modelMap)
-    expect(calls).toHaveLength(2)
-    expect(calls[0]!.model).toBe('gemini-pro')
-    expect(calls[0]!.costUSD).toBeGreaterThan(0)
-    expect(calls[1]!.model).toBe('unknown')
-  })
-
-  it('keeps outputTokens as output when an RPC entry has no response/thinking split', () => {
-    const calls = buildCallsFromGeneratorMetadata('split-less', [
-      { chatModel: { model: 'gemini-3-pro', usage: { model: 'gemini-3-pro', inputTokens: '1000', outputTokens: '4000', responseId: 'r1' } } },
-      { chatModel: { model: 'gemini-3-pro', usage: { model: 'gemini-3-pro', inputTokens: '1000', outputTokens: '4000', thinkingOutputTokens: '1000', responseId: 'r2' } } },
-      { chatModel: { model: 'gemini-3-pro', usage: { model: 'gemini-3-pro', inputTokens: '1000', outputTokens: '100', thinkingOutputTokens: '200', responseOutputTokens: '50', responseId: 'r3' } } },
-      { chatModel: { model: 'gemini-3-pro', usage: { model: 'gemini-3-pro', inputTokens: '1000', outputTokens: '0', thinkingOutputTokens: '100', responseOutputTokens: '50', responseId: 'r4' } } },
-      { chatModel: { model: 'gemini-3-pro', usage: { model: 'gemini-3-pro', inputTokens: '1000', thinkingOutputTokens: '100', responseOutputTokens: '50', responseId: 'r5' } } },
-      { chatModel: { model: 'gemini-3-pro', usage: { model: 'gemini-3-pro', inputTokens: '1000', outputTokens: '', thinkingOutputTokens: '100', responseOutputTokens: '50', responseId: 'r6' } } },
-    ], {})
-    // The output total wins over a split that disagrees, even when thinking
-    // alone is larger than the total, or the total is an explicit 0. With no
-    // total at all, or one that is not a number, the split stands.
-    expect(calls.map(c => [c.outputTokens, c.reasoningTokens])).toEqual([[4000, 0], [3000, 1000], [0, 100], [0, 0], [50, 100], [50, 100]])
-    expect(calls[0]!.costUSD).toBeCloseTo(calls[1]!.costUSD, 12)
-    expect(calls[0]!.costUSD).toBeGreaterThan(0.04)
   })
 
   it('keeps a SQLite split when the output total is absent, and caps it at an explicit 0', async () => {
@@ -1681,27 +1467,6 @@ describe('antigravity user message extraction', () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true })
     }
-  })
-
-  it('populates userMessage on buildCallsFromGeneratorMetadata', () => {
-    const metadata = [
-      {
-        chatModel: {
-          model: 'gemini-pro',
-          chatStartMetadata: { createdAt: '2026-10-24T10:00:00.000Z' },
-          usage: {
-            inputTokens: '100',
-            outputTokens: '50',
-            responseOutputTokens: '50',
-            model: 'gemini-pro',
-            responseId: 'resp-1',
-          },
-        },
-      },
-    ]
-    const calls = buildCallsFromGeneratorMetadata('test-cascade', metadata as any, {}, 'Hello Antigravity')
-    expect(calls).toHaveLength(1)
-    expect(calls[0]!.userMessage).toBe('Hello Antigravity')
   })
 
   it('provider parser extracts userMessage from transcript.jsonl', async () => {

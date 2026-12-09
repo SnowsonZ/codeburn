@@ -322,9 +322,9 @@ impl CodeburnCli {
         Ok(payload)
     }
 
-    /// Spawns `codeburn quota --format json` for the Capacity Dock. A CLI without the
-    /// subcommand exits 1 with `unknown command`, which the dock reports as a quiet
-    /// "CLI update needed" state rather than an error. `claude_profiles` adds
+    /// Spawns `codeburn quota` with a required safety marker. An older CLI
+    /// rejects the marker before it can poll private Gemini Code Assist, and
+    /// the dock shows that a CLI update is needed. `claude_profiles` adds
     /// `--claude-profiles` (the rail's separate-rings mode); a CLI that predates the flag
     /// rejects it, so it is passed only when the preference asks for it.
     ///
@@ -332,7 +332,7 @@ impl CodeburnCli {
     /// the child, which is the only credential channel the CLI has. They are never put on a
     /// command line and never logged.
     pub async fn fetch_quota(&self, claude_profiles: bool) -> DockQuota {
-        let mut args: Vec<&str> = vec!["quota", "--format", "json"];
+        let mut args: Vec<&str> = vec!["quota", "--require-no-gemini-code-assist", "--format", "json"];
         if claude_profiles {
             args.push("--claude-profiles");
         }
@@ -347,8 +347,8 @@ impl CodeburnCli {
             Ok(stdout) => stdout,
             Err(err) => {
                 let message = err.to_string();
-                // `unknown option` is the same verdict for a CLI too old to know
-                // `--claude-profiles` as `unknown command` is for one too old for `quota`.
+                // Never retry without the safety marker. An older CLI rejects
+                // it before dispatch, so it must be upgraded before quota can run.
                 return if message.contains("unknown command") || message.contains("unknown option") {
                     DockQuota::CliOutdated
                 } else {
@@ -361,7 +361,11 @@ impl CodeburnCli {
             Ok(payload) => DockQuota::Ready {
                 providers: payload
                     .get("providers")
-                    .cloned()
+                    .and_then(Value::as_array)
+                    .map(|rows| Value::Array(rows.iter()
+                        .filter(|row| row.get("id").and_then(Value::as_str) != Some("gemini"))
+                        .cloned()
+                        .collect()))
                     .unwrap_or_else(|| Value::Array(vec![])),
                 claude_profiles: payload.get("claudeProfiles").cloned(),
             },

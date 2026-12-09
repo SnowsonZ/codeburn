@@ -175,7 +175,7 @@ pub fn evaluate(
 
 /// The windows the mac's monitor watches: Claude's four fixed windows (not the scoped weekly
 /// limits), Codex's own windows (not the extra named limits or the credits), and every
-/// window of Kimi, Gemini, Copilot and Antigravity.
+/// window of Kimi and Copilot.
 fn watched(provider_id: &str, label: &str) -> bool {
     match provider_id {
         "claude" => matches!(
@@ -183,7 +183,7 @@ fn watched(provider_id: &str, label: &str) -> bool {
             "5-hour" | "Weekly" | "Weekly · Opus" | "Weekly · Sonnet"
         ),
         "codex" => !label.contains(" · "),
-        "kimi" | "gemini" | "copilot" | "antigravity" => true,
+        "kimi" | "copilot" => true,
         _ => false,
     }
 }
@@ -472,7 +472,7 @@ mod tests {
                 { "id": "cursor", "name": "Cursor", "available": true, "windows": [
                     { "label": "Monthly", "usedPct": 90.0, "resetsAt": resets },
                 ]},
-                { "id": "gemini", "name": "Gemini", "available": false, "windows": [
+                { "id": "gemini", "name": "Gemini", "available": true, "windows": [
                     { "label": "Daily", "usedPct": 90.0, "resetsAt": resets },
                 ]},
             ])

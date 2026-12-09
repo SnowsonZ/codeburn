@@ -336,7 +336,7 @@ describe('App shortcuts', () => {
     expect(selectedReportMemoKeys('compare', 'week', 'claude', null, 'overview-key'))
       .toEqual(['comparemodels|week|claude|-||'])
     expect(selectedReportMemoKeys('plans', 'week', 'claude', null, 'overview-key', new Set(['kimi', 'codex'])))
-      .toEqual(['quota|codex,kimi', 'plans|week|all|-||'])
+      .toEqual(['quota-agy-usage-v1|codex,kimi', 'plans|week|all|-||'])
   })
 
   it('uses readable hour and day units for restored report freshness', () => {

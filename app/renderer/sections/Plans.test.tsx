@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { setActiveCurrency } from '../lib/format'
 import { __resetPolledMemo } from '../hooks/usePolled'
 import type { JsonPlanSummary, QuotaProvider, StatusJson } from '../lib/types'
-import { Plans } from './Plans'
+import { Plans, stabilizeQuota } from './Plans'
 
 const { getPlans, getQuota } = vi.hoisted(() => ({
   getPlans: vi.fn<(period: string) => Promise<StatusJson>>(),
@@ -97,6 +97,18 @@ function quotaProviders(): QuotaProvider[] {
     },
   ]
 }
+
+it('does not stabilize a persisted or failed Antigravity row as a current quota', () => {
+  const window = { label: 'Weekly', percent: 0.35, resetsAt: null }
+  const row: QuotaProvider = { provider: 'antigravity', connection: 'connected', primary: window,
+    details: [window], planLabel: null, footerLines: [] }
+  const known = new Map()
+  expect(stabilizeQuota([row], known, 1)).toEqual([])
+  const official = { ...row, source: 'antigravity-cli' as const }
+  expect(stabilizeQuota([official], known, 2)).toEqual([official])
+  const failed = { ...official, connection: 'disconnected' as const, primary: null, details: [] }
+  expect(stabilizeQuota([failed], known, 3)).toEqual([failed])
+})
 
 describe('Plans', () => {
   beforeEach(() => {
@@ -436,17 +448,30 @@ describe('Plans', () => {
     expect(q.getByRole('button', { name: 'How to connect' })).toBeInTheDocument()
   })
 
+  it('drops previous connected Gemini rows and never shows a legacy sign-in action', () => {
+    const gemini: QuotaProvider = {
+      provider: 'gemini', connection: 'connected',
+      primary: { label: 'Daily', percent: 0.81, resetsAt: null }, details: [], footerLines: [], planLabel: 'Legacy',
+    }
+    const codex: QuotaProvider = { ...gemini, provider: 'codex', planLabel: 'Plus' }
+    const known = new Map([[gemini.provider, { last: gemini, strikes: 0 }]])
+    expect(stabilizeQuota([gemini, codex], known, 1)).toEqual([codex])
+    expect(known.has('gemini')).toBe(false)
+    expect(stabilizeQuota([], known, 2)).toEqual([codex])
+    expect(stabilizeQuota([{ ...gemini, connection: 'disconnected', connectable: true }], known, 3)).toEqual([codex])
+  })
+
   it('leaves a genuinely terminal error (not auth) without a Connect affordance', async () => {
     getPlans.mockResolvedValue(baseStatus)
     getQuota.mockReset()
     getQuota.mockResolvedValue([
-      { provider: 'gemini', connection: 'terminalFailure', primary: null, details: [], planLabel: null, footerLines: ['Your Gemini tier was retired.'] },
+      { provider: 'kimi', connection: 'terminalFailure', primary: null, details: [], planLabel: null, footerLines: ['The account has no quota.'] },
     ])
 
     const { container } = render(<Plans period="30days" />)
     const q = within(container)
 
-    expect(await q.findByText('Your Gemini tier was retired.')).toBeInTheDocument()
+    expect(await q.findByText('The account has no quota.')).toBeInTheDocument()
     expect(q.queryByRole('button', { name: 'How to connect' })).not.toBeInTheDocument()
   })
 
@@ -477,7 +502,7 @@ describe('Plans', () => {
     getPlans.mockResolvedValue(baseStatus)
     getQuota.mockReset()
     const waiting = (): QuotaProvider[] => [
-      { provider: 'gemini', connection: 'transientFailure', rateLimited: false, primary: null, details: [], planLabel: null, footerLines: [] },
+      { provider: 'kimi', connection: 'transientFailure', rateLimited: false, primary: null, details: [], planLabel: null, footerLines: [] },
     ]
     getQuota.mockResolvedValueOnce(waiting()).mockResolvedValue(waiting())
 
@@ -488,7 +513,7 @@ describe('Plans', () => {
     nowSpy.mockReturnValue(1_000_000 + 25_000) // past the 20s cap
     rerender(<Plans period="30days" refreshToken={1} />)
     await waitFor(() => expect(getQuota).toHaveBeenCalledTimes(2))
-    expect(await screen.findByText("Couldn't reach the Gemini CLI.")).toBeInTheDocument()
+    expect(await screen.findByText("Couldn't reach the Kimi Code CLI.")).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'How to connect' })).toBeInTheDocument()
     nowSpy.mockRestore()
   })
