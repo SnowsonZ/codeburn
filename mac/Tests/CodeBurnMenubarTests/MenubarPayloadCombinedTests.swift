@@ -20,17 +20,32 @@ struct MenubarPayloadCombinedTests {
         #expect(payload.combined?.combined.reachableCount == 1)
     }
 
-    @Test("combined hero token total excludes cache tokens")
-    func combinedHeroTokenTotalExcludesCacheTokens() throws {
+    @Test("combined hero total uses input, output, cache creation and cache reads")
+    func combinedHeroUsesCanonicalTokenTotal() throws {
         let payload = try JSONDecoder().decode(MenubarPayload.self, from: combinedPayloadJSON())
+        let deviceTotals = try #require(payload.combined?.combined)
         let totals = HeroTotals(payload: payload, activeScope: .combined)
 
-        #expect(payload.combined?.combined.totalTokens == 2000)
         #expect(totals.inputTokens == 1000)
         #expect(totals.outputTokens == 500)
-        #expect(totals.totalTokens == 1500)
+        #expect(deviceTotals.cacheCreateTokens == 200)
+        #expect(deviceTotals.cacheReadTokens == 300)
+        let fourBuckets = totals.inputTokens + totals.outputTokens + deviceTotals.cacheCreateTokens + deviceTotals.cacheReadTokens
+        #expect(fourBuckets == 2000)
+        #expect(totals.totalTokens == deviceTotals.totalTokens)
+        #expect(totals.totalTokens == fourBuckets)
         #expect(totals.sessions == 3)
         #expect(SessionCountLabel.combinedText == "Session count unavailable")
+    }
+
+    @Test("local hero still uses local input and output even when a combined block is present")
+    func localHeroKeepsItsOwnUsage() throws {
+        let payload = try JSONDecoder().decode(MenubarPayload.self, from: combinedPayloadJSON())
+        let totals = HeroTotals(payload: payload, activeScope: .local)
+
+        #expect(totals.inputTokens == 100)
+        #expect(totals.outputTokens == 50)
+        #expect(totals.totalTokens == 150)
     }
 
     @Test("combined block is nil when absent")

@@ -189,8 +189,9 @@ struct HeroTotals: Equatable {
 
     init(payload: MenubarPayload, activeScope: MenubarScope) {
         if activeScope == .combined, let combined = payload.combined?.combined {
-            // Keep the numeric wire sum for compatibility. Combined-scope UI
-            // must not present it as a unique or lower-bound count.
+            // The canonical combined total includes input, output, and both
+            // cache buckets, as do the CLI report and combined usage widgets.
+            // Keep input/output separate and do not infer unique sessions.
             self.init(
                 cost: combined.cost,
                 calls: combined.calls,

@@ -121,6 +121,8 @@ struct SnapshotValidationTest {
         precondition(QuotaAgent(id: .codex, windows: []).preferredWindow(atCommit: commit) == nil)
         let grid = WidgetCard(card: .quota, entry: .init(date: after, snapshot: full))
         _ = grid.body
+        let todayCard = WidgetCard(card: .today, entry: .init(date: after, snapshot: .sample(now: after)))
+        _ = todayCard.body
 
         let file = URL(fileURLWithPath: CommandLine.arguments[1])
         try? FileManager.default.removeItem(at: file)
