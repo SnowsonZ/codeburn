@@ -1,13 +1,9 @@
 # Distributing CodeBurn Desktop
 
 This document describes how to produce distributable macOS, Windows, and Linux
-builds of the Electron desktop app. Release macOS builds are signed with a
-Developer ID Application certificate and notarized by Apple (see "macOS code
-signing and notarization" below); the Windows and Linux builds are
-**unsigned**. Windows NSIS packages are built and checked by the
-`Build Windows installer` GitHub Actions workflow; the other desktop packages
-are still produced by hand. All three targets are produced by
-`electron-builder`.
+builds of the Electron desktop app. This fork publishes ad-hoc macOS DMGs
+and an unsigned Windows installer. Developer ID signing and notarization
+are available separately for manual tag builds. Linux builds are manual.
 
 ## The bundled CLI (no install prerequisite)
 
@@ -445,37 +441,25 @@ This mirrors the menubar's `mac-v<version>` convention (see `../RELEASING.md`)
 and keeps the desktop app's tags in their own namespace, separate from the CLI
 (`v<version>`) and the menubar (`mac-v<version>`).
 
-Pushing a `desktop-v<version>` tag runs the `Build Windows installer` workflow
-on `windows-latest`. The workflow requires the tag version, root package
-version, and app package version to agree, and it fails unless the build emits
-exactly one `CodeBurn-Setup-<version>.exe` and one matching
-`.exe.blockmap` at the top level of `app/release/`. It uploads those exact
-top-level filenames as the `CodeBurn-Windows-Installer`
-Actions artifact. The workflow has read-only repository permissions and does
-**not** publish release assets automatically. Artifacts are retained for 30 days.
+On `main` and `desktop-v<version>` pushes, Tests runs the CLI matrix,
+platform tests, desktop and VS Code suites before building the installers.
+Download the two DMGs from `CodeBurn-macOS-adhoc` and the NSIS installer
+from `CodeBurn-Windows-Installer` in that run for 30 days. To build just
+one platform, run **Build macOS desktop** or **Build Windows installer**
+manually on a branch.
 
-Before publishing the GitHub Release, the release owner must download that
-workflow artifact and manually upload both Windows files along with the four
-macOS `.dmg`/`.zip` files, `CodeBurn-<version>.AppImage`,
-`codeburn-desktop_<version>_amd64.deb`, and
-`codeburn-desktop-<version>.x86_64.rpm`, plus `latest-mac.yml` (from the
-`CodeBurn-macOS` artifact) and `latest-linux.yml` (from the Linux build). Confirm the live release contains
-every required platform asset before announcing it. The
-website's download links **pin that tag** in their URLs, so a release with a
-missing installer is broken even when another Windows distribution channel is
-available. The Windows installer uses an explicit `nsis.artifactName` of
-`CodeBurn-Setup-${version}.${ext}`.
-
-Publishing the Release triggers a read-only live-asset check. If the files are
-uploaded afterward, rerun the workflow manually with `release_tag` set to the
-existing `desktop-v<version>` tag and require the verification job to pass.
+Tag pushes also create a GitHub Release with the two DMGs and the EXE.
+The tag must match both package versions. These standalone installers do
+not update the feed. For a separately prepared full release with signed
+macOS packages, Linux packages and update metadata, use **Verify full
+desktop release** with `release_tag` to verify assets and promote the feed.
 
 ## Auto-update
 
 The app uses electron-updater with the `generic` provider pointed at the fixed
 `update-feeds` release (`build.publish` in `package.json`), not GitHub's
 `/releases/latest`, which the CLI, menubar, tray and desktop lines share. The
-`publish-update-feeds` job in `build-windows-installer.yml` rewrites the file
+`publish-update-feeds` job in `verify-desktop-release.yml` rewrites the file
 names in `latest*.yml` to absolute `desktop-v<version>` URLs and uploads them
 there, after the live-asset check passes. Release order is in `RELEASING.md`.
 
@@ -560,7 +544,8 @@ renderer fails to start:
 
 ### CI build
 
-`.github/workflows/build-desktop-mac.yml` runs on every `desktop-v*` tag: it
+When manually dispatched on a matching `desktop-v*` tag,
+`.github/workflows/build-desktop-mac.yml`
 builds both arches in one run, signs with the Developer ID from
 `MACOS_CERT_P12_BASE64`, notarizes the apps and the dmgs with the App Store
 Connect API key, verifies them, and uploads a `CodeBurn-macOS` artifact
@@ -568,12 +553,9 @@ Connect API key, verifies them, and uploads a `CodeBurn-macOS` artifact
 `build.mac` carries the entitlements; the workflow passes the identity and
 hardened runtime as overrides.
 
-Running **Build macOS desktop** manually on a branch uses the ad-hoc
-identity without the release environment or Apple credentials. Download
-`CodeBurn-macOS-adhoc` for the arm64 and x64 DMGs. These personal test
-builds lack Apple notarization and may be blocked by Gatekeeper. Keep
-them out of releases and update feeds. Manual runs on tags still require
-the release credentials.
+Branch dispatches and automatic builds use the ad-hoc identity without
+the release environment or Apple credentials. Gatekeeper may block these
+downloads. Keep ad-hoc builds out of update feeds.
 
 ### Release builds vs. the committed config
 

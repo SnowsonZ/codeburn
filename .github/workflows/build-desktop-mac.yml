@@ -1,13 +1,9 @@
 name: Build macOS desktop
 
-# Manual runs produce ad-hoc DMGs for testing.
-# Tag builds sign and notarize the desktop app for arm64 and x64 in one electron-builder run,
-# so a single latest-mac.yml lists both zips. Read-only like the Windows installer workflow:
-# the release owner uploads the artifact to the desktop-v* release by hand.
+# Tests calls this workflow for main and desktop tags. Only an explicit
+# manual run on a tag uses the Developer ID and notarization credentials.
 on:
-  push:
-    tags:
-      - 'desktop-v*'
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -15,7 +11,7 @@ permissions:
 
 jobs:
   adhoc:
-    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
+    if: github.event_name == 'push' || github.ref_type == 'branch'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -58,7 +54,7 @@ jobs:
           retention-days: 30
 
   mac:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
     runs-on: macos-latest
     environment: release
     timeout-minutes: 60

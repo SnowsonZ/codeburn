@@ -2,11 +2,7 @@ name: Build Windows installer
 
 on:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: Existing desktop-v* release to verify after manual asset upload
-        required: false
-        type: string
+  workflow_call:
   pull_request:
     paths:
       - .github/workflows/build-windows-installer.yml
@@ -17,18 +13,12 @@ on:
       - windows/**
       - package.json
       - package-lock.json
-  push:
-    tags:
-      - 'desktop-v*'
-  release:
-    types: [published]
 
 permissions:
   contents: read
 
 jobs:
   nsis:
-    if: ${{ github.event_name != 'release' && !(github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -94,53 +84,3 @@ jobs:
             app/release/latest.yml
           if-no-files-found: error
           retention-days: 30
-
-  verify-release-assets:
-    if: ${{ (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'desktop-v')) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Verify live desktop release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: |
-          gh api "repos/${{ github.repository }}/releases/tags/$RELEASE_TAG" \
-            --jq '[.assets[].name]' > "$RUNNER_TEMP/release-assets.json"
-          node app/scripts/verify-windows-installer.mjs \
-            --tag "$RELEASE_TAG" \
-            --release-assets "$RUNNER_TEMP/release-assets.json"
-
-  # Last step of a desktop release: point the app's update feed at it. Runs only after the
-  # live-asset check passes, and refuses to move the feed backwards.
-  publish-update-feeds:
-    needs: verify-release-assets
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Publish desktop update feeds
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          version="${RELEASE_TAG#desktop-v}"
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '[.assets[].name]' > release-assets.json
-          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" -p 'latest*.yml'
-          node "$GITHUB_WORKSPACE/app/scripts/update-feed.mjs" --tag "$RELEASE_TAG" --release-assets release-assets.json latest*.yml
-          if gh release view update-feeds -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            current=$(gh release download update-feeds -R "$GITHUB_REPOSITORY" -p latest-mac.yml -O - 2>/dev/null | sed -n 's/^version: //p' || true)
-            if [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1)" != "$version" ]; then
-              echo "::error::update-feeds already serves $current, newer than $version"
-              exit 1
-            fi
-          else
-            gh release create update-feeds -R "$GITHUB_REPOSITORY" --prerelease --latest=false \
-              --title "Update feeds" --notes "Update metadata for the apps. Not a release to download."
-          fi
-          gh release upload update-feeds -R "$GITHUB_REPOSITORY" latest*.yml --clobber
