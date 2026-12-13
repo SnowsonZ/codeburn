@@ -2230,7 +2230,8 @@ function applyProviderSessionCounts(
 
 function sessionDetailsOf(sessions: SessionSummary[]): PayloadSessionDetail[] {
   return [...sessions]
-    .sort((a, b) => b.totalCostUSD - a.totalCostUSD)
+    .sort((a, b) => b.totalCostUSD - a.totalCostUSD ||
+      b.firstTimestamp.localeCompare(a.firstTimestamp) || a.sessionId.localeCompare(b.sessionId))
     .slice(0, 10)
     .map(s => ({
       cost: s.totalCostUSD,

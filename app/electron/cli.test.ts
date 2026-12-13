@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, isAbsolute, relative, win32, posix } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 
 // Passthrough spy: lets a test reach the resident child's stdout and feed it chunks.
 vi.mock('node:child_process', async importOriginal => {
@@ -2253,7 +2253,7 @@ describe('superseded resident overview', () => {
       });
     `)
     const bin = join(dir, 'overview-worker')
-    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" --import "${fileURLToPath(new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url))}" "${worker}" "$@"\n`, { mode: 0o755 })
+    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" --import "${createRequire(import.meta.url).resolve('tsx')}" "${worker}" "$@"\n`, { mode: 0o755 })
     chmodSync(bin, 0o755)
     process.env.CODEBURN_BIN = bin
     try {
@@ -2287,7 +2287,7 @@ describe('cancelled detail refresh lock', () => {
       else { await result.handle.release(); process.stdout.write(JSON.stringify({ ok: true })); }
     `)
     const bin = join(dir, 'lock-worker')
-    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" --import "${fileURLToPath(new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url))}" "${worker}" "$@"\n`, { mode: 0o755 })
+    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" --import "${createRequire(import.meta.url).resolve('tsx')}" "${worker}" "$@"\n`, { mode: 0o755 })
     chmodSync(bin, 0o755)
     process.env.CODEBURN_BIN = bin
     const controller = new AbortController()

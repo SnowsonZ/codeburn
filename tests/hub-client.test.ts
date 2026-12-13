@@ -348,7 +348,8 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
     }).then(r => r.json() as Promise<{ syncToken: string }>)
     const source = await register('source')
     const reader = await register('reader')
-    const breakdown = Object.fromEntries(Array.from({ length: 750 }, (_, i) => [`tool-${i}-${'x'.repeat(35)}`, { calls: 1 }]))
+    // Cross two 15 MiB boundaries without allocating a million tiny objects.
+    const breakdown = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`tool-${i}-${'x'.repeat(85)}`, { calls: 1 }]))
     const sessions = Array.from({ length: 1485 }, (_, i) => ({
       ...makeSession(`session-${i}`, 'source', 'source', '2025-01-01T00:00:00.000Z'), toolBreakdown: breakdown,
     }))
@@ -392,7 +393,7 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
       expect(firstCount).toBeGreaterThan(0)
       expect(firstCount).toBeLessThan(sessions.length)
       const retry = await syncOnce(options)
-      expect(retry.ok).toBe(true)
+      expect(retry.ok, retry.error).toBe(true)
       const cursors = (await readerStore.readDevicesMeta()).cursors
       const pull = new URL(`${url}/api/v1/sync/pull`)
       pull.searchParams.set('exclude', 'reader')
@@ -402,7 +403,8 @@ describe('Hub Spoke client (syncOnce & failover)', () => {
       await readerStore.applyRemoteBundle(bundle)
       expect(await readerStore.readSessions(['source'])).toHaveLength(sessions.length)
       expect(await readerStore.readDailyEntries('source')).toEqual(dailyEntries)
-      expect(requestSizes.length).toBeGreaterThan(2)
+      // Two attempts before the injected failure, then at least three batches.
+      expect(requestSizes.length).toBeGreaterThanOrEqual(5)
       expect(Math.max(...requestSizes)).toBeLessThan(16 * 1024 * 1024)
       expect(requestSizes.reduce((a, b) => a + b, 0)).toBeGreaterThan(16 * 1024 * 1024)
       const added = makeSession('new-session', 'source', 'source', '2025-01-01T00:00:00.000Z')

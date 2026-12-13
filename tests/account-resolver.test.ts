@@ -312,18 +312,16 @@ describe('AccountResolver', () => {
     expect(resolveSessionAccount({ ...session, account: { id: 'antigravity-bbbbbbbbbbbb', provider: 'antigravity', label: 'Verified' } }, ctx).id).toBe('antigravity-bbbbbbbbbbbb')
   })
   let fakeHome: string
-  let prevHome: string | undefined
 
   beforeEach(async () => {
     fakeHome = await mkdtemp(join(tmpdir(), 'codeburn-acct-'))
-    prevHome = process.env.HOME
-    process.env.HOME = fakeHome
+    vi.stubEnv('HOME', fakeHome)
+    vi.stubEnv('USERPROFILE', fakeHome)
     vi.resetModules()
   })
 
   afterEach(async () => {
-    if (prevHome === undefined) delete process.env.HOME
-    else process.env.HOME = prevHome
+    vi.unstubAllEnvs()
     await rm(fakeHome, { recursive: true, force: true })
   })
 
@@ -367,7 +365,8 @@ describe('AccountResolver', () => {
     expect(rawLog).not.toContain(rawZcodeKey)
 
     const st = await stat(accountLogPath())
-    expect(st.mode & 0o777).toBe(0o600)
+    expect(st.isFile()).toBe(true)
+    if (process.platform !== 'win32') expect(st.mode & 0o777).toBe(0o600)
   })
 
   it('bounds verified ZCode observations in time and never assigns earlier sessions', async () => {

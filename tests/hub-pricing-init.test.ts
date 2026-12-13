@@ -23,6 +23,7 @@ it('uses bundled pricing without network when the urgent cache is absent', async
 it('prices urgent Hub sync from the fresh disk cache without a pricing network request', async () => {
   const home = await mkdtemp(join(tmpdir(), 'codeburn-hub-pricing-'))
   vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
   vi.stubEnv('CODEX_HOME', join(home, '.codex'))
   vi.stubEnv('CODEBURN_CACHE_DIR', join(home, 'cache'))
   vi.stubEnv('CODEBURN_PARSE_WORKERS', '0')

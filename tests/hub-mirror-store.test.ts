@@ -196,8 +196,13 @@ describe('MirrorStore & cross-device deduplication', () => {
 
     const dirStat = await stat(join(root, 'mirrors', 'dev-a', 'sessions'))
     const fileStat = await stat(monthFile)
-    expect(dirStat.mode & 0o777).toBe(0o700)
-    expect(fileStat.mode & 0o777).toBe(0o600)
+    expect(dirStat.isDirectory()).toBe(true)
+    expect(fileStat.isFile()).toBe(true)
+    // Windows stat exposes the read-only flag, not POSIX owner/group permissions.
+    if (process.platform !== 'win32') {
+      expect(dirStat.mode & 0o777).toBe(0o700)
+      expect(fileStat.mode & 0o777).toBe(0o600)
+    }
 
     const sanitized = sanitizeOutboundSession(dirty)
     expect(sanitized.turns[0]!.userMessage).toBe('')

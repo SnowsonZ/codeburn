@@ -2504,10 +2504,8 @@ async function scanProjectDirs(
             const id = getMessageId(e)
             return id !== null && cachedIds.has(id)
           })
-          if (!straddles) {
-            const newTurns = newEntries
-              ? parsedTurnsToCachedTurns(groupIntoTurns(dedupeStreamingMessageIds(newEntries), seenMsgIds, toolResultMeta))
-              : []
+          if (newEntries && !straddles) {
+            const newTurns = parsedTurnsToCachedTurns(groupIntoTurns(dedupeStreamingMessageIds(newEntries), seenMsgIds, toolResultMeta))
 
             const mergedTurns: CachedTurn[] = cached.turns.map(t => ({ ...t, calls: [...t.calls] }))
             if (newTurns.length > 0) {
@@ -2599,7 +2597,7 @@ async function scanProjectDirs(
             if (onFileParsed) await onFileParsed()
             continue
           }
-          // Straddled: fall through to the full re-parse below.
+          // An invalid resume boundary, unreadable tail or straddled ID needs a full parse.
         }
 
         if (parsed === undefined) parsed = await parseClaudeFileFull(filePath, seenMsgIds)
@@ -3380,7 +3378,7 @@ async function parseClaudeEntries(
   for await (const line of readSessionLines(filePath, undefined, {
     largeLineAsBuffer: true,
     byteOffsetTracker: tracker,
-    ...(startByteOffset !== undefined ? { startByteOffset } : {}),
+    ...(startByteOffset !== undefined ? { startByteOffset, verifyLineBoundary: true } : {}),
   })) {
     hasLines = true
     const entry = parseJsonlLine(line)

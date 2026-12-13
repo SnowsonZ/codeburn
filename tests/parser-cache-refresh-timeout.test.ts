@@ -85,7 +85,7 @@ describe('parseAllSessions warm refresh timeout', () => {
   it('retries a stale partial snapshot as soon as the refresh lock becomes available', async () => {
     await writeSession(50)
     expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)
-    await rm(sessionPath)
+    // Rewrite in place to exercise inode reuse on every filesystem.
     await writeSession(5000)
     clearSessionCache()
     expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)

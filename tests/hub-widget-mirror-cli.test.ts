@@ -28,7 +28,7 @@ it('reads old and duplicate mirror shards once, retaining device and call accoun
     await writeFile(join(dir, '2020-01.json'), JSON.stringify([session, aggregate, spanning]))
     await writeFile(join(dir, '2021-01.json'), JSON.stringify([session]))
     const result = await run(process.execPath, ['--import', 'tsx', 'src/cli.ts', '_widget-mirror-today', '--timezone', 'Asia/Taipei'], {
-      cwd: process.cwd(), env: { ...process.env, HOME: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000,
+      cwd: process.cwd(), env: { ...process.env, HOME: home, USERPROFILE: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000,
     })
     const parsed = JSON.parse(result.stdout)
     expect(parsed.records).toEqual([
@@ -37,7 +37,7 @@ it('reads old and duplicate mirror shards once, retaining device and call accoun
     ])
     await writeFile(join(dir, '2021-01.json'), '{')
     await expect(run(process.execPath, ['--import', 'tsx', 'src/cli.ts', '_widget-mirror-today'], {
-      cwd: process.cwd(), env: { ...process.env, HOME: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000,
+      cwd: process.cwd(), env: { ...process.env, HOME: home, USERPROFILE: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000,
     })).rejects.toThrow()
   } finally {
     await rm(home, { recursive: true, force: true })
@@ -56,7 +56,7 @@ it('projects the canonical single account for eligible mirror devices only', asy
       await mkdir(dir, { recursive: true })
       await writeFile(join(dir, '2026-01.json'), JSON.stringify([{ sessionId: id, device: { id, name: id }, account: { id: 'unattributed', provider: 'codex', label: 'unattributed' }, firstTimestamp: now, lastTimestamp: now, apiCalls: 1, turns: [{ timestamp: now, assistantCalls: [{ provider: 'codex', model: 'gpt-5', timestamp: now, usage: { inputTokens: 10, outputTokens: 2 } }] }] }]))
     }
-    const result = await run(process.execPath, ['--import', 'tsx', 'src/cli.ts', '_widget-mirror-today', '--timezone', 'Asia/Taipei'], { cwd: process.cwd(), env: { ...process.env, HOME: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000 })
+    const result = await run(process.execPath, ['--import', 'tsx', 'src/cli.ts', '_widget-mirror-today', '--timezone', 'Asia/Taipei'], { cwd: process.cwd(), env: { ...process.env, HOME: home, USERPROFILE: home, CODEBURN_CACHE_DIR: join(home, 'cache') }, timeout: 20000 })
     const records = JSON.parse(result.stdout).records
     expect(records).toEqual(expect.arrayContaining([
       expect.objectContaining({ deviceId: 'home', accountId: 'codex-aaaaaaaaaaaa', tokens: 12 }),
