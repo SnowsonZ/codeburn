@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AuditRow, ModelReportRow } from '../lib/types'
 import { Models } from './Models'
+import { reportMemoKey } from '../lib/reportMemoKey'
+import { primePolledMemo } from '../hooks/usePolled'
 
 const { getModels, getAudit } = vi.hoisted(() => ({
   getModels: vi.fn<(period: string, provider: string, byTask: boolean) => Promise<ModelReportRow[]>>(),
@@ -146,6 +148,86 @@ const auditRows: AuditRow[] = [
 ]
 
 describe('Models', () => {
+  it('compares Fast and standard usage and itemizes the audit without adding the premium twice', async () => {
+    const speedBreakdown = {
+      fast: { calls: 5, tokens: 2200, costUSD: 20, premiumUSD: 10 },
+      standard: { calls: 4, tokens: 5000, costUSD: 13 },
+    }
+    getModels.mockResolvedValue([{ ...rows[0]!, speedBreakdown, costUSD: 33, calls: 9 }])
+    getAudit.mockResolvedValue([{ ...auditRows[0]!, speedBreakdown, attributedCostUSD: 33, calls: 9,
+      cost: { input: 2, output: 5, cacheRead: 15, cacheWrite: 1, webSearch: 0, fastPremium: 10, recomputedTotalUSD: 33 } }])
+    render(<Models period="week" provider="all" />)
+    fireEvent.click(await screen.findByRole('button', { name: /Usage by mode for Claude/ }))
+    const comparison = screen.getByRole('group', { name: 'Usage by mode' })
+    expect(comparison).toHaveTextContent('Standard')
+    expect(comparison).toHaveTextContent('2.2K')
+    expect(comparison).toHaveTextContent('$20.00')
+    expect(comparison).toHaveTextContent('$13.00')
+    fireEvent.click(screen.getByRole('tab', { name: 'Audit' }))
+    fireEvent.click(await screen.findByRole('button', { name: /Cost breakdown for Claude/ }))
+    const detail = screen.getByRole('group', { name: 'Cost breakdown' })
+    expect(within(detail).getByText('$15.00')).toBeInTheDocument()
+    expect(within(detail).getByText('$10.00')).toBeInTheDocument()
+    expect(within(detail).getByText('$33.00')).toBeInTheDocument()
+  })
+
+  it('distinguishes missing pricing, partial pricing and a real zero', async () => {
+    getModels.mockResolvedValue([
+      { ...rows[3]!, speedBreakdown: { standard: { calls: 90, tokens: 5200000, costUSD: 0, unpricedCalls: 90 } } },
+      { ...rows[1]!, speedBreakdown: { fast: { calls: 1, tokens: 400, costUSD: 0, unpricedCalls: 1, premiumUSD: null },
+        standard: { calls: 9, costUSD: 137.9, tokens: 2000 } } },
+      { ...rows[0]!, costUSD: 0, savingsUSD: 0, speedBreakdown: { standard: { calls: 1, tokens: 400, costUSD: 0 } } },
+    ])
+    render(<Models period="week" provider="all" />)
+    await screen.findByText('my-proxy-model')
+    expect(screen.getAllByText('Pending pricing')).toHaveLength(2)
+    expect(screen.getByText('$137.90')).toBeInTheDocument()
+    expect(screen.getByText('Claude Opus 4.8').closest('tr')).toHaveTextContent('$0.00')
+    expect(screen.getByText('my-proxy-model').closest('tr')).not.toHaveTextContent('$0.00')
+  })
+
+  it('shows a same-scope overview preview while independently loading the model report', async () => {
+    let finish!: (rows: ModelReportRow[]) => void
+    getModels.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const key = reportMemoKey('models', 'week', 'all', null, 'false')
+    render(<Models period="week" provider="all" overviewModels={{ key, rows: [rows[0]!], capturedAt: Date.now() }} />)
+    expect(screen.getByText('Overview snapshot · model report not yet available')).toBeInTheDocument()
+    expect(screen.getByText('Claude Opus 4.8')).toBeInTheDocument()
+    expect(getModels).toHaveBeenCalledWith('week', 'all', false)
+    await act(async () => { finish([rows[1]!]) })
+    expect(screen.queryByText('Overview snapshot · model report not yet available')).toBeNull()
+    expect(screen.getByText('GPT-5.5 Codex')).toBeInTheDocument()
+  })
+
+  it('never displays a preview for a different model scope', () => {
+    getModels.mockReturnValue(new Promise(() => {}))
+    const key = reportMemoKey('models', 'week', 'all', null, 'false')
+    render(<Models period="30days" provider="all" overviewModels={{ key, rows: [rows[0]!], capturedAt: Date.now() }} />)
+    expect(screen.queryByText('Claude Opus 4.8')).toBeNull()
+    expect(screen.queryByText('Overview snapshot · model report not yet available')).toBeNull()
+  })
+
+  it('uses a newer overview preview instead of an older same-key model cache', () => {
+    const key = reportMemoKey('models', 'week', 'all', null, 'false')
+    const oldClock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 60_000)
+    primePolledMemo(key, [rows[1]!])
+    oldClock.mockRestore()
+    getModels.mockReturnValue(new Promise(() => {}))
+    render(<Models period="week" provider="all" overviewModels={{ key, rows: [rows[0]!], capturedAt: Date.now() }} />)
+    expect(screen.getByText('Claude Opus 4.8')).toBeInTheDocument()
+    expect(screen.queryByText('GPT-5.5 Codex')).toBeNull()
+    expect(screen.getByText('Overview snapshot · model report not yet available')).toBeInTheDocument()
+  })
+
+  it('keeps a newer same-key model cache ahead of an overview preview', () => {
+    const key = reportMemoKey('models', 'week', 'all', null, 'false')
+    primePolledMemo(key, [rows[1]!])
+    getModels.mockReturnValue(new Promise(() => {}))
+    render(<Models period="week" provider="all" overviewModels={{ key, rows: [rows[0]!], capturedAt: Date.now() - 1000 }} />)
+    expect(screen.getByText('GPT-5.5 Codex')).toBeInTheDocument()
+    expect(screen.queryByText('Claude Opus 4.8')).toBeNull()
+  })
+
   beforeEach(() => {
     getModels.mockReset()
     getAudit.mockReset()
@@ -263,7 +345,7 @@ describe('Models', () => {
     expect(document.querySelectorAll('.model-task-row')).toHaveLength(2)
   })
 
-  it('renders the audit lens with raw vs normalized token columns and an estimated flag', async () => {
+  it('renders the audit lens with raw vs normalized token columns and missing prices', async () => {
     getModels.mockResolvedValue(rows)
     getAudit.mockResolvedValue(auditRows)
 
@@ -279,8 +361,8 @@ describe('Models', () => {
     expect(screen.getByText('900K')).toBeInTheDocument()
     expect(screen.getByText('4M')).toBeInTheDocument()
     expect(screen.getByText('$252.00')).toBeInTheDocument()
-    // Only the unpriced row (rates: null) is flagged estimated.
-    expect(screen.getAllByText('est')).toHaveLength(1)
+    expect(screen.getByText('Pending pricing')).toBeInTheDocument()
+    expect(screen.queryByText('$0.00')).toBeNull()
   })
 
   it('marks fully and partly estimated rows with ~ from the CLI estimated portion, and leaves exact rows plain', async () => {

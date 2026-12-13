@@ -40,7 +40,14 @@ import { DAILY_CACHE_VERSION } from './daily-cache.js'
 // v12: pullRequests rows carry carriedUSD, runList, state and followUpAt, and
 // push evidence moves spend between rows; an older snapshot shows the old card.
 // v13: today's live session identities are exact, including project/provider counts.
-export const STATUS_SNAPSHOT_RENDER_VERSION = 13
+// v14: account catalogs include per-call attribution across backfill boundaries.
+// v15: explicit backfill accounts also appear in the account catalog.
+// v16: OpenCode calls can be attributed across adjacent dated rules.
+// v17: report-only harness fallback adds account catalog entries.
+// v18: historical cross-device duplicates and account/session preview semantics.
+// v19: speed totals and repriced unpriced calls in desktop reports.
+// v20: verified OpenCode free usage and scoped account / tool totals.
+export const STATUS_SNAPSHOT_RENDER_VERSION = 23
 
 /// The semantic key recorded on every status snapshot. A snapshot whose stored
 /// key differs (an older render revision, or a different daily-cache version)

@@ -63,6 +63,15 @@ describe('the cross-process preference lock', () => {
     releaseTrayFileLock(dockTarget(), held)
   })
 
+  it.runIf(process.platform === 'darwin')('does not take a protected live lock after a long sleep', () => {
+    const held = acquireTrayFileLock(dockTarget(), { protectLive: true })
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(lockPath(), old, old)
+    try {
+      expect(() => acquireTrayFileLock(dockTarget(), { protectLive: true, staleMs: 10, waitMs: 0 })).toThrow(/could not lock/)
+    } finally { releaseTrayFileLock(dockTarget(), held) }
+  })
+
   it('leaves an abandoned lock alone while another process holds the takeover right', () => {
     // Abandoned by the age gate, so without the takeover right any contender would remove it.
     writeFileSync(lockPath(), JSON.stringify({ pid: process.pid, at: 1 }))

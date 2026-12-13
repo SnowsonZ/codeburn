@@ -669,3 +669,14 @@ describe('pi provider - display names', () => {
     expect(provider.toolDisplayName('unknown_tool')).toBe('unknown_tool')
   })
 })
+
+it('keeps the explicit Pi Codex route separate from the same model on other endpoints', async () => {
+  const path = await writeSession(join(tmpDir, '--project--'), 'channels.jsonl', [sessionMeta(), ...['openai-codex', 'openai', 'private'].map((provider, i) => {
+    const row = JSON.parse(assistantMessage({ id: 'msg-' + i, responseId: 'r-' + i, model: 'gpt-5.4', input: 1000, output: 50 }))
+    row.message.provider = provider
+    return JSON.stringify(row)
+  })])
+  const calls: ParsedProviderCall[] = []
+  for await (const call of createPiProvider(tmpDir).createSessionParser({ path, project: 'p', provider: 'pi' }, new Set()).parse()) calls.push(call)
+  expect(calls.map(c => c.billingChannel)).toEqual(['openai-codex', undefined, undefined])
+})

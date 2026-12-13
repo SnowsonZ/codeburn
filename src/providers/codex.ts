@@ -4,7 +4,7 @@ import { basename, join, resolve } from 'path'
 import { homedir } from 'os'
 
 import { createTextReadStream, FS_SCAN_CONCURRENCY, mapWithConcurrency, readSessionLines } from '../fs-utils.js'
-import { billableOutputTokens, calculateCost, getModelCosts, ownValue, pricingModelAt } from '../models.js'
+import { billableOutputTokens, calculateCost, codexCacheWrites, ownValue, pricingModelAt } from '../models.js'
 import { readCachedCodexResults, writeCachedCodexResults, getCachedCodexProject, fingerprintFile, type CodexFileFingerprint } from '../codex-cache.js'
 import { mergeToolIntervals } from '../codex-throughput.js'
 import { codexReplayNativeToolIdentity, codexReplayResponseIdentity, codexReplayUsageIdentity, isCodexForkReplay, isCodexForkReplayState, loadCodexParentReplayIndex, startCodexForkReplay, type CodexForkReplayState } from '../codex-fork-replay.js'
@@ -616,7 +616,7 @@ async function discoverSessionFile(filePath: string): Promise<SessionSource | nu
 
   // Fast path: cached results already know the project, so avoid opening the
   // file. This keeps discovery cheap on large session directories.
-  const cachedProject = await getCachedCodexProject(filePath)
+  const cachedProject = await getCachedCodexProject(filePath, s)
   if (cachedProject) {
     return { path: filePath, project: cachedProject, provider: 'codex' }
   }
@@ -1081,12 +1081,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>, capture?: { 
         const model = resolveModel(entry.payload, sessionModel)
         const timestamp = entry.timestamp ?? ''
         const pricingModel = pricingModelAt(model, timestamp)
-        // Only move tokens into the cache-write bucket when the pricing
-        // source publishes a real cache-write rate for this model (gpt-5.6+)
-        // charges 1.25x input; otherwise don't invent an unbilled surcharge.
-        const billedCacheWriteTokens = cacheWriteInputTokens > 0 && getModelCosts(pricingModel)?.cacheWriteCostIsExplicit
-          ? cacheWriteInputTokens
-          : 0
+        const billedCacheWriteTokens = codexCacheWrites(pricingModel, cacheWriteInputTokens)
         const billedInputTokens = uncachedInputTokens - billedCacheWriteTokens
         seenKeys.add(dedupKey)
 

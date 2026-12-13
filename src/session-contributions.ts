@@ -2,6 +2,7 @@ import { createHash } from 'crypto'
 
 import { behavioralCallWeight } from './behavioral-weight.js'
 import { dateKey } from './day-aggregator.js'
+import { addSpeedUsage, type SpeedBreakdown } from './speed-usage.js'
 import { spendProjectIdentity } from './spend-flow.js'
 import type { ProjectSummary, SessionSummary } from './types.js'
 import { callBillableOutputTokens, inferSessionProvider, modelBreakdownKey } from './session-output.js'
@@ -39,7 +40,7 @@ export type ContributionSegment = {
   models: Record<string, number>
   /// Actual request/token counts for each model, independent of its price.
   /// Optional only for compatibility with previously cached payloads.
-  modelUsage?: Record<string, { calls: number; inputTokens: number; outputTokens: number }>
+  modelUsage?: Record<string, { speedBreakdown?: SpeedBreakdown; calls: number; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }>
   prs: string[]
   /// True when this segment's PR set is the legacy whole-session even split
   /// (transcript expired before per-turn capture). Absent otherwise.
@@ -49,6 +50,8 @@ export type ContributionSegment = {
   savingsUSD: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
 }
 
 /// Per-session contribution payload attached to a SessionRow by
@@ -123,7 +126,9 @@ export function buildSessionContributions(session: SessionSummary): SessionContr
       const inputTokens = call.usage.inputTokens
       const outputTokens = callBillableOutputTokens(call)
       const calls = behavioralCallWeight(call)
-      if (cost === 0 && calls === 0 && savings === 0 && inputTokens === 0 && outputTokens === 0) continue
+      const read = call.usage.cacheReadInputTokens
+      const write = call.usage.cacheCreationInputTokens
+      if (cost === 0 && calls === 0 && savings === 0 && inputTokens === 0 && outputTokens === 0 && !read && !write) continue
       const day = Number.isNaN(new Date(call.timestamp).getTime()) ? turnDay : dateKey(call.timestamp)
       const key = modelKeyFor(call)
       let segment = segments.at(-1)
@@ -131,7 +136,7 @@ export function buildSessionContributions(session: SessionSummary): SessionContr
         segment = {
           day, category, branch: currentBranch, prs,
           models: Object.create(null), modelUsage: Object.create(null),
-          cost: 0, calls: 0, savingsUSD: 0, inputTokens: 0, outputTokens: 0,
+          cost: 0, calls: 0, savingsUSD: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
         }
         segments.push(segment)
       }
@@ -140,11 +145,16 @@ export function buildSessionContributions(session: SessionSummary): SessionContr
       segment.savingsUSD += savings
       segment.inputTokens += inputTokens
       segment.outputTokens += outputTokens
+      if (segment.cacheReadTokens !== undefined) segment.cacheReadTokens = Number.isFinite(read) ? segment.cacheReadTokens + read : undefined
+      if (segment.cacheWriteTokens !== undefined) segment.cacheWriteTokens = Number.isFinite(write) ? segment.cacheWriteTokens + write : undefined
       segment.models[key] = (segment.models[key] ?? 0) + cost
-      const usage = segment.modelUsage![key] ?? { calls: 0, inputTokens: 0, outputTokens: 0 }
+      const usage = segment.modelUsage![key] ?? { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+      addSpeedUsage(usage.speedBreakdown ??= {}, call)
       usage.calls += calls
       usage.inputTokens += inputTokens
       usage.outputTokens += outputTokens
+      if (usage.cacheReadTokens !== undefined) usage.cacheReadTokens = Number.isFinite(read) ? usage.cacheReadTokens + read : undefined
+      if (usage.cacheWriteTokens !== undefined) usage.cacheWriteTokens = Number.isFinite(write) ? usage.cacheWriteTokens + write : undefined
       segment.modelUsage![key] = usage
     }
   }
@@ -170,16 +180,16 @@ export function buildSessionContributions(session: SessionSummary): SessionContr
 /// because plain SessionRow does not carry a canonical project path.
 export function withContributions(rows: SessionRow[], projects: ProjectSummary[]): SessionDrillRow[] {
   const drillSessions = new Map<string, { session: SessionSummary; projectId: string } | null>()
-  const keyFor = (provider: string, project: string, sessionId: string) => JSON.stringify([provider, project, sessionId])
+  const keyFor = (device: string | undefined, provider: string, project: string, sessionId: string) => JSON.stringify([device ?? null, provider, project, sessionId])
   for (const project of projects) {
     const projectId = spendProjectIdentity({ project: project.project, projectPath: project.projectPath }).id
     for (const session of project.sessions) {
-      const key = keyFor(inferSessionProvider(session), session.project || project.project, session.sessionId)
+      const key = keyFor(session.device?.id, inferSessionProvider(session), session.project || project.project, session.sessionId)
       drillSessions.set(key, drillSessions.has(key) ? null : { session, projectId })
     }
   }
   return rows.map(row => {
-    const found = drillSessions.get(keyFor(row.provider, row.project, row.sessionId))
+    const found = drillSessions.get(keyFor(row.device?.id, row.provider, row.project, row.sessionId))
     const drill: SessionDrillRow = { ...row, projectId: found?.projectId }
     if (found) {
       const { session } = found

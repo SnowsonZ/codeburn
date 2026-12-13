@@ -50,6 +50,8 @@ export type CohortObservation = {
   /** Owning session id. Not globally unique by itself: pair with `provider` and
    *  `project` for identity, per the app's canonical-identity rules. */
   sessionId: string
+  /** Device identity used only to select the matching local session row. */
+  deviceId?: string
   /** Same provider/project/session triple the sessions report keys rows by, so
    *  drill-through resolves an observation to exactly one session row. */
   provider: string
@@ -186,6 +188,7 @@ export function extractCohortObservations(
         const acc = cohortFor(model)
         acc.push({
           sessionId: session.sessionId,
+          ...(session.device?.id ? { deviceId: session.device.id } : {}),
           provider: inferSessionProvider(session),
           project: session.project || project.project,
           timestamp: turn.timestamp,

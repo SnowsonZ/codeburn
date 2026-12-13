@@ -14,7 +14,7 @@ import { formatCompact, formatDayLong, formatUsd, formatUsdDifference, shortenPr
 import type { InvestigationFilters } from '../lib/investigation'
 import { codeburn, normalizeCliError } from '../lib/ipc'
 import { added, at, context, formatStepDuration, type ModelStep, offset, type Request, requestsOf, span, storyMarkdown, storyOf, type StoryKind, tookOf, type ToolRef, toolName } from '../lib/story'
-import type { CliError, SessionDrillRow, SessionWhy, WhyAgent, WhyFinding, WhyParts, WhyPrWork, WhyStep, WhyTokens, WhyTurn } from '../lib/types'
+import type { CliError, SessionDrillRow, SessionWhy, SessionWhyUnavailable, WhyAgent, WhyFinding, WhyParts, WhyPrWork, WhyStep, WhyTokens, WhyTurn } from '../lib/types'
 
 /** Claude Code main sessions are `<uuid>.jsonl`; `--why` resolves only those. */
 const CLAUDE_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -710,7 +710,7 @@ export function SessionView({ row, filters, medianCost, onBack }: {
   medianCost?: number
   onBack: () => void
 }) {
-  const [state, setState] = useState<{ data: SessionWhy | null; error: CliError | null }>({ data: null, error: null })
+  const [state, setState] = useState<{ data: SessionWhy | null; unavailable: SessionWhyUnavailable | null; error: CliError | null }>({ data: null, unavailable: null, error: null })
   const [filter, setFilter] = useState<'flag' | 'all'>('flag')
   const [openTurn, setOpenTurn] = useState<number | null>(null)
   const [openStep, setOpenStep] = useState<number | null>(null)
@@ -719,13 +719,23 @@ export function SessionView({ row, filters, medianCost, onBack }: {
   // On demand, never memoized: the payload carries transcript text.
   useEffect(() => {
     let live = true
-    setState({ data: null, error: null })
-    codeburn.getSessionWhy(row.sessionId).then(
-      data => { if (live) setState({ data, error: null }) },
-      err => { if (live) setState({ data: null, error: normalizeCliError(err) }) },
+    setState({ data: null, unavailable: null, error: null })
+    const req = row.device?.id
+      ? codeburn.getSessionWhy(row.sessionId, row.device.id)
+      : codeburn.getSessionWhy(row.sessionId)
+    req.then(
+      data => {
+        if (!live) return
+        if (data && 'available' in data && data.available === false) {
+          setState({ data: null, unavailable: data, error: null })
+        } else {
+          setState({ data: data as SessionWhy, unavailable: null, error: null })
+        }
+      },
+      err => { if (live) setState({ data: null, unavailable: null, error: normalizeCliError(err) }) },
     )
     return () => { live = false }
-  }, [row.sessionId])
+  }, [row.sessionId, row.device?.id])
 
   const why = state.data
   const byTurn = useMemo(() => {
@@ -769,6 +779,20 @@ export function SessionView({ row, filters, medianCost, onBack }: {
   )
 
   if (!why) {
+    if (state.unavailable) {
+      const devLabel = state.unavailable.deviceName || row.device?.name || state.unavailable.deviceId || 'remote device'
+      return (
+        <div className="sv">
+          {header}
+          <Panel title={devLabel}>
+            <p className="sv-note">
+              {state.unavailable.message || `${devLabel} is currently offline — live transcript diagnosis is unavailable, while full session metrics remain available below.`}
+            </p>
+          </Panel>
+          <div className="sv-details-body"><SessionDetails row={row} filters={filters} medianCost={medianCost} /></div>
+        </div>
+      )
+    }
     if (state.error) {
       const display = cliErrorDisplay(state.error)
       return (

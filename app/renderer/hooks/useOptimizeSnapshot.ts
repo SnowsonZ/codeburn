@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 
 import { codeburn, normalizeCliError } from '../lib/ipc'
-import type { CliError, DateRange, OptimizeSnapshot, Period } from '../lib/types'
+import { deviceAccountScopeKey } from '../lib/reportMemoKey'
+import type { CliError, DateRange, DeviceAccountScope, OptimizeSnapshot, Period } from '../lib/types'
 
 /** Force a recompute regardless of what is cached. */
 const FORCE = 0
@@ -14,6 +15,7 @@ export type OptimizeScope = {
   range?: DateRange | null
   configSource?: string | null
   scope?: string
+  deviceAccountScope?: DeviceAccountScope
 }
 
 /**
@@ -28,9 +30,10 @@ export type OptimizeScope = {
  * driven by a timer.
  */
 export function useOptimizeSnapshot(
-  { period, provider, range = null, configSource = null, scope = 'local' }: OptimizeScope,
-  { enabled = true, alwaysFresh = false, refreshToken = 0 }: { enabled?: boolean; alwaysFresh?: boolean; refreshToken?: number } = {},
+  { period, provider, range = null, configSource = null, scope = 'local', deviceAccountScope }: OptimizeScope,
+  { enabled = true, alwaysFresh = false, refreshToken = 0, preserveOnDisabled = false }: { enabled?: boolean; alwaysFresh?: boolean; refreshToken?: number; preserveOnDisabled?: boolean } = {},
 ): { data: OptimizeSnapshot | null; loading: boolean; error: CliError | null } {
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
   const [state, setState] = useState<OptimizeSnapshotState>({ data: null, loading: true, error: null })
   const lastToken = useRef<number | null>(null)
   // The local calendar day, read at RENDER time and used as an effect
@@ -51,9 +54,11 @@ export function useOptimizeSnapshot(
     lastToken.current = refreshToken
     const fetchSnapshot = codeburn.getOptimizeSnapshot
     if (!enabled || typeof fetchSnapshot !== 'function') {
+      if (!enabled && preserveOnDisabled) return
       // No bridge method (older preload) is not a loading state that never ends;
       // it is simply nothing to show, which is not an error either.
-      setState({ data: null, loading: enabled === false, error: null })
+      setState(current => current.data === null && current.loading === (enabled === false) && current.error === null
+        ? current : { data: null, loading: enabled === false, error: null })
       return
     }
     let cancelled = false
@@ -61,7 +66,9 @@ export function useOptimizeSnapshot(
     // Off the critical path: yield the frame so the headline paints first. The
     // main process additionally spawns this at background CLI priority.
     const handle = setTimeout(() => {
-      fetchSnapshot(period, provider, range ?? undefined, configSource, scope, forced ? FORCE : undefined)
+      (deviceAccountScope
+        ? fetchSnapshot(period, provider, range ?? undefined, configSource, scope, forced ? FORCE : undefined, deviceAccountScope)
+        : fetchSnapshot(period, provider, range ?? undefined, configSource, scope, forced ? FORCE : undefined))
         .then(value => { if (!cancelled) setState({ data: value, loading: false, error: null }) })
         // A failed scan must not look like one still running: the Optimize page
         // shows the error (a manual refresh re-runs it), Overview just omits
@@ -69,7 +76,7 @@ export function useOptimizeSnapshot(
         .catch(err => { if (!cancelled) setState({ data: null, loading: false, error: normalizeCliError(err) }) })
     }, 0)
     return () => { cancelled = true; clearTimeout(handle) }
-  }, [period, provider, range?.from, range?.to, configSource, scope, enabled, alwaysFresh, refreshToken, localDay])
+  }, [period, provider, range?.from, range?.to, configSource, scope, daKey, enabled, alwaysFresh, refreshToken, localDay, preserveOnDisabled])
 
   return state
 }

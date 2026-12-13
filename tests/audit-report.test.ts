@@ -74,6 +74,23 @@ function makeProject(calls: ParsedApiCall[]): ProjectSummary {
 }
 
 describe('aggregateAudit', () => {
+  it('accounts for Fast and one-hour cache writes once at the per-request tier', async () => {
+    const call = makeCall({ inputTokens: 1000, outputTokens: 200, reasoningTokens: 120, cacheCreationInputTokens: 1000,
+      cacheReadInputTokens: 280000, cachedInputTokens: 280000 }, 0.502, 'gpt-5.6-sol', 'codex')
+    call.speed = 'fast'
+    call.cacheCreationOneHourTokens = 500
+    const [row] = await aggregateAudit([makeProject([call])])
+    // $0.008 input + $0.006 output + $0.013 writes + $0.224 reads.
+    expect(row!.cost.input).toBeCloseTo(0.008, 10)
+    expect(row!.cost.output).toBeCloseTo(0.006, 10)
+    expect(row!.cost.cacheWrite).toBeCloseTo(0.013, 10)
+    expect(row!.cost.cacheRead).toBeCloseTo(0.224, 10)
+    expect(row!.cost.fastPremium).toBeCloseTo(0.251, 10)
+    expect(row!.cost.recomputedTotalUSD).toBeCloseTo(0.502, 10)
+    expect(row!.speedBreakdown?.fast).toMatchObject({ calls: 1, tokens: 282200, costUSD: 0.502 })
+    expect(row!.speedBreakdown?.fast?.premiumUSD).toBeCloseTo(0.251, 10)
+  })
+
   it('tiers the audit recompute per call, never on the bucket sum (#1076 review blocker)', async () => {
     // One 300k-prompt gpt-5.6 codex call (past the 272k tier) plus 200 small
     // calls whose SUM would blow far past the threshold. The per-call
@@ -167,5 +184,36 @@ describe('aggregateAudit', () => {
       makeCall({ inputTokens: 30 }, 0.3, 'model-a', 'codex'),
     ])])
     expect(rows).toHaveLength(3)
+  })
+})
+
+describe('reference rates and missing prices', () => {
+  it.each([
+    ['gemini-pro-orchestrator-neon', 3, 15, 0.15, 3],
+    ['gemini-flash-worker-agy', 1.5, 7.5, 0.075, 1.5],
+    ['qwen4-35b-a3b-uncensored', 0.06, 0.36, 0.003, 0.075],
+    ['qwen3.8-opencode', 0.5, 3, 0.1, 0.625],
+    ['MODEL_CLAUDE_4_5_SONNET', 3, 15, 0.3, 3.75],
+    ['MODEL_CLAUDE_4_5_SONNET_THINKING', 3, 15, 0.3, 3.75],
+  ] as const)('quotes %s from separate token buckets', (model, input, output, read, write) => {
+    expect(calculateCost(model, 1000, 2000, 3000, 4000, 0)).toBeCloseTo((input + output * 2 + write * 3 + read * 4) / 1000, 10)
+  })
+
+  it('counts estimated usage with no tariff but excludes included calls even in the same model row', async () => {
+    const { aggregateModels } = await import('../src/models-report.js')
+    const pending = ['copilot', 'kimicode'].map((provider, i) => ({
+      ...makeCall({ inputTokens: 30 }, 0, i ? 'k28-agent-preview' : 'unknown', provider),
+      costBasis: 'estimated' as const, isEstimated: true,
+    }))
+    const projects = [makeProject([...pending,
+      { ...pending[0]!, billing: 'subscription' },
+      { ...pending[1]!, costBasis: 'recorded' },
+      { ...pending[0]!, model: 'gpt-5.4' },
+      { ...pending[0]!, model: '<synthetic>' },
+    ])]
+    const audit = await aggregateAudit(projects)
+    const rows = await aggregateModels(projects, { unpricedOnly: true, minCost: 0 })
+    expect(audit.reduce((s, r) => s + (r.speedBreakdown?.standard?.unpricedCalls ?? 0), 0)).toEqual(2)
+    expect(rows.map(r => [r.provider, r.calls]).sort()).toEqual([['copilot', 1], ['kimicode', 1]])
   })
 })

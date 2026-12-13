@@ -349,6 +349,14 @@ body { overflow: hidden; background: var(--bg); color: var(--ink); }
 .pop-menu .pop-item { width: 100%; min-width: 0; border: 0; background: transparent; font: inherit; font-size: var(--fs-body); text-align: left; }
 .pop-item-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pop-item-note { flex: 0 0 auto; margin-left: auto; padding-left: 8px; color: var(--mut2); font-size: var(--fs-label); }
+.pop-check { display: inline-flex; width: 12px; flex: 0 0 12px; justify-content: center; color: var(--accent-text); font-size: var(--fs-label); font-weight: 700; }
+.pop-group + .pop-group { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line2); }
+.pop-group-label { padding: 4px 10px 2px; color: var(--mut2); font-size: var(--fs-eyebrow); font-weight: var(--fw-subhead); letter-spacing: .05em; text-transform: uppercase; }
+.device-badge, .account-badge { display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid var(--line); border-radius: 999px; background: var(--fill); color: var(--mut); font-family: var(--sans); font-size: var(--fs-micro); font-weight: 500; line-height: 1.4; white-space: nowrap; }
+.device-badge { color: var(--ink); }
+.ov-combined-row-btn { width: 100%; border: 0; border-radius: 6px; padding: 3px 6px; background: transparent; font: inherit; cursor: pointer; text-align: left; }
+.ov-combined-row-btn:hover, .ov-combined-row-btn:focus-visible { background: var(--hover); }
+.ov-combined-row-btn.active { background: color-mix(in srgb, var(--accent) 14%, var(--fill)); color: var(--accent-text); }
 .pop-menu .pop-item:hover:not(:disabled), .pop-menu .pop-item:focus-visible { background: var(--hover); }
 .pop-menu .pop-item:disabled { opacity: .45; cursor: default; }
 .pop-search { box-sizing: border-box; width: 100%; margin: 0 0 4px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--ink); font: inherit; font-size: var(--fs-body); }
@@ -1968,3 +1976,86 @@ button.pcmp-row-on { background: rgba(128, 128, 128, 0.18); }
   .sv-fd { grid-template-columns: minmax(0, 1fr) auto; row-gap: var(--sp-2); }
   .sv-fd .sv-jump { grid-column: 2; }
 }
+
+/* Fast premium is part of the displayed cost. */
+.fast-summary { container-type: inline-size; margin: 0; }
+.fast-summary .ov-card-inner {
+  display: grid;
+  grid-template-columns: 1.05fr repeat(4, minmax(0, 1fr));
+  align-items: center;
+  gap: 8px 16px;
+  padding: 14px 20px;
+}
+.fast-summary .ov-card-inner > div { display: grid; gap: 2px; min-width: 0; }
+.fast-summary .ov-card-inner > div + div { border-left: 1px solid var(--line); padding-left: 16px; }
+.fast-summary .ov-card-inner > .fast-label { display: flex; gap: 8px; align-items: center; color: var(--accent-text); }
+.fast-label .icon { width: 18px; height: 18px; flex: none; }
+.fast-summary strong { font-size: 16px; font-weight: 650; color: var(--ink); font-variant-numeric: tabular-nums; }
+.fast-summary .fast-label strong { color: inherit; font-size: var(--fs-body); }
+.fast-summary span, .fast-summary small, .fast-summary p { color: var(--mut); font-size: var(--fs-meta); }
+.fast-summary p { grid-column: 1 / -1; margin: 0; }
+.price-pending { color: var(--accent-text); font-size: var(--fs-meta); font-weight: 600; white-space: nowrap; }
+.ov-hero-num .price-pending { font-size: var(--fs-kpi); }
+@container (max-width: 750px) {
+  .fast-summary .ov-card-inner { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fast-summary .fast-label { grid-column: 1 / -1; }
+  .fast-summary .ov-card-inner > div:nth-child(even) { border-left: 0; padding-left: 0; }
+}
+
+.session-label-line, .speed-subline, .speed-toggle { display: flex; gap: 6px; align-items: center; }
+.speed-badge {
+  flex: none; font-size: var(--fs-label); font-weight: 600; line-height: 1.5;
+  border-radius: 5px; padding: 0 5px; color: var(--accent-text); background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.session-charge, .provider-cost, .session-cost-split strong { white-space: normal; }
+.session-list .price-pending { display: block; white-space: normal; font-size: var(--fs-label); letter-spacing: 0; text-transform: none; }
+.speed-subline { flex-wrap: wrap; margin-top: 2px; color: var(--mut); font-size: var(--fs-label); font-weight: var(--fw-body); }
+.speed-toggle {
+  display: inline-flex; gap: 2px; padding: 2px 4px; border: 0; border-radius: 4px;
+  background: transparent; color: var(--accent-text); font: inherit; font-size: var(--fs-label); cursor: pointer;
+}
+.speed-toggle:hover, .speed-toggle[aria-expanded="true"] { background: var(--hover); }
+.speed-toggle .icon { width: 12px; height: 12px; }
+.speed-toggle[aria-expanded="true"] .icon { transform: rotate(180deg); }
+.mode-detail > td:first-child {
+  padding: var(--sp-3) var(--sp-4); background: var(--bg); text-align: left; white-space: normal; font-weight: var(--fw-body);
+}
+td .price-pending { display: block; }
+.speed-comparison, .cost-breakdown { color: var(--ink); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
+.speed-comparison { display: grid; gap: 4px; min-width: 0; overflow-x: auto; }
+.speed-line { display: grid; grid-template-columns: 1fr .75fr .95fr 1.25fr 1.3fr; gap: 8px; align-items: baseline; text-align: right; padding-block: 4px; }
+.speed-line > :first-child { text-align: left; }
+.speed-line:not(.speed-head) { border-top: 1px solid var(--line2); }
+.speed-line:not(.speed-head) > span { white-space: nowrap; }
+.speed-line .price-pending { display: block; white-space: normal; }
+.speed-head, .speed-comparison small, .cost-breakdown span, .cost-breakdown p { color: var(--mut); font-size: var(--fs-label); }
+.speed-comparison small { white-space: normal; line-height: 1.5; }
+.cost-breakdown { display: grid; grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); gap: 10px; padding-bottom: 12px; }
+.cost-breakdown div { display: grid; align-content: end; gap: 4px; }
+.cost-breakdown p { grid-column: 1 / -1; margin: 0; }
+.cost-breakdown strong { font-size: var(--fs-body); font-weight: 600; }
+.cost-breakdown div:last-of-type strong { color: var(--accent-text); }
+
+/* The outer overview grid owns the vertical spacing between cards. */
+.account-panel .ov-panel-body { padding: var(--sp-3) var(--sp-4); overflow-x: auto; }
+.account-ledger { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
+.account-ledger th, .account-ledger td { padding: 8px; text-align: right; }
+.account-ledger th:first-child, .account-ledger td:first-child { width: 42%; text-align: left; overflow-wrap: anywhere; }
+.account-ledger tbody + tbody tr:first-child { border-top: 1px solid var(--line2); }
+.account-toggle, .account-child td > span { display: flex; gap: var(--sp-2); align-items: center; }
+.account-toggle { width: 100%; background: none; border: 0; padding: 0; font: inherit; cursor: pointer; color: var(--ink); text-align: left; }
+.account-toggle .icon { width: 14px; height: 14px; flex: none; color: var(--mut); }
+.account-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.account-toggle strong { font-weight: var(--fw-subhead); }
+.account-toggle:hover strong { color: var(--accent-text); }
+.account-toggle small { color: var(--mut); font-size: var(--fs-label); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-child { background: var(--hover); }
+.account-child td:first-child { padding-left: 30px; font-size: var(--fs-meta); font-weight: var(--fw-body); }
+.session-accounts { overflow-x: auto; }
+.session-accounts .account-ledger { min-width: 345px; }
+.session-accounts .account-ledger th, .session-accounts .account-ledger td { padding: 6px 3px; font-size: var(--fs-label); }
+.session-accounts .account-ledger :is(th,td):first-child { width: 36%; }
+.session-accounts .account-ledger caption { text-align: left; padding-bottom: 6px; font-weight: var(--fw-subhead); }
+.account-client td, .account-client td:first-child { color: var(--mut); font-size: var(--fs-label); padding-block: 5px; }
+.account-client td:first-child { padding-inline-start: 52px; }
+.account-carried { display: block; color: var(--mut); font-size: var(--fs-label); white-space: normal; line-height: 1.35; }

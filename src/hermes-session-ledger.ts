@@ -551,11 +551,13 @@ export async function seedHermesCursorsFromProviderSection(section: ProviderSect
         if (getHermesCursor(next, parsed.profile, parsed.sessionId)) continue
         const tokens = cachedCallToSnapshotTokens(call)
         const costUSD = call.costUSD ?? 0
-        const costBasis: HermesCostBasis = call.billing === 'subscription'
+        const costBasis: HermesCostBasis = call.hermesCostBasis ?? (call.billing === 'subscription'
           ? 'included'
           : call.billing === 'metered'
             ? 'actual'
-            : call.isEstimated ? 'calculated' : 'actual'
+            // Legacy estimated flags cover both native estimates and token
+            // pricing; without the ledger, keep the conservative marker.
+            : call.isEstimated ? 'estimated' : 'actual')
         const cursor: HermesSessionCursor = {
           profile: parsed.profile,
           sessionId: parsed.sessionId,

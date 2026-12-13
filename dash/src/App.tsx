@@ -121,7 +121,7 @@ function DeviceView({ payload, isRemote, unit }: { payload?: Payload; isRemote: 
               {c ? `${fmtNum(c.calls)} calls · ${formatSessionCount(c.sessions, c.sessionCountBasis)}` : ' '}
             </div>
             <div className="mt-1 font-display text-4xl tracking-tight tabular-nums text-primary">
-              {c ? (unit === 'tokens' ? fmtTokens(c.inputTokens + c.outputTokens) : usd(c.cost)) : <Skeleton className="h-10 w-36" />}
+              {c ? (unit === 'tokens' ? c.tokenDataComplete === false ? '—' : fmtTokens(c.inputTokens + c.outputTokens + cacheRead + cacheWrite) : usd(c.cost)) : <Skeleton className="h-10 w-36" />}
             </div>
           </div>
         </div>
@@ -138,14 +138,14 @@ function DeviceView({ payload, isRemote, unit }: { payload?: Payload; isRemote: 
             <MetricCard label="Cost" value={usd(c.cost)} accent />
             <MetricCard
               label="Tokens"
-              value={fmtTokens(c.inputTokens + c.outputTokens)}
+              value={c.tokenDataComplete === false ? '—' : fmtTokens(c.inputTokens + c.outputTokens + cacheRead + cacheWrite)}
               sub={`in ${fmtTokens(c.inputTokens)} / out ${fmtTokens(c.outputTokens)}`}
             />
             <MetricCard label="Calls" value={fmtNum(c.calls)} />
             <MetricCard label="Sessions" value={formatSessionCount(c.sessions, c.sessionCountBasis)} />
             <MetricCard label="Cache hit" value={`${(c.cacheHitPercent || 0).toFixed(1)}%`} />
-            <MetricCard label="Cache write" value={fmtTokens(cacheWrite)} />
-            <MetricCard label="Cache read" value={fmtTokens(cacheRead)} />
+            <MetricCard label="Cache write" value={c.cacheWriteAvailable === false ? '—' : fmtTokens(cacheWrite)} />
+            <MetricCard label="Cache read" value={c.cacheReadAvailable === false ? '—' : fmtTokens(cacheRead)} />
             <MetricCard label="One-shot" value={c.oneShotRate == null ? '—' : `${Math.round(c.oneShotRate * 100)}%`} />
           </>
         ) : (
@@ -321,7 +321,8 @@ function CombinedView({ devices, unit }: { devices: DeviceUsage[]; unit: Unit })
       name: d.name,
       local: d.local,
       cost: n(c?.cost),
-      tokens: n(c?.inputTokens) + n(c?.outputTokens),
+      tokens: n(c?.inputTokens) + n(c?.outputTokens) + n(c?.cacheReadTokens) + n(c?.cacheWriteTokens),
+      tokenDataComplete: !!c && c.tokenDataComplete !== false,
       calls: n(c?.calls),
       sessions: n(c?.sessions),
       error: d.error,
@@ -332,6 +333,9 @@ function CombinedView({ devices, unit }: { devices: DeviceUsage[]; unit: Unit })
     { cost: 0, tokens: 0, calls: 0, sessions: 0 },
   )
   const reachable = devices.filter((d) => d.payload).length
+  const tokenDataComplete = rows.every(r => r.tokenDataComplete)
+  const cacheReadAvailable = devices.every(d => d.payload?.current.cacheReadAvailable !== false && !!d.payload)
+  const cacheWriteAvailable = devices.every(d => d.payload?.current.cacheWriteAvailable !== false && !!d.payload)
 
   const providers = new Map<string, number>()
   const models = new Map<string, number>()
@@ -375,7 +379,7 @@ function CombinedView({ devices, unit }: { devices: DeviceUsage[]; unit: Unit })
           <div>
             <div className="text-xs text-tertiary-foreground">{`${reachable} device${reachable === 1 ? '' : 's'} · ${fmtNum(total.calls)} calls`}</div>
             <div className="mt-1 font-display text-4xl tracking-tight tabular-nums text-primary">
-              {unit === 'tokens' ? fmtTokens(total.tokens) : usd(total.cost)}
+              {unit === 'tokens' ? tokenDataComplete ? fmtTokens(total.tokens) : '—' : usd(total.cost)}
             </div>
           </div>
         </div>
@@ -386,11 +390,11 @@ function CombinedView({ devices, unit }: { devices: DeviceUsage[]; unit: Unit })
 
       <div className="mb-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
         <MetricCard label="Total cost" value={usd(total.cost)} accent />
-        <MetricCard label="Tokens" value={fmtTokens(total.tokens)} sub={`in ${fmtTokens(inTok)} / out ${fmtTokens(outTok)}`} />
+        <MetricCard label="Tokens" value={tokenDataComplete ? fmtTokens(total.tokens) : '—'} sub={`in ${fmtTokens(inTok)} / out ${fmtTokens(outTok)}`} />
         <MetricCard label="Calls" value={fmtNum(total.calls)} />
         <MetricCard label="Sessions" value={fmtNum(total.sessions)} />
-        <MetricCard label="Cache write" value={fmtTokens(cacheWrite)} />
-        <MetricCard label="Cache read" value={fmtTokens(cacheRead)} />
+        <MetricCard label="Cache write" value={cacheWriteAvailable ? fmtTokens(cacheWrite) : '—'} />
+        <MetricCard label="Cache read" value={cacheReadAvailable ? fmtTokens(cacheRead) : '—'} />
         <MetricCard label="Devices" value={String(reachable)} />
       </div>
 
@@ -406,7 +410,7 @@ function CombinedView({ devices, unit }: { devices: DeviceUsage[]; unit: Unit })
           rows={rows.map((r) => ({
             device: r.name + (r.local ? ' · this Mac' : ''),
             cost: r.error ? <span className="text-tertiary-foreground">unreachable</span> : usd(r.cost),
-            tokens: r.error ? '—' : fmtTokens(r.tokens),
+            tokens: r.error || !r.tokenDataComplete ? '—' : fmtTokens(r.tokens),
             calls: r.error ? '—' : fmtNum(r.calls),
             sessions: r.error ? '—' : fmtNum(r.sessions),
           }))}

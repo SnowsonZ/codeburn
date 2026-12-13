@@ -114,17 +114,54 @@ describe('session contribution segments', () => {
 
   it('retains per-model counts independently of price and supplementary accounting', () => {
     const session = sessionWith([turn({ timestamp: DAY1, assistantCalls: [
-      call({ timestamp: DAY1, model: 'claude-opus-4-6', costUSD: 9, usage: usage(100, 0) }),
+      call({ timestamp: DAY1, model: 'claude-opus-4-6', speed: 'fast', costBasis: 'recorded', costUSD: 9, usage: usage(100, 0) }),
       call({ timestamp: DAY1, model: 'claude-sonnet-4-5', costUSD: 1, usage: usage(900, 0) }),
       call({ timestamp: DAY1, model: 'claude-opus-4-6', costUSD: 2, usage: usage(50, 0), supplementaryAccounting: true }),
       call({ timestamp: DAY1, model: 'free-model', costUSD: 0, usage: usage(75, 0) }),
     ] })])
     const segment = buildSessionContributions(session).segments[0]!
-    expect(segment.modelUsage!['Opus 4.6']).toEqual({ calls: 1, inputTokens: 150, outputTokens: 0 })
-    expect(segment.modelUsage!['Sonnet 4.5']).toEqual({ calls: 1, inputTokens: 900, outputTokens: 0 })
+    expect(segment.modelUsage!['Opus 4.6']).toEqual({ calls: 1, inputTokens: 150, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+      speedBreakdown: {
+        fast: { calls: 1, costUSD: 9, tokens: 100, premiumUSD: null },
+        standard: { calls: 0, costUSD: 2, tokens: 50 },
+      },
+    })
+    expect(segment.modelUsage!['Sonnet 4.5']).toEqual({ calls: 1, inputTokens: 900, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+      speedBreakdown: { standard: { calls: 1, costUSD: 1, tokens: 900 } },
+    })
     expect(Object.values(segment.modelUsage!).reduce((sum, value) => sum + value.calls, 0)).toBe(3)
     expect(Object.values(segment.modelUsage!).reduce((sum, value) => sum + value.inputTokens, 0)).toBe(1125)
     expect(segment.models['Opus 4.6']).toBe(11)
+  })
+
+  it('keeps a supplementary call carrying only cache-read tokens', () => {
+    const cacheOnly = { ...usage(0, 0), cacheReadInputTokens: 500 }
+    const session = sessionWith([turn({ timestamp: DAY1, assistantCalls: [
+      call({ timestamp: DAY1, provider: 'hermes', costUSD: 0, supplementaryAccounting: true, usage: cacheOnly }),
+    ] })])
+    const segments = buildSessionContributions(session).segments
+    expect(segments).toHaveLength(1)
+    expect(segments[0]!.calls).toBe(0)
+    expect(segments[0]!.cacheReadTokens).toBe(500)
+    expect(Object.values(segments[0]!.modelUsage!)[0]!.cacheReadTokens).toBe(500)
+  })
+
+  it('attributes cache tokens by actual call and omits unknown cache evidence', () => {
+    const one = { ...usage(10, 2), cacheReadInputTokens: 20, cacheCreationInputTokens: 3 }
+    const two = { ...usage(7, 1), cacheReadInputTokens: 9, cacheCreationInputTokens: 4 }
+    const session = sessionWith([turn({ timestamp: DAY1, assistantCalls: [
+      call({ timestamp: DAY1, model: 'claude-opus-4-6', costUSD: 1, usage: one }),
+      call({ timestamp: DAY1, model: 'claude-sonnet-4-5', costUSD: 1, usage: two }),
+    ] })])
+    const segment = buildSessionContributions(session).segments[0]!
+    expect([segment.cacheReadTokens, segment.cacheWriteTokens]).toEqual([29, 7])
+    expect([segment.modelUsage!['Opus 4.6']!.cacheReadTokens, segment.modelUsage!['Opus 4.6']!.cacheWriteTokens]).toEqual([20, 3])
+    expect([segment.modelUsage!['Sonnet 4.5']!.cacheReadTokens, segment.modelUsage!['Sonnet 4.5']!.cacheWriteTokens]).toEqual([9, 4])
+    delete (two as Partial<TokenUsage>).cacheReadInputTokens
+    const unknown = buildSessionContributions(session).segments[0]!
+    expect(unknown.cacheReadTokens).toBeUndefined()
+    expect(unknown.modelUsage!['Sonnet 4.5']!.cacheReadTokens).toBeUndefined()
+    expect(unknown.modelUsage!['Opus 4.6']!.cacheReadTokens).toBe(20)
   })
 
   it('partition a session across days: sum(segments.cost) == session cost', () => {
@@ -285,6 +322,14 @@ describe('withContributions', () => {
     expect(result.map(r => [r.provider, r.cost, r.contributions!.segments[0]!.cost])).toEqual([
       ['codex', 9, 9], ['claude', 2, 2],
     ])
+  })
+
+  it('attaches same-id contributions to their own devices', () => {
+    const first = sessionWith([turn({ timestamp: DAY1, assistantCalls: [call({ timestamp: DAY1, costUSD: 2 })] })], { device: { id: 'one', name: 'One' } })
+    const second = sessionWith([turn({ timestamp: DAY1, assistantCalls: [call({ timestamp: DAY1, costUSD: 9 })] })], { device: { id: 'two', name: 'Two' } })
+    const projects = [{ ...projectOf(first), sessions: [first, second] }]
+    const result = withContributions(aggregateSessions(projects).reverse(), projects)
+    expect(result.map(row => [row.device?.id, row.contributions?.segments[0]?.cost])).toEqual([['two', 9], ['one', 2]])
   })
 
   it('leaves ambiguous same-provider identities unannotated instead of overwriting', () => {

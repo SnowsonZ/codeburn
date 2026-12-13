@@ -231,6 +231,7 @@ function resolveProjects(projects: ProjectSummary[]): WorkUnitResolution {
   return resolveWorkUnits(projects.flatMap(project => project.sessions.map(session => ({
     sessionId: session.sessionId,
     provider: inferSessionProvider(session),
+    device: session.device,
     ...(session.lineage ? { lineage: session.lineage } : {}),
   }))))
 }
@@ -307,6 +308,42 @@ describe('sessions --by-work-unit presentation', () => {
 })
 
 describe('default sessions list folds subagents under their parent', () => {
+  it('keeps an orphan on another device separate in ranked, CLI and contribution views', () => {
+    const projects = familyFixture()
+    const root = projects[0]!.sessions.find(session => session.sessionId === 'root')!
+    const child = projects[0]!.sessions.find(session => session.sessionId === 'child-1')!
+    root.device = { id: 'a', name: 'A' }
+    child.device = { id: 'b', name: 'B' }
+    projects[0]!.sessions = [root, child]
+    const rows = aggregateSessions(projects)
+    const resolution = resolveProjects(projects)
+    const grouped = foldSubagentRows(rows, resolution)
+    const ranked = foldedSessionRows(projects)
+    const contributions = foldContributionRows(withContributions(rows, projects), resolution)
+    for (const result of [grouped, ranked, contributions]) {
+      expect(result).toHaveLength(2)
+      expect(result.find(row => row.sessionId === 'root')).toMatchObject({ cost: 1, inputTokens: 100 })
+      expect(result.find(row => row.sessionId === 'child-1')).toMatchObject({ cost: 0.25, inputTokens: 100 })
+      expect(result.every(row => !row.subagents?.length)).toBe(true)
+    }
+    expect(renderWorkUnitTable(rows, resolution, { terminalWidth: 200 })).toContain('0 work units')
+    expect(contributions.find(row => row.sessionId === 'root')!.contributions!.segments[0]!.cost).toBe(1)
+    expect(contributions.find(row => row.sessionId === 'child-1')!.contributions!.segments[0]!.cost).toBe(0.25)
+  })
+
+  it('folds same-id families independently on each device', () => {
+    const projects = familyFixture()
+    const root = projects[0]!.sessions.find(session => session.sessionId === 'root')!
+    const child = projects[0]!.sessions.find(session => session.sessionId === 'child-1')!
+    projects[0]!.sessions = [
+      { ...root, device: { id: 'a', name: 'A' } }, { ...child, device: { id: 'a', name: 'A' } },
+      { ...root, device: { id: 'b', name: 'B' }, totalCostUSD: 4 }, { ...child, device: { id: 'b', name: 'B' }, totalCostUSD: 2 },
+    ]
+    const grouped = foldedSessionRows(projects)
+    expect(grouped).toHaveLength(2)
+    expect(grouped.find(row => row.device?.id === 'a')).toMatchObject({ cost: 1.25, inputTokens: 200, subagents: [expect.objectContaining({ device: { id: 'a', name: 'A' } })] })
+    expect(grouped.find(row => row.device?.id === 'b')).toMatchObject({ cost: 6, inputTokens: 200, subagents: [expect.objectContaining({ device: { id: 'b', name: 'B' } })] })
+  })
   it('returns one row per parent with its subagents summed in and listed', () => {
     const projects = familyFixture()
     const rows = aggregateSessions(projects)

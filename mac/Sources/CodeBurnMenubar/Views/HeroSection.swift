@@ -138,6 +138,18 @@ struct HeroSection: View {
 
     private var caption: String {
         let label = store.payload.current.label.isEmpty ? store.selectedPeriod.rawValue : store.payload.current.label
+        var filterParts: [String] = []
+        if let deviceId = store.selectedDeviceId {
+            let name = store.availableDevices.first(where: { $0.id == deviceId })?.name ?? deviceId
+            filterParts.append(name)
+        }
+        if let accountId = store.selectedAccountId {
+            let name = store.availableAccounts.first(where: { $0.id == accountId })?.label ?? accountId
+            filterParts.append(name)
+        }
+        if !filterParts.isEmpty {
+            return "\(filterParts.joined(separator: " · ")) · \(label)"
+        }
         if combinedUsage != nil {
             return L("Combined · %@", label)
         }
@@ -197,7 +209,7 @@ struct HeroTotals: Equatable {
                 sessions: combined.sessions,
                 inputTokens: combined.inputTokens,
                 outputTokens: combined.outputTokens,
-                totalTokens: combined.inputTokens + combined.outputTokens
+                totalTokens: combined.totalTokens
             )
             return
         }
@@ -209,7 +221,7 @@ struct HeroTotals: Equatable {
             sessions: current.sessions,
             inputTokens: current.inputTokens,
             outputTokens: current.outputTokens,
-            totalTokens: current.inputTokens + current.outputTokens,
+            totalTokens: current.totalTokens,
             sessionCountBasis: current.sessionCountBasis
         )
     }

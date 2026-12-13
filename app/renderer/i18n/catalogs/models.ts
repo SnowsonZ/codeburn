@@ -6,6 +6,7 @@ export const models: SectionCatalog = {
     'models.lens.byTask': 'By task',
     'models.lens.audit': 'Audit',
     'models.compareButton': 'Compare…',
+    'models.overviewPreview': 'Overview snapshot · model report not yet available',
 
     'models.empty.noUsage': 'No model usage in this range yet.',
     'models.empty.noAudit': 'No model usage to audit in this range yet.',
@@ -48,6 +49,7 @@ export const models: SectionCatalog = {
     'models.lens.byTask': 'Par tâche',
     'models.lens.audit': 'Audit',
     'models.compareButton': 'Comparer…',
+    'models.overviewPreview': 'Instantané de vue d’ensemble · rapport de modèles en attente',
 
     'models.empty.noUsage': 'Aucune utilisation de modèle sur cette période.',
     'models.empty.noAudit': "Aucune utilisation de modèle à auditer sur cette période.",
@@ -90,6 +92,7 @@ export const models: SectionCatalog = {
     'models.lens.byTask': 'タスク別',
     'models.lens.audit': '監査',
     'models.compareButton': '比較…',
+    'models.overviewPreview': '概要のスナップショット · モデルレポートを待機中',
 
     'models.empty.noUsage': 'この期間のモデル利用はまだありません。',
     'models.empty.noAudit': 'この期間には監査対象のモデル利用がありません。',
@@ -132,6 +135,7 @@ export const models: SectionCatalog = {
     'models.lens.byTask': '작업별',
     'models.lens.audit': '감사',
     'models.compareButton': '비교…',
+    'models.overviewPreview': '개요 스냅샷 · 모델 보고서 대기 중',
 
     'models.empty.noUsage': '이 기간에 모델 사용 내역이 없습니다.',
     'models.empty.noAudit': '이 기간에 감사할 모델 사용 내역이 없습니다.',
@@ -174,6 +178,7 @@ export const models: SectionCatalog = {
     'models.lens.byTask': '按任务',
     'models.lens.audit': '审计',
     'models.compareButton': '对比…',
+    'models.overviewPreview': '总览快照 · 模型报表尚未就绪',
 
     'models.empty.noUsage': '此期间尚无模型使用记录。',
     'models.empty.noAudit': '此期间没有可审计的模型使用记录。',
@@ -216,6 +221,7 @@ export const models: SectionCatalog = {
     'models.lens.byTask': '依任務',
     'models.lens.audit': '稽核',
     'models.compareButton': '比較…',
+    'models.overviewPreview': '總覽快照 · 模型報表尚未就緒',
 
     'models.empty.noUsage': '此期間尚無模型使用記錄。',
     'models.empty.noAudit': '此期間沒有可稽核的模型使用記錄。',

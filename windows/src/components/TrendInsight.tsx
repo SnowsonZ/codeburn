@@ -44,7 +44,7 @@ function buildBars(days: DailyEntry[], dayCount: number): TrendBar[] {
     bars.push({
       date: key,
       cost: entry?.cost ?? 0,
-      tokens: (entry?.inputTokens ?? 0) + (entry?.outputTokens ?? 0),
+      tokens: (entry?.inputTokens ?? 0) + (entry?.outputTokens ?? 0) + (entry?.cacheReadTokens ?? 0) + (entry?.cacheWriteTokens ?? 0),
       isToday: key === tk,
       topModels: entry?.topModels ?? [],
     })
@@ -72,6 +72,7 @@ type Props = {
 
 export function TrendInsight({ days, currency, dayCount }: Props) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null)
+  const missingTokens = days.slice(-dayCount).some(day => [day.inputTokens, day.outputTokens, day.cacheReadTokens, day.cacheWriteTokens].some(value => !Number.isFinite(value)))
   const bars = buildBars(days, dayCount)
   const totalTokens = bars.reduce((s, b) => s + b.tokens, 0)
   const useTokens = totalTokens > 0
@@ -83,6 +84,7 @@ export function TrendInsight({ days, currency, dayCount }: Props) {
   const yd = formatDateKey(addDays(startOfDay(new Date()), -1))
   const yesterday = bars.find(b => b.date === yd)
   const delta = computeDelta(bars, days, dayCount)
+  if (missingTokens) return <section className="trend">Token data unavailable</section>
   // Past 45 bars the 4px gap eats more of the chart than the bars keep, as on the mac.
   const barGap = dayCount > 45 ? 2 : 4
 
@@ -149,7 +151,7 @@ export function TrendInsight({ days, currency, dayCount }: Props) {
               <div key={m.name} className="bar-tooltip-model">
                 <span className="bar-tooltip-dot" />
                 <span className="bar-tooltip-name">{m.name}</span>
-                <span className="bar-tooltip-tokens">{formatTokens(m.inputTokens + m.outputTokens)} tok</span>
+                <span className="bar-tooltip-tokens">{m.cacheReadTokens == null || m.cacheWriteTokens == null ? '—' : `${formatTokens(m.inputTokens + m.outputTokens + m.cacheReadTokens + m.cacheWriteTokens)} tok`}</span>
                 <span className="bar-tooltip-split">({formatTokens(m.inputTokens)}/{formatTokens(m.outputTokens)})</span>
               </div>
             ))}

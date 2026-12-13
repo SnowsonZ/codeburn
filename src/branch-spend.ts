@@ -394,8 +394,14 @@ export function buildBranchSpendReport(projects: ProjectSummary[], range: DateRa
 /// CLI/IPC entry: parse the filtered population (range, provider, project
 /// patterns — the same flags and semantics as `spend --format flow-json`) and
 /// build the by-branch report over it.
-export async function computeBranchSpend(range: DateRange, provider: string, projectFilter?: string[], excludeFilter?: string[]): Promise<BranchSpendReport> {
-  const parsed = await parseAllSessions(range, provider)
+export async function computeBranchSpend(
+  range: DateRange,
+  provider: string,
+  projectFilter?: string[],
+  excludeFilter?: string[],
+  opts?: { devices?: string[]; accounts?: string[] },
+): Promise<BranchSpendReport> {
+  const parsed = await parseAllSessions(range, provider, opts?.devices || opts?.accounts ? { devices: opts.devices, accounts: opts.accounts } : undefined)
   await reportUnmatchedProjectPatterns(parsed, projectFilter, excludeFilter, () => cachedProjectIdentitiesForRange(range))
   const projects = filterProjectsByName(parsed, projectFilter, excludeFilter)
   return buildBranchSpendReport(projects, range)

@@ -123,6 +123,7 @@ type ReadSessionLinesOptions = {
   largeLineAsBuffer?: boolean
   largeLineThresholdBytes?: number
   startByteOffset?: number
+  verifyLineBoundary?: boolean
   // unterminatedLineEnd is set to the end of a last line that has no newline
   // yet, just before it is yielded.
   byteOffsetTracker?: { lastCompleteLineOffset: number; unterminatedLineEnd?: number }
@@ -160,10 +161,11 @@ export async function* readSessionLines(
     return
   }
 
-  const stream = createTextReadStream(
-    filePath,
-    options.startByteOffset !== undefined ? { start: options.startByteOffset } : undefined,
-  )
+  // A replacement file can reuse an inode. Check the previous newline in
+  // the same read so a resume inside a rewritten line cannot skip its data.
+  const offset = options.startByteOffset ?? 0
+  const start = options.verifyLineBoundary && offset > 0 ? offset - 1 : offset
+  const stream = createTextReadStream(filePath, start ? { start } : undefined)
   const SKIP_HEAD = 2048
   const largeLineThreshold = options.largeLineThresholdBytes ?? LARGE_STREAM_LINE_BYTES
   const formatLine = (buf: Buffer, lineLen: number, head?: string): SessionLine => {
@@ -174,13 +176,17 @@ export async function* readSessionLines(
   let len = 0
   let skipping = false
   let headChecked = false
-  let chunkBase = options.startByteOffset ?? 0
+  let chunkBase = start
   const tracker = options.byteOffsetTracker
 
   try {
     for await (const raw of stream) {
       const chunk = raw as Buffer
       let pos = 0
+      if (chunkBase < offset) {
+        if (chunk[0] !== 0x0a) return
+        pos = 1
+      }
 
       while (pos < chunk.length) {
         const nl = chunk.indexOf(0x0a, pos)

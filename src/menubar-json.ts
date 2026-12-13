@@ -1,3 +1,4 @@
+import type { SpeedBreakdown } from './speed-usage.js'
 /// `matchedByFolderName`: a deleted folder joined to this repository by its name
 /// alone (see folderNameOriginKey), not by git data.
 export type ProjectCheckout = { id: string; cost: number; matchedByFolderName?: boolean }
@@ -62,7 +63,7 @@ export type PeriodData = {
   /// clones and worktrees folded into a repository row, when there are several.
   projects?: Array<{ id?: string; name: string; path?: string; calls?: number; temporary?: boolean; checkouts?: ProjectCheckout[]; checkoutCount?: number; cost: number; savingsUSD: number; sessions: number; sessionCountBasis?: SessionCountBasis; sessionDetails?: Array<{ cost: number; savingsUSD: number; calls: number; inputTokens: number; outputTokens: number; date: string; models: Array<{ name: string; cost: number; savingsUSD: number }>; sessionId?: string; provider?: string }> }>
   modelEfficiency?: Array<{ name: string; costPerEdit: number | null; oneShotRate: number | null }>
-  topSessions?: Array<{ project: string; cost: number; savingsUSD: number; calls: number; date: string; sessionId?: string; provider?: string; projectKey?: string }>
+  topSessions?: Array<{ project: string; cost: number; savingsUSD: number; calls: number; date: string; sessionId?: string; provider?: string; projectKey?: string; device?: DeviceRef; account?: AccountRef }>
   /// Workflow-intelligence rollups (issue: workflow intelligence). Optional so
   /// the day-aggregator PeriodData path (which has no per-turn data) can omit
   /// them; the fresh-parse payload path always sets them.
@@ -154,6 +155,7 @@ import type { CursorSyncStatus } from './cursor-sync.js'
 import { buildTelemetrySnapshot, type TelemetrySnapshot, type TelemetrySnapshotInput } from './telemetry-snapshot.js'
 import type { SessionCountBasis } from './session-count-label.js'
 import type { IdentitySplitRow } from './claude-identity.js'
+import type { AccountRef, DeviceRef } from './types.js'
 
 const TOP_ACTIVITIES_LIMIT = 20
 const TOP_FINDINGS_LIMIT = 10
@@ -171,6 +173,8 @@ export type DailyModelBreakdown = {
   calls: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
   /// Raw provider/model ids that collapsed into this display name (e.g.
   /// `minimax/MiniMax-M3` and `MiniMaxAI/MiniMax-M3` both showing as "MiniMax
   /// M3"). Present only when more than one raw id folded in, so a cached vs
@@ -297,6 +301,13 @@ export type MenubarPayload = {
   /// a converged one. Distinct from `stale`: a first paint is fresh but
   /// partial, a stale payload is complete but old.
   hydration?: HydrationState
+  /** Ephemeral, opt-in desktop report seeds; never part of synced snapshots. */
+  desktopModels?: unknown[]
+  desktopSessions?: unknown[]
+  desktopSessionsAsOf?: string
+  desktopTodaySessions?: unknown[]
+  desktopTodaySessionsAsOf?: string
+  desktopSpendFlow?: import('./spend-flow.js').SpendFlow
   /// Add-only plugin socket sections (teams issue #3), keyed
   /// `<plugin>.<section>`. Present only when a loaded plugin declared the
   /// section AND its command wrote it. Surfaces render what they recognize
@@ -333,6 +344,9 @@ export type MenubarPayload = {
     /// with payloads produced before the field existed.
     estimatedCostUSD?: number
     costBasis?: CostBasisShares
+    /** Computed only from the selected calls. Carried totals can lack detail. */
+    speedBreakdown?: SpeedBreakdown
+    accountUsage?: import('./billing-links.js').AccountUsage[]
     topActivities: Array<{
       name: string
       cost: number
@@ -456,6 +470,8 @@ export type MenubarPayload = {
       /// Raw session project (the sessions-list row key), distinct from the
       /// friendly `project` display name.
       projectKey?: string
+      device?: DeviceRef
+      account?: AccountRef
     }>
     /// Workflow-intelligence rollup for the period. `unansweredSessions` is
     /// add-only and optional: sessions that ended with no assistant reply are
@@ -550,6 +566,10 @@ export type MenubarPayload = {
   /// combined usage. Remote entries contain aggregate, sanitized payloads.
   combinedDevices?: CombinedDevicePayload[]
   claudeConfigs?: ClaudeConfigSelector
+  /// Available devices and accounts discovered across local + mirrors (add-only).
+  availableDevices?: Array<{ id: string; name: string; local: boolean; online?: boolean; lastSyncAt?: string }>
+  availableAccounts?: AccountRef[]
+  activeFilter?: { devices?: string[]; accounts?: string[] }
   /// Anonymised, fully bucketed daily aggregate for consent-gated product
   /// telemetry: the `usage_snapshot` event that the desktop app and the Windows
   /// tray both send verbatim, so the two surfaces cannot drift apart. Opaque to
@@ -787,6 +807,8 @@ function buildTopSessions(sessions: PeriodData['topSessions']): MenubarPayload['
       ...(s.sessionId ? { sessionId: s.sessionId } : {}),
       ...(s.provider ? { provider: s.provider } : {}),
       ...(s.projectKey ? { projectKey: s.projectKey } : {}),
+      ...(s.device ? { device: s.device } : {}),
+      ...(s.account ? { account: s.account } : {}),
     }))
 }
 

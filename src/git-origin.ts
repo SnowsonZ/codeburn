@@ -65,6 +65,10 @@ function resolveGitCommonDir(gitDir: string): string {
 const originByRoot = new Map<string, string | null>()
 
 export function readGitOriginUrl(path: string): string | null {
+  if (process.env['CODEBURN_RECORDED_GIT_ORIGINS_ONLY'] === '1') {
+    recorded ??= readRecorded()
+    return recorded[path] ?? null
+  }
   const memo = originByRoot.get(path)
   if (memo !== undefined) return memo
   const url = readGitOriginUrlUncached(path)
@@ -138,6 +142,10 @@ function readRecorded(): Record<string, string> {
 /** Normalized `origin` of the checkout containing `path`, or null when it has
  *  none. A path that no longer exists answers from what an earlier run saw. */
 export function gitOriginKey(path: string): string | null {
+  if (process.env['CODEBURN_RECORDED_GIT_ORIGINS_ONLY'] === '1') {
+    recorded ??= readRecorded()
+    return recorded[path] ?? null
+  }
   const memo = keyByPath.get(path)
   if (memo !== undefined) return memo
   recorded ??= readRecorded()
@@ -188,6 +196,7 @@ const folderNameMatch = new Map<string, string | null>()
  *  the folder exists (its own git data answers), when it has a real origin,
  *  and when the longest fitting names belong to two repositories. */
 export function folderNameOriginKey(projectPath: string | undefined): string | null {
+  if (process.env['CODEBURN_RECORDED_GIT_ORIGINS_ONLY'] === '1') return null
   const path = nativeProjectPath(projectPath)
   if (!path) return null
   const memo = folderNameMatch.get(path)

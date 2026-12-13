@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'path'
 import { homedir } from 'os'
 
 import { readGitOriginUrl } from '../git-origin.js'
-import { calculateCost, getShortModelName, ownValue, routeFromProviderField, type BillingMode } from '../models.js'
+import { calculateCost, getShortModelName, isStandInPricedAt, ownValue, routeFromProviderField, type BillingMode } from '../models.js'
 import { isUserHomeRoot } from '../path-privacy.js'
 import { isSqliteAvailable, getSqliteLoadError, openDatabase, isSqliteBusyError, type SqliteDatabase } from '../sqlite.js'
 import type { ProbeRoot, Provider, SessionSource, SessionParser, ParsedProviderCall } from './types.js'
@@ -446,7 +446,7 @@ function resolveHermesCost(
   row: Pick<HermesSessionRow, 'estimated_cost_usd' | 'actual_cost_usd' | 'cost_status' | 'cost_source'> | undefined,
   model: string,
   tokens: HermesTokenTotals,
-): { costUSD: number; costIsEstimated: boolean; costBasis: HermesCostBasis } {
+): { costUSD: number; costBasis: HermesCostBasis } {
   const calculatedCost = calculateCost(
     model,
     tokens.inputTokens,
@@ -457,27 +457,27 @@ function resolveHermesCost(
   )
   // actual is a recorded invoice amount; explicit $0 still counts as recorded.
   if (row && row.actual_cost_usd != null) {
-    return { costUSD: row.actual_cost_usd, costIsEstimated: false, costBasis: 'actual' }
+    return { costUSD: row.actual_cost_usd, costBasis: 'actual' }
   }
   const costStatus = row?.cost_status?.trim().toLowerCase()
   const costSource = row?.cost_source?.trim().toLowerCase()
   // Included subscription usage is real activity but not metered API spend.
   // Its recorded zero must win over API-equivalent token pricing.
   if (costStatus === 'included') {
-    return { costUSD: 0, costIsEstimated: false, costBasis: 'included' }
+    return { costUSD: 0, costBasis: 'included' }
   }
   // An explicit Hermes estimate is authoritative even when it is zero (for
   // example, a provider's free tier). Preserve that provenance in the UI.
   if (costStatus === 'estimated' && row?.estimated_cost_usd != null) {
-    return { costUSD: row.estimated_cost_usd, costIsEstimated: true, costBasis: 'estimated' }
+    return { costUSD: row.estimated_cost_usd, costBasis: 'estimated' }
   }
   // Only rows predating BOTH provenance fields use the legacy positive-estimate
   // fallback. A provenance-aware `unknown` row can retain a partial estimate
   // from earlier priced calls; treating that as the session total undercounts.
   if (!costStatus && !costSource && row && row.estimated_cost_usd != null && row.estimated_cost_usd > 0) {
-    return { costUSD: row.estimated_cost_usd, costIsEstimated: true, costBasis: 'estimated' }
+    return { costUSD: row.estimated_cost_usd, costBasis: 'estimated' }
   }
-  return { costUSD: calculatedCost, costIsEstimated: true, costBasis: 'calculated' }
+  return { costUSD: calculatedCost, costBasis: 'calculated' }
 }
 
 /// Who billed a call, read off the basis Hermes resolved its cost to.
@@ -505,17 +505,18 @@ function observationToCall(
     projectPath?: string
     workingDirectory?: string
     prLinks?: string[]
-    costIsEstimated: boolean
     /// Route id from the session's `billing_provider` column, when it names a
     /// non-direct door (see routeFromProviderField). Undefined for direct or
     /// unknown, and for the vanished-DB cursor path, whose row is gone.
     route?: string
+    hermesBillingChannel?: 'zai' | 'openai-codex'
   },
 ): ParsedProviderCall {
   const later = observation.index > 0
   const billing = billingFromCostBasis(observation.costBasis)
   return {
     provider: 'hermes',
+    ...(args.hermesBillingChannel ? { hermesBillingChannel: args.hermesBillingChannel } : {}),
     model: args.model,
     inputTokens: observation.inputTokens,
     outputTokens: observation.outputTokens,
@@ -525,11 +526,9 @@ function observationToCall(
     reasoningTokens: observation.reasoningTokens,
     webSearchRequests: 0,
     costUSD: observation.costUSD,
-    // Later observations keep the stored basis. Included and actual are
-    // recorded facts; estimated and calculated remain estimates.
-    costIsEstimated: later
-      ? observation.costBasis === 'calculated' || observation.costBasis === 'estimated'
-      : args.costIsEstimated,
+    hermesCostBasis: observation.costBasis,
+    costIsEstimated: observation.costBasis === 'estimated'
+      || (observation.costBasis === 'calculated' && isStandInPricedAt(args.model, observation.timestamp)),
     tools: later ? [] : args.tools,
     bashCommands: later ? [] : args.bashCommands,
     timestamp: observation.timestamp,
@@ -705,7 +704,6 @@ function createParser(source: SessionSource, seenKeys: Set<string>, hermesHome: 
               toolSequence: [],
               userMessage: '',
               project: displayProjectForProfile(profile),
-              costIsEstimated: false,
             })),
           }
         } else {
@@ -788,8 +786,8 @@ function createParser(source: SessionSource, seenKeys: Set<string>, hermesHome: 
             projectPath: workspace.projectPath,
             workingDirectory: workspace.workingDirectory,
             prLinks,
-            costIsEstimated: cost.costIsEstimated,
             route: routeFromProviderField(row.billing_provider)?.id,
+            ...(row.billing_provider === 'zai' || row.billing_provider === 'openai-codex' ? { hermesBillingChannel: row.billing_provider } : {}),
           })),
         }
         for (const helper of readHelperUsage(db, row.id)) {
@@ -827,8 +825,8 @@ function createParser(source: SessionSource, seenKeys: Set<string>, hermesHome: 
                 project: workspace.project,
                 projectPath: workspace.projectPath,
                 workingDirectory: workspace.workingDirectory,
-                costIsEstimated: helperCost.costIsEstimated,
                 route: routeFromProviderField(helper.billing_provider)?.id,
+                ...(helper.billing_provider === 'zai' || helper.billing_provider === 'openai-codex' ? { hermesBillingChannel: helper.billing_provider } : {}),
               }),
               sessionId: row.id,
               supplementaryAccounting: true,

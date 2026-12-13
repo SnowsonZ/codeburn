@@ -121,7 +121,7 @@ struct LocalizationSwitchTests {
         #expect(LanguageGeneration.shared.value == generation)
         // .system resolves to English on a machine whose tests assert English,
         // so this is the "same resolved language by another name" case.
-        L10n.use(.system)
+        L10n.use(.system, systemPreferred: ["en-US"])
         #expect(LanguageGeneration.shared.value == generation)
     }
 }

@@ -1,11 +1,12 @@
 import { execFileSync } from 'child_process'
 import { realpathSync } from 'fs'
 import { resolve } from 'path'
-import { cachedProjectIdentitiesForRange } from './daily-cache.js'
+import { cachedProjectIdentitiesForRange, toDateString } from './daily-cache.js'
+import { MirrorStore } from './hub/mirror-store.js'
 import { reportUnmatchedProjectPatterns } from './project-filter-warnings.js'
-import { filterProjectsByName, parseAllSessions } from './parser.js'
+import { filterProjectsByName, makeProjectFilter, parseAllSessions } from './parser.js'
 import { isTrustedAbsoluteWorkingDirectory } from './path-privacy.js'
-import type { DateRange, ProjectSummary, SessionSummary } from './types.js'
+import type { AccountRef, DateRange, DeviceRef, ProjectSummary, SessionSummary } from './types.js'
 
 export type YieldCategory = 'productive' | 'reverted' | 'abandoned' | 'ambiguous'
 
@@ -15,6 +16,15 @@ export type SessionYield = {
   cost: number
   category: YieldCategory
   commitCount: number
+  device?: DeviceRef
+  account?: AccountRef
+}
+
+export type ComputeYieldOpts = {
+  devices?: string[]
+  accounts?: string[]
+  mirrorStore?: MirrorStore
+  localDevice?: DeviceRef
 }
 
 export type YieldSummary = {
@@ -577,10 +587,34 @@ function buildRepoGroups(
   return repoGroups
 }
 
-export async function computeYield(range: DateRange, cwd: string, provider: string = 'all', projectFilter?: string[], excludeFilter?: string[]): Promise<YieldSummary> {
-  const parsed = await parseAllSessions(range, provider)
-  await reportUnmatchedProjectPatterns(parsed, projectFilter, excludeFilter, () => cachedProjectIdentitiesForRange(range))
-  const projects = filterProjectsByName(parsed, projectFilter, excludeFilter)
+export async function computeYield(
+  range: DateRange,
+  cwd: string,
+  provider: string = 'all',
+  projectFilter?: string[],
+  excludeFilter?: string[],
+  opts?: ComputeYieldOpts,
+): Promise<YieldSummary> {
+  const normalizedDevices = opts?.devices?.map(d => d.trim()).filter(Boolean)
+  const normalizedAccounts = opts?.accounts?.map(a => a.trim()).filter(Boolean)
+  const hasRemoteOrAccount =
+    Boolean(normalizedDevices && normalizedDevices.length > 0 && !(normalizedDevices.length === 1 && normalizedDevices[0] === 'local')) ||
+    Boolean(normalizedAccounts && normalizedAccounts.length > 0) ||
+    Boolean(opts?.mirrorStore)
+
+  const devices = normalizedDevices && normalizedDevices.length > 0 ? normalizedDevices : ['local']
+  const wantsAll = devices.some(d => d.toLowerCase() === 'all')
+  const localId = opts?.localDevice?.id
+  const localName = opts?.localDevice?.name
+  const wantsLocal =
+    !hasRemoteOrAccount ||
+    wantsAll ||
+    devices.includes('local') ||
+    (localId ? devices.includes(localId) : false) ||
+    (localName ? devices.includes(localName) : false)
+  const wantsRemote =
+    hasRemoteOrAccount &&
+    (wantsAll || devices.some(d => d !== 'local' && d !== localId && d !== localName))
 
   const summary: YieldSummary = {
     productive: { cost: 0, sessions: 0 },
@@ -591,56 +625,112 @@ export async function computeYield(range: DateRange, cwd: string, provider: stri
     details: [],
   }
 
-  const repoGroups = buildRepoGroups(projects, range, cwd)
-
-  for (const group of repoGroups.values()) {
-    const attributions = attributeCommits(group.sessions, group.commits)
-    // All branch names observed across this group's sessions, so one index
-    // covers every session; built lazily below only if a rescue is attempted.
-    const groupBranches = new Set<string>()
-    for (const session of group.sessions) {
-      for (const branch of sessionBranches(session)) groupBranches.add(branch)
-    }
-    let mergedBranchIndex: MergedBranchIndex | null | undefined
-    const rescueIfShipped = (session: SessionSummary, branches: ReadonlySet<string>): boolean => {
-      if (groupBranches.size === 0 || !group.gitDir) return false
-      if (mergedBranchIndex === undefined) {
-        mergedBranchIndex = buildMergedBranchIndex(group.gitDir, getMainBranch(group.gitDir), groupBranches)
-      }
-      return mergedBranchIndex !== null && sessionBranchShipped(session, branches, mergedBranchIndex)
-    }
-
-    for (const [index, session] of group.sessions.entries()) {
-      const attribution = attributions[index]
-      let { category, commitCount } = categorizeSession(
-        session,
-        attribution?.commits ?? [],
-        attribution?.lostCandidacy ?? false,
-      )
-      // #1442: the timestamp-window heuristics call work abandoned that later
-      // shipped — a squash merge lands the work under a SHA the window can
-      // never see. When the session was observed on a branch whose tip tree is
-      // on main AND whose own commits overlap this session's window, the
-      // session's work demonstrably shipped and it is productive. Reverted
-      // stays reverted: that verdict already describes shipped-then-undone.
-      if (category === 'abandoned' || category === 'ambiguous') {
-        if (rescueIfShipped(session, sessionBranches(session))) {
-          category = 'productive'
+  if (wantsLocal) {
+    const parsed = await parseAllSessions(range, provider, hasRemoteOrAccount
+      ? {
+          devices: ['local'],
+          ...(normalizedAccounts?.length ? { accounts: normalizedAccounts } : {}),
+          ...(opts?.localDevice ? { localDevice: opts.localDevice } : {}),
         }
+      : undefined)
+    await reportUnmatchedProjectPatterns(parsed, projectFilter, excludeFilter, () => cachedProjectIdentitiesForRange(range))
+    const projects = filterProjectsByName(parsed, projectFilter, excludeFilter)
+
+    const repoGroups = buildRepoGroups(projects, range, cwd)
+
+    for (const group of repoGroups.values()) {
+      const attributions = attributeCommits(group.sessions, group.commits)
+      const groupBranches = new Set<string>()
+      for (const session of group.sessions) {
+        for (const branch of sessionBranches(session)) groupBranches.add(branch)
+      }
+      let mergedBranchIndex: MergedBranchIndex | null | undefined
+      const rescueIfShipped = (session: SessionSummary, branches: ReadonlySet<string>): boolean => {
+        if (groupBranches.size === 0 || !group.gitDir) return false
+        if (mergedBranchIndex === undefined) {
+          mergedBranchIndex = buildMergedBranchIndex(group.gitDir, getMainBranch(group.gitDir), groupBranches)
+        }
+        return mergedBranchIndex !== null && sessionBranchShipped(session, branches, mergedBranchIndex)
       }
 
-      summary[category].cost += session.totalCostUSD
-      summary[category].sessions += 1
-      summary.total.cost += session.totalCostUSD
-      summary.total.sessions += 1
+      for (const [index, session] of group.sessions.entries()) {
+        const attribution = attributions[index]
+        let { category, commitCount } = categorizeSession(
+          session,
+          attribution?.commits ?? [],
+          attribution?.lostCandidacy ?? false,
+        )
+        if (category === 'abandoned' || category === 'ambiguous') {
+          if (rescueIfShipped(session, sessionBranches(session))) {
+            category = 'productive'
+          }
+        }
 
-      summary.details.push({
-        sessionId: session.sessionId,
-        project: group.projectNames[index] ?? session.project,
-        cost: session.totalCostUSD,
-        category,
-        commitCount,
-      })
+        summary[category].cost += session.totalCostUSD
+        summary[category].sessions += 1
+        summary.total.cost += session.totalCostUSD
+        summary.total.sessions += 1
+
+        summary.details.push({
+          sessionId: session.sessionId,
+          project: group.projectNames[index] ?? session.project,
+          cost: session.totalCostUSD,
+          category,
+          commitCount,
+          ...(session.device ? { device: session.device } : {}),
+          ...(session.account ? { account: session.account } : {}),
+        })
+      }
+    }
+  }
+
+  if (wantsRemote) {
+    const store = opts?.mirrorStore ?? new MirrorStore()
+    const allIds = await store.listDeviceIds()
+    const meta = await store.readDevicesMeta()
+    const targetRemoteIds = allIds.filter(id => {
+      if (wantsLocal && localId && id === localId) return false
+      if (wantsAll) return true
+      const name = meta.devices[id]?.name
+      return devices.includes(id) || (name ? devices.includes(name) : false)
+    })
+    if (targetRemoteIds.length > 0) {
+      const rangeStartStr = toDateString(range.start)
+      const rangeEndStr = toDateString(range.end)
+      const hasProjFilter = (projectFilter?.length ?? 0) > 0 || (excludeFilter?.length ?? 0) > 0
+      const matchesProj = hasProjFilter ? makeProjectFilter(projectFilter, excludeFilter) : null
+      const wantsAllAccts = !normalizedAccounts || normalizedAccounts.length === 0 || normalizedAccounts.some(a => a.toLowerCase() === 'all')
+      const wantedAccts = new Set(normalizedAccounts ?? [])
+      const records = await store.readYieldRecords(targetRemoteIds)
+      for (const rec of records) {
+        if (rec.date < rangeStartStr || rec.date > rangeEndStr) continue
+        if (provider !== 'all' && rec.provider !== provider) continue
+        if (matchesProj && !matchesProj({ project: rec.project, projectPath: '' })) continue
+        if (!wantsAllAccts) {
+          if (!rec.accountId || !wantedAccts.has(rec.accountId)) continue
+        }
+        const category: YieldCategory = rec.reverted
+          ? 'reverted'
+          : rec.abandoned
+            ? 'abandoned'
+            : rec.commits > 0
+              ? 'productive'
+              : 'ambiguous'
+        const devName = meta.devices[rec.deviceId]?.name ?? rec.deviceId
+        summary[category].cost += rec.costUSD
+        summary[category].sessions += 1
+        summary.total.cost += rec.costUSD
+        summary.total.sessions += 1
+        summary.details.push({
+          sessionId: rec.sessionId,
+          project: rec.project,
+          cost: rec.costUSD,
+          category,
+          commitCount: rec.commits,
+          device: { id: rec.deviceId, name: devName },
+          ...(rec.accountId ? { account: { id: rec.accountId, provider: rec.provider, label: rec.accountId } } : {}),
+        })
+      }
     }
   }
 
@@ -711,6 +801,8 @@ export function buildYieldJsonReport(
       costUSD: detail.cost,
       category: detail.category,
       commitCount: detail.commitCount,
+      ...(detail.device ? { device: detail.device } : {}),
+      ...(detail.account ? { account: detail.account } : {}),
     })),
   }
 }

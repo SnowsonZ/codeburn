@@ -29,7 +29,7 @@ import { ToastHost } from '../components/ToastHost'
 import { rateLimitedNote } from './Plans'
 import { SharingPane } from './SettingsSharing'
 import { CapacityDockPane, MenuBarPane } from './SettingsTray'
-import type { ActionResult, AliasRow, ClaudeConfigSelector, CompanionStatus, CliError, CombinedUsage, CursorSyncStatus, DeviceScanResult, Identity, JsonPlanSummary, MenubarPayload, Period, PlanId, PlanProvider, PriceOverrideList, PriceOverrideRow, PriceRates, ProjectFilter, ProjectRow, ProjectsReport, ProviderName, QuotaProvider, Scope, ShareStatus, StatusJson, TelemetryStatus } from '../lib/types'
+import type { AccountConfig, AccountRule, ActionResult, AliasRow, ClaudeConfigSelector, CompanionStatus, CliError, CombinedUsage, CursorSyncStatus, DeviceScanResult, HubStatusReport, Identity, JsonPlanSummary, MenubarPayload, Period, PlanId, PlanProvider, PriceOverrideList, PriceOverrideRow, PriceRates, ProjectFilter, ProjectRow, ProjectsReport, ProviderName, QuotaProvider, Scope, ShareStatus, StatusJson, TelemetryStatus } from '../lib/types'
 import { Icon } from '../components/icons'
 
 export type SettingsPane = 'general' | 'providers' | 'projects' | 'aliases' | 'pricing' | 'plans' | 'devices' | 'export' | 'privacy' | 'sharing' | 'menubar'
@@ -181,12 +181,12 @@ export function Settings({ period, refreshToken = 0, userRefreshToken = 0, onNav
         </nav>
         <main className="set-pane">
           {pane === 'general' && <GeneralPane period={period} refreshToken={refreshToken} claudeConfigs={claudeConfigs} claudeConfigSource={claudeConfigSource} onConfigMutated={onConfigMutated} scope={scope} onScopeChange={onScopeChange} projectFiltered={projectFiltered} />}
-          {pane === 'providers' && <ProvidersPane refreshToken={refreshToken} />}
+          {pane === 'providers' && <ProvidersPane refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'projects' && <ProjectsPane refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'aliases' && <AliasesPane refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'pricing' && <PricingPane refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'plans' && <PlansPane period={period} refreshToken={refreshToken} userRefreshToken={userRefreshToken} onNavigate={onNavigate} onConfigMutated={onConfigMutated} />}
-          {pane === 'devices' && <DevicesPane period={period} refreshToken={refreshToken} />}
+          {pane === 'devices' && <DevicesPane period={period} refreshToken={refreshToken} onConfigMutated={onConfigMutated} />}
           {pane === 'export' && <ExportPane period={period} refreshToken={refreshToken} />}
           {pane === 'sharing' && <SharingPane />}
           {pane === 'privacy' && <PrivacyPane onPane={setPane} />}
@@ -307,7 +307,7 @@ function GeneralPane({ period, refreshToken, claudeConfigs, claudeConfigSource, 
   )
 }
 
-function ProvidersPane({ refreshToken }: { refreshToken: number }) {
+function ProvidersPane({ refreshToken, onConfigMutated }: { refreshToken: number; onConfigMutated?: () => void }) {
   // Detection only needs to know which providers are live and a small headline, so it
   // always uses a cheap 1-day window instead of the global period — a 6-month period
   // would otherwise recompute every provider over 6 months just to render this list.
@@ -316,7 +316,178 @@ function ProvidersPane({ refreshToken }: { refreshToken: number }) {
   return <section className="set-p on">
     <div><h3 className="set-h">{t('settings.providers.heading')}</h3><p className="set-sub">{t('settings.providers.subtitle')}</p></div>
     {overview.error ? <SettingsErrorText error={overview.error} /> : !overview.data ? <p className="set-cap">{t('settings.providers.loading')}</p> : providers.length === 0 ? <p className="set-cap">{t('settings.providers.empty')}</p> : providers.map(entry => <div className="card" key={entry.id}><div className="set-prov-head"><ProviderLogo provider={entry.id} /><span className="set-prov-name">{entry.label}</span><span className="set-status" title={entry.estimated && !entry.idle ? t('shared.usd.estimated') : undefined}><span className={entry.idle ? 'set-dot' : 'set-dot ok'} />{entry.idle ? t('settings.providers.idle') : t('settings.providers.detected', { cost: `${entry.estimated ? '~' : ''}${formatUsd(entry.cost)}` })}{entry.excludedFromTotal ? <span className="set-cap" title={t('settings.providers.notInTotalHint')}> · {t('settings.providers.notInTotal')}</span> : null}</span></div>{entry.id === 'cursor' && <CursorSyncRow status={overview.data?.cursorSync} />}</div>)}
+    <AccountsConfigPanel refreshToken={refreshToken} onConfigMutated={onConfigMutated} />
   </section>
+}
+
+function AccountsConfigPanel({ refreshToken, onConfigMutated }: { refreshToken: number; onConfigMutated?: () => void }) {
+  const [config, setConfig] = useState<AccountConfig | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [aliasId, setAliasId] = useState('')
+  const [aliasLabel, setAliasLabel] = useState('')
+  const [ruleId, setRuleId] = useState('')
+  const [ruleLabel, setRuleLabel] = useState('')
+  const [ruleProvider, setRuleProvider] = useState('')
+  const [ruleModelPrefix, setRuleModelPrefix] = useState('')
+  const [ruleConfigDir, setRuleConfigDir] = useState('')
+  const [defaultDevice, setDefaultDevice] = useState('')
+  const [defaultProvider, setDefaultProvider] = useState('')
+  const [defaultAccount, setDefaultAccount] = useState('')
+
+  useEffect(() => {
+    if (typeof codeburn.getAccountConfig !== 'function') return
+    let live = true
+    void codeburn.getAccountConfig().then(next => { if (live) setConfig(next) }).catch(() => {})
+    return () => { live = false }
+  }, [refreshToken])
+
+  if (typeof codeburn.getAccountConfig !== 'function' || !config) return null
+
+  const savePatch = async (patch: Partial<AccountConfig>) => {
+    if (busy || typeof codeburn.saveAccountConfig !== 'function') return
+    setBusy(true)
+    try {
+      const updated = await codeburn.saveAccountConfig(patch)
+      setConfig(updated)
+      showToast(t('settings.accounts.savedToast'), 'ok')
+      clearPolledMemo()
+      onConfigMutated?.()
+    } catch (err) {
+      showToast(normalizeCliError(err).message || t('settings.accounts.saveFailed'), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const aliases = Object.entries(config.accountAliases ?? {})
+  const rules = config.accountRules ?? []
+  const defaultRows: Array<{ deviceId: string; provider: string; accountId: string }> = []
+  for (const [deviceId, byProvider] of Object.entries(config.deviceDefaultAccounts ?? {})) {
+    for (const [provider, accountId] of Object.entries(byProvider ?? {})) {
+      defaultRows.push({ deviceId, provider, accountId })
+    }
+  }
+
+  const addAlias = () => {
+    const id = aliasId.trim()
+    const label = aliasLabel.trim()
+    if (!id || !label) return
+    const next = { ...(config.accountAliases ?? {}), [id]: label }
+    setAliasId('')
+    setAliasLabel('')
+    void savePatch({ accountAliases: next })
+  }
+
+  const removeAlias = (id: string) => {
+    const next = { ...(config.accountAliases ?? {}) }
+    delete next[id]
+    void savePatch({ accountAliases: next })
+  }
+
+  const addRule = () => {
+    const id = ruleId.trim()
+    const label = ruleLabel.trim()
+    const provider = ruleProvider.trim()
+    if (!id || !label || !provider) return
+    const rule: AccountRule = {
+      id,
+      label,
+      provider,
+      ...(ruleModelPrefix.trim() ? { modelPrefix: ruleModelPrefix.trim() } : {}),
+      ...(ruleConfigDir.trim() ? { configDir: ruleConfigDir.trim() } : {}),
+    }
+    const next = [...rules.filter(r => r.id !== id), rule]
+    setRuleId('')
+    setRuleLabel('')
+    setRuleProvider('')
+    setRuleModelPrefix('')
+    setRuleConfigDir('')
+    void savePatch({ accountRules: next })
+  }
+
+  const removeRule = (id: string) => {
+    void savePatch({ accountRules: rules.filter(r => r.id !== id) })
+  }
+
+  const addDefault = () => {
+    const d = defaultDevice.trim()
+    const p = defaultProvider.trim()
+    const a = defaultAccount.trim()
+    if (!d || !p || !a) return
+    const next = {
+      ...(config.deviceDefaultAccounts ?? {}),
+      [d]: { ...(config.deviceDefaultAccounts?.[d] ?? {}), [p]: a },
+    }
+    setDefaultDevice('')
+    setDefaultProvider('')
+    setDefaultAccount('')
+    void savePatch({ deviceDefaultAccounts: next })
+  }
+
+  const removeDefault = (deviceId: string, provider: string) => {
+    const next: Record<string, Record<string, string>> = {}
+    for (const [d, byP] of Object.entries(config.deviceDefaultAccounts ?? {})) {
+      const filtered = { ...byP }
+      if (d === deviceId) delete filtered[provider]
+      if (Object.keys(filtered).length > 0) next[d] = filtered
+    }
+    void savePatch({ deviceDefaultAccounts: next })
+  }
+
+  return (
+    <Panel title={t('settings.accounts.title')}>
+      <p className="set-cap">{t('settings.accounts.subtitle')}</p>
+      <div className="about-sec">
+        <div className="about-sec-h">{t('settings.accounts.aliasesHeading')}</div>
+        {aliases.length === 0 ? <p className="set-cap">{t('settings.accounts.aliasEmpty')}</p> : aliases.map(([id, label]) => (
+          <div className="set-alias" key={id}>
+            <span className="set-mono">{id}</span>
+            <span className="set-alias-ar">→</span>
+            <span className="set-alias-to">{label}</span>
+            <button type="button" className="btnp" disabled={busy} onClick={() => removeAlias(id)}>{t('settings.action.remove')}</button>
+          </div>
+        ))}
+        <div className="set-alias">
+          <input aria-label={t('settings.accounts.aliasIdPlaceholder')} className="set-input set-mono" placeholder={t('settings.accounts.aliasIdPlaceholder')} value={aliasId} onChange={e => setAliasId(e.target.value)} />
+          <span className="set-alias-ar">→</span>
+          <input aria-label={t('settings.accounts.aliasLabelPlaceholder')} className="set-input" placeholder={t('settings.accounts.aliasLabelPlaceholder')} value={aliasLabel} onChange={e => setAliasLabel(e.target.value)} />
+          <button type="button" className="btnp btnp-primary" disabled={busy || !aliasId.trim() || !aliasLabel.trim()} onClick={addAlias}>{t('settings.action.add')}</button>
+        </div>
+      </div>
+      <div className="about-sec">
+        <div className="about-sec-h">{t('settings.accounts.rulesHeading')}</div>
+        {rules.length === 0 ? <p className="set-cap">{t('settings.accounts.rulesEmpty')}</p> : rules.map(rule => (
+          <div className="about-row" key={rule.id}>
+            <span className="tx"><b>{rule.label}</b> <span className="set-mono">({rule.id})</span><small>{rule.provider}{rule.modelPrefix ? ` · modelPrefix=${rule.modelPrefix}` : ''}{rule.configDir ? ` · configDir=${rule.configDir}` : ''}</small></span>
+            <span className="r"><button type="button" className="btnp" disabled={busy} onClick={() => removeRule(rule.id)}>{t('settings.action.remove')}</button></span>
+          </div>
+        ))}
+        <div className="set-price-form">
+          <input aria-label={t('settings.accounts.ruleIdPlaceholder')} className="set-input set-mono" placeholder={t('settings.accounts.ruleIdPlaceholder')} value={ruleId} onChange={e => setRuleId(e.target.value)} />
+          <input aria-label={t('settings.accounts.ruleLabelPlaceholder')} className="set-input" placeholder={t('settings.accounts.ruleLabelPlaceholder')} value={ruleLabel} onChange={e => setRuleLabel(e.target.value)} />
+          <input aria-label={t('settings.accounts.ruleProviderPlaceholder')} className="set-input set-mono" placeholder={t('settings.accounts.ruleProviderPlaceholder')} value={ruleProvider} onChange={e => setRuleProvider(e.target.value)} />
+          <input aria-label={t('settings.accounts.ruleModelPrefixPlaceholder')} className="set-input set-mono" placeholder={t('settings.accounts.ruleModelPrefixPlaceholder')} value={ruleModelPrefix} onChange={e => setRuleModelPrefix(e.target.value)} />
+          <input aria-label={t('settings.accounts.ruleConfigDirPlaceholder')} className="set-input set-mono" placeholder={t('settings.accounts.ruleConfigDirPlaceholder')} value={ruleConfigDir} onChange={e => setRuleConfigDir(e.target.value)} />
+          <button type="button" className="btnp btnp-primary" disabled={busy || !ruleId.trim() || !ruleLabel.trim() || !ruleProvider.trim()} onClick={addRule}>{t('settings.action.add')}</button>
+        </div>
+      </div>
+      <div className="about-sec set-last-sec">
+        <div className="about-sec-h">{t('settings.accounts.defaultsHeading')}</div>
+        {defaultRows.length === 0 ? <p className="set-cap">{t('settings.accounts.defaultsEmpty')}</p> : defaultRows.map(row => (
+          <div className="about-row" key={`${row.deviceId}:${row.provider}`}>
+            <span className="tx set-mono">{row.deviceId} · {row.provider} → {row.accountId}</span>
+            <span className="r"><button type="button" className="btnp" disabled={busy} onClick={() => removeDefault(row.deviceId, row.provider)}>{t('settings.action.remove')}</button></span>
+          </div>
+        ))}
+        <div className="set-price-form">
+          <input aria-label={t('settings.accounts.defaultDevicePlaceholder')} className="set-input set-mono" placeholder={t('settings.accounts.defaultDevicePlaceholder')} value={defaultDevice} onChange={e => setDefaultDevice(e.target.value)} />
+          <input aria-label={t('settings.accounts.defaultProviderPlaceholder')} className="set-input set-mono" placeholder={t('settings.accounts.defaultProviderPlaceholder')} value={defaultProvider} onChange={e => setDefaultProvider(e.target.value)} />
+          <input aria-label={t('settings.accounts.defaultAccountPlaceholder')} className="set-input set-mono" placeholder={t('settings.accounts.defaultAccountPlaceholder')} value={defaultAccount} onChange={e => setDefaultAccount(e.target.value)} />
+          <button type="button" className="btnp btnp-primary" disabled={busy || !defaultDevice.trim() || !defaultProvider.trim() || !defaultAccount.trim()} onClick={addDefault}>{t('settings.action.add')}</button>
+        </div>
+      </div>
+    </Panel>
+  )
 }
 
 const NO_PROJECT_FILTER: ProjectFilter = { project: [], exclude: [] }
@@ -667,7 +838,124 @@ function ExportPane({ period, refreshToken }: { period: Period; refreshToken: nu
   </section>
 }
 
-function DevicesPane({ period, refreshToken }: { period: Period; refreshToken: number }) {
+function HubSyncPanel({ refreshToken, onSynced }: { refreshToken: number; onSynced: () => void }) {
+  const [status, setStatus] = useState<HubStatusReport | null>(null)
+  const [syncing, setSyncing] = useState(false)
+  const [registering, setRegistering] = useState(false)
+  const [hubUrl, setHubUrl] = useState('')
+  const [deviceName, setDeviceName] = useState('')
+  const [pairingKey, setPairingKey] = useState('')
+  const [reloadNonce, setReloadNonce] = useState(0)
+
+  useEffect(() => {
+    if (typeof codeburn.hubStatus !== 'function') return
+    let live = true
+    void codeburn.hubStatus().then(next => { if (live) setStatus(next) }).catch(() => {})
+    return () => { live = false }
+  }, [refreshToken, reloadNonce])
+
+  if (typeof codeburn.hubStatus !== 'function') return null
+
+  const syncNow = async () => {
+    if (syncing || typeof codeburn.hubSyncNow !== 'function') return
+    setSyncing(true)
+    try {
+      await codeburn.hubSyncNow(true)
+      showToast(t('settings.hub.syncedToast'), 'ok')
+      setReloadNonce(n => n + 1)
+      onSynced()
+    } catch (err) {
+      showToast(normalizeCliError(err).message || t('settings.hub.syncFailed'), 'error')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  const registerHub = async () => {
+    const url = hubUrl.trim()
+    if (!url || registering || typeof codeburn.hubRegister !== 'function') return
+    setRegistering(true)
+    try {
+      const result = await codeburn.hubRegister(url, deviceName.trim() || undefined, pairingKey.trim() || undefined)
+      if (result.ok) {
+        showToast(t('settings.hub.connectedToast'), 'ok')
+        setHubUrl('')
+        setDeviceName('')
+        setPairingKey('')
+        setReloadNonce(n => n + 1)
+        onSynced()
+      } else {
+        showToast(result.stderr || t('settings.hub.connectFailed'), 'error')
+      }
+    } catch (err) {
+      showToast(normalizeCliError(err).message || t('settings.hub.connectFailed'), 'error')
+    } finally {
+      setRegistering(false)
+    }
+  }
+
+  return (
+    <Panel
+      title={t('settings.hub.title')}
+      right={status?.configured && typeof codeburn.hubSyncNow === 'function' ? (
+        <button type="button" className="btnp btnp-primary" disabled={syncing} onClick={() => void syncNow()}>
+          {syncing ? t('settings.hub.syncing') : t('settings.hub.syncNow')}
+        </button>
+      ) : undefined}
+    >
+      {!status ? (
+        <p className="set-cap">{t('settings.loading')}</p>
+      ) : !status.configured ? (
+        <p className="set-cap">{t('settings.hub.notConfigured')}</p>
+      ) : (
+        <>
+          {status.hubs.map(hub => (
+            <div className="about-row" key={hub.id || hub.url}>
+              <span className="tx"><b>{hub.name}</b><small className="set-mono">{hub.url}</small></span>
+              <span className="r set-status">
+                <span className={hub.reachable === false ? 'set-dot' : 'set-dot ok'} />
+                {hub.reachable === false ? t('settings.hub.offline') : t('settings.hub.online')}
+              </span>
+            </div>
+          ))}
+          <p className="set-cap">
+            {status.lastSyncAt ? t('settings.hub.lastSync', { time: new Date(status.lastSyncAt).toLocaleString() }) : t('settings.hub.neverSynced')}
+            {status.lastSyncError ? ` · ${status.lastSyncError}` : ''}
+          </p>
+          {status.devices.length > 0 && (
+            <div className="about-sec">
+              <div className="about-sec-h">{t('settings.hub.devicesHeading')}</div>
+              {status.devices.map(dev => (
+                <div className="li" key={dev.id}>
+                  <div className="lx">
+                    <b>{dev.name}{dev.local ? ` (${t('settings.hub.thisDeviceBadge')})` : ''}</b>
+                    <span>
+                      {dev.online === false ? t('settings.hub.offline') : t('settings.hub.online')}
+                      {typeof dev.sessionCount === 'number' ? ` · ${formatCount(dev.sessionCount, 'session')}` : ''}
+                      {dev.lastSyncAt ? ` · ${t('settings.hub.lastSync', { time: new Date(dev.lastSyncAt).toLocaleString() })}` : ''}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {typeof codeburn.hubRegister === 'function' && (
+        <div className="set-filter-form">
+          <input aria-label={t('settings.hub.urlPlaceholder')} className="set-input set-mono" placeholder={t('settings.hub.urlPlaceholder')} value={hubUrl} onChange={e => setHubUrl(e.target.value)} />
+          <input aria-label={t('settings.hub.namePlaceholder')} className="set-input" placeholder={t('settings.hub.namePlaceholder')} value={deviceName} onChange={e => setDeviceName(e.target.value)} style={{ maxWidth: 160 }} />
+          <input aria-label={t('settings.hub.pairingPlaceholder')} type="password" autoComplete="off" className="set-input set-mono" placeholder={t('settings.hub.pairingPlaceholder')} value={pairingKey} onChange={e => setPairingKey(e.target.value)} />
+          <button type="button" className="btnp btnp-primary" disabled={registering || !hubUrl.trim()} onClick={() => void registerHub()}>
+            {registering ? t('settings.hub.connecting') : t('settings.hub.connectButton')}
+          </button>
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+function DevicesPane({ period, refreshToken, onConfigMutated }: { period: Period; refreshToken: number; onConfigMutated?: () => void }) {
   const [nonce, setNonce] = useState(0)
   const identity = usePolled<Identity>(() => codeburn.getIdentity(), [refreshToken])
   const shareStatus = usePolled<ShareStatus>(() => codeburn.getShareStatus(), [refreshToken])
@@ -676,7 +964,7 @@ function DevicesPane({ period, refreshToken }: { period: Period; refreshToken: n
     memoKey: reportMemoKey('paired-devices', period),
   })
   const refresh = () => setNonce(value => value + 1)
-  return <section className="set-p on"><div><h3 className="set-h">{t('settings.devices.heading')}</h3><p className="set-sub">{t('settings.devices.subtitle')}</p></div><ThisDevicePanel identity={identity} shareStatus={shareStatus} /><DiscoveredPanel scan={scan} /><PairedPanel devices={devices} period={period} onRefresh={refresh} /></section>
+  return <section className="set-p on"><div><h3 className="set-h">{t('settings.devices.heading')}</h3><p className="set-sub">{t('settings.devices.subtitle')}</p></div><HubSyncPanel refreshToken={refreshToken} onSynced={() => { clearPolledMemo(); refresh(); onConfigMutated?.() }} /><ThisDevicePanel identity={identity} shareStatus={shareStatus} /><DiscoveredPanel scan={scan} /><PairedPanel devices={devices} period={period} onRefresh={refresh} /></section>
 }
 
 const TELEMETRY_DOC_URL = 'https://www.codeburn.app/telemetry'

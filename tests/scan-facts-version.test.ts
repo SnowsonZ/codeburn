@@ -32,6 +32,7 @@ const DIGEST_BY_VERSION: Record<number, string> = {
   1: '77acc4ce0a481dd68d44e48d10f51ea91567a9c9898bde727dbaf9e7947ab6b1',
   2: 'f668c0185a1b654b7743d0b7345058e999edb98124271942f48415b2155a8f8c',
   3: 'cef8fe1f6fe6686c824cbd2feaee78a4877e3da55399ccb4cd92704ac8eef4a4',
+  4: 'e56d8c70e8874ffe257f87f8163349912655bcca0a7d0dc6f8d475c04798e36a',
 }
 
 /// A top-level declaration, from its name to the column-0 bracket closing it,

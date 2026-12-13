@@ -30,6 +30,8 @@ One line per file in this directory, recursively.
 - [design/codeburn-mcp-plan.md](design/codeburn-mcp-plan.md) — Goal: add a `codeburn mcp` stdio MCP server exposing CodeBurn's usage/cost data to AI agents via two tools (`get_usage`, `get_savings`).
 - [design/codeburn-mcp.md](design/codeburn-mcp.md) — CodeBurn already aggregates rich AI-coding usage/cost data (by task, model, project, provider; retry tax; routing waste; optimize findings; 365-day history).
 - [design/desktop-data-lifecycle.md](design/desktop-data-lifecycle.md) — Status: implementation contract for the quality/performance epic.
+- [design/multi-device/architecture.md](design/multi-device/architecture.md) — CodeBurn 全方位多设备架构设计（24h home 主聚合点 + 本地镜像 + 统一汇聚引擎 + Mac/iPhone 小组件 v2）。
+- [design/multi-device/plan.md](design/multi-device/plan.md) — CodeBurn 全方位多设备支持可执行实施计划（M1–M4 共 16 个任务与验收命令）。
 - [design/perf-cache-fix.md](design/perf-cache-fix.md) — `codeburn status --format menubar-json` was measured taking 25-90+ seconds per call, with no speedup on a repeat call against an unchanged, freshly-warmed cache.
 
 ## docs/providers/

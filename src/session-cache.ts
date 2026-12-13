@@ -25,6 +25,8 @@ export type CachedUsage = {
 }
 
 export type CachedCall = {
+  billingChannel?: import('./billing-links.js').BillingChannel
+  hermesBillingChannel?: 'zai' | 'openai-codex'
   provider: string
   model: string
   usage: CachedUsage
@@ -34,6 +36,8 @@ export type CachedCall = {
   /// True when `costUSD` (or the tokens it is priced from) is estimated rather
   /// than metered. Persisted so the estimated-cost marker survives the cache.
   isEstimated?: boolean
+  /** Original Hermes ledger basis; absent on legacy cache entries. */
+  hermesCostBasis?: 'actual' | 'estimated' | 'calculated' | 'included'
   /// See ParsedProviderCall.costRung.
   costRung?: string
   speed: Speed
@@ -582,7 +586,7 @@ export const PROVIDER_PARSE_VERSIONS: Record<string, string> = {
   // helper-usage-v1: auxiliary-model rows in session_model_usage now become calls.
   // ledger-v4: sessions re-parse so v4 can rebuild the cursors whose calculated
   // cost added reasoning on top of output.
-  hermes: 'reasoning-output-accounting-v1-est-cost-routed-ids-workspace-pr-v5-cost-provenance-v3-billing-route-v1-billing-mode-v1-helper-usage-v1-ledger-v4',
+  hermes: 'reasoning-output-accounting-v1-est-cost-routed-ids-workspace-pr-v5-cost-provenance-v4-billing-route-v1-billing-mode-v1-helper-usage-v1-ledger-v4-account-channel-v1',
   // reported-cost-v1: OpenClaw's per-message `usage.cost.total` is now
   // preserved through the cache via `costFromBilling`. This is OpenClaw's
   // first parse version; adding it moves the provider's env fingerprint,
@@ -630,7 +634,7 @@ export const PROVIDER_PARSE_VERSIONS: Record<string, string> = {
   // re-priced from tokens on every read. (omp, the same parser, has carried
   // reported costs since reported-cost-v2 below.) Cached calls hold
   // costUSD: undefined, so they must re-parse once.
-  pi: 'cwd-project-path-v1-project-group-by-abs-v1-reported-cost-v1',
+  pi: 'cwd-project-path-v1-project-group-by-abs-v1-reported-cost-v1-account-channel-v1',
   // project-group-by-abs-v1: shared Pi/OMP serve grouping uses abs identity.
   // model-usage-v1: counts OMP side calls (`model_usage` entries: find, judge,
   // cache warming), so cached sessions must re-parse to gain them.
@@ -658,7 +662,7 @@ export const PROVIDER_PARSE_VERSIONS: Record<string, string> = {
   // were billed again as fresh input.
   // output-thoughts-v1: thoughts already inside candidates are not added again.
   qwen: 'cached-prompt-v1-output-thoughts-v1',
-  opencode: 'session-model-v1-archived-subtree-v1-billing-routes-v2-v2-legacy-union-v1-unknown-usage-v1-vertex-fallback-cost-v1',
+  opencode: 'account-channel-v1-session-model-v1-archived-subtree-v1-billing-routes-v2-v2-legacy-union-v1-unknown-usage-v1-vertex-fallback-cost-v1',
   // snapshot-db-v1: sessions.db estimates are replaced on re-parse, so an
   // estimate superseded by metrics no longer stays cached beside them.
   quickdesk: 'emf-sqlite-v2-est-cost-snapshot-db-v1',
@@ -1284,6 +1288,9 @@ function validateCall(c: unknown): c is CachedCall {
     && isOptionalNum(o['costUSD'])
     && isOptionalNum(o['fallbackCostUSD'])
     && isOptionalBool(o['isEstimated'])
+    && (o['billingChannel'] === undefined || o['billingChannel'] === 'openai-codex' || o['billingChannel'] === 'opencode-free' || o['billingChannel'] === 'local')
+    && (o['hermesBillingChannel'] === undefined || o['hermesBillingChannel'] === 'zai' || o['hermesBillingChannel'] === 'openai-codex')
+    && (o['hermesCostBasis'] === undefined || ['actual', 'estimated', 'calculated', 'included'].includes(o['hermesCostBasis'] as string))
     && isOptionalNum(o['activeDurationMs'])
     && isOptionalNum(o['activeGeneratedTokens'])
     && isOptionalNum(o['toolWaitMs'])
@@ -1493,7 +1500,7 @@ export async function isCacheCurrent(cache: SessionCache): Promise<boolean> {
  *  first in-range turn, never forwards, so there is nothing above the range to
  *  reach for. `startMs`/`endMs` are the range itself: a cached file the range
  *  cannot report on is then held as a {@link CacheStub}, not in full. */
-export type CacheLoadScope = { fromMonth: string; toMonth: string; startMs?: number; endMs?: number }
+export type CacheLoadScope = { signal?: AbortSignal; provider?: string; fromMonth: string; toMonth: string; startMs?: number; endMs?: number }
 
 export function monthScopeForRange(start: Date, end: Date): CacheLoadScope {
   return { fromMonth: monthKey(start.toISOString())!, toMonth: monthKey(end.toISOString())!, startMs: start.getTime(), endMs: end.getTime() }
@@ -1773,15 +1780,33 @@ async function loadShard(path: string): Promise<Record<string, CachedFile> | nul
   }
 }
 
-// The members of `rows` from one piece. Neighbouring members are read together,
+// The members of `rows` from one piece. The ranged memo stores validated JSON
+// text, not mutable parsed objects; a file fingerprint fences reuse.
+// Neighbouring members are read together,
 // up to SHARD_READ_CHUNK a read, into one reused buffer: Buffers are off-heap
 // memory only a GC returns, which shows up as RSS when members run to megabytes.
 async function readMembersAt(path: string, rows: Array<[string, IndexRow]>, scratch: { buf: Buffer } = { buf: Buffer.allocUnsafe(0) }): Promise<Map<string, CachedFile>> {
   const out = new Map<string, CachedFile>()
+  const now = Date.now()
+  const fingerprint = await memberShardFingerprint(path)
+  if (fingerprint === null) return out
+  evictShardMemo(now)
+  const missing = rows.filter(([key, row]) => {
+    const memoKey = memberMemoKey(path, key, row, fingerprint)
+    const hit = shardMemo.get(memoKey)
+    if (!hit) return true
+    shardMemo.delete(memoKey)
+    hit.usedAt = now
+    shardMemo.set(memoKey, hit)
+    if (hit.serialized === undefined) return true
+    out.set(key, JSON.parse(hit.serialized) as CachedFile)
+    return false
+  })
+  if (!missing.length) return await memberShardFingerprint(path) === fingerprint ? out : new Map()
   try {
     const handle = await open(path, 'r')
     try {
-      const sorted = [...rows].sort((a, b) => a[1].offset - b[1].offset)
+      const sorted = [...missing].sort((a, b) => a[1].offset - b[1].offset)
       for (let i = 0; i < sorted.length;) {
         const from = sorted[i]![1].offset
         let j = i + 1
@@ -1797,7 +1822,18 @@ async function readMembersAt(path: string, rows: Array<[string, IndexRow]>, scra
           if (!split || split[0] !== key) continue
           try {
             const file: unknown = JSON.parse(split[1])
-            if (validateCachedFile(file)) out.set(key, file)
+            if (validateCachedFile(file)) {
+              out.set(key, file)
+              if (row.length <= SHARD_MEMO_MAX_BYTES) {
+                const memoKey = memberMemoKey(path, key, row, fingerprint)
+                const previous = shardMemo.get(memoKey)
+                if (previous) shardMemoBytes -= previous.bytes
+                shardMemo.delete(memoKey)
+                shardMemo.set(memoKey, { files: {}, serialized: split[1], bytes: row.length, usedAt: now })
+                shardMemoBytes += row.length
+                evictShardMemo(now)
+              }
+            }
           } catch { /* a malformed member re-parses */ }
         }
         i = j
@@ -1806,7 +1842,7 @@ async function readMembersAt(path: string, rows: Array<[string, IndexRow]>, scra
       await handle.close()
     }
   } catch { /* unreadable: the caller treats every wanted member as gone */ }
-  return out
+  return await memberShardFingerprint(path) === fingerprint ? out : new Map()
 }
 
 // Shards a resident process (codeburn serve) keeps parsed between requests,
@@ -1824,9 +1860,20 @@ async function readMembersAt(path: string, rows: Array<[string, IndexRow]>, scra
 // request pays a cold parse and a cold scan.
 const SHARD_MEMO_MAX_BYTES = 64 * 1024 * 1024
 const SHARD_MEMO_MAX_AGE_MS = 10 * 60 * 1000
-type ShardMemoEntry = { files: Record<string, CachedFile>; bytes: number; usedAt: number }
+type ShardMemoEntry = { files: Record<string, CachedFile>; serialized?: string; bytes: number; usedAt: number }
 const shardMemo = new Map<string, ShardMemoEntry>()
 let shardMemoBytes = 0
+
+async function memberShardFingerprint(path: string): Promise<string | null> {
+  try {
+    const s = await stat(path)
+    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`
+  } catch { return null }
+}
+
+function memberMemoKey(path: string, key: string, row: IndexRow, fingerprint: string): string {
+  return `member\0${path}\0${fingerprint}\0${key}\0${row.offset}\0${row.length}`
+}
 
 export function clearShardMemo(): void {
   shardMemo.clear()
@@ -1911,8 +1958,9 @@ export async function loadCache(scope?: CacheLoadScope, dropStale = false): Prom
     await migrateMonthShardCache(dir)
     envelope = await readEnvelope(dir)
   }
+  scope?.signal?.throwIfAborted()
   if (!envelope) return afterMissingShardCache()
-  const scopeKey = scope ? `${scope.fromMonth}..${scope.toMonth}` : 'all'
+  const scopeKey = scope ? `${scope.provider ?? 'all'}:${scope.fromMonth}..${scope.toMonth}` : 'all'
   if (cacheMemo && cacheMemo.dir === dir && cacheMemo.nonce === envelope.nonce
     && (cacheMemo.scope === 'all' || cacheMemo.scope === scopeKey)) {
     if (scope) await coverRange(cacheMemo.cache, scope.startMs ?? -Infinity, scope.endMs ?? Infinity)
@@ -1950,19 +1998,23 @@ export async function loadCache(scope?: CacheLoadScope, dropStale = false): Prom
     // already agrees with.
     cache.providers[provider] = section
     state.fingerprints.set(provider, meta.envFingerprint)
-    // Durable providers are ALWAYS loaded in full, by name as well as by the
+    // Durable providers in the scan always load in full, by name and by the
     // envelope flag: copilot's serve-time reconciliation pairs store rows and
     // retires residuals over the complete cached serve set, so a scoped load
     // of a copilot section persisted before the durable stamp landed would
     // make pairing range-dependent. The name check closes that window.
     const durable = meta.durable === true || DURABLE_PROVIDER_NAMES.has(provider)
     const stale = meta.envFingerprint !== computeEnvFingerprint(provider)
-    const full = !scope || durable || stale
-    const stubbed = !full && ranged !== null && !FULL_LOAD_PROVIDER_NAMES.has(provider)
+    const skip = scope?.provider && scope.provider !== 'all' && scope.provider !== provider
+    const full = !scope || (!skip && (durable || stale))
+    const stubbed = !skip && !full && ranged !== null && !FULL_LOAD_PROVIDER_NAMES.has(provider)
     if (stubbed) state.covered = ranged
     reads.push(loadProvider(state, provider, section, meta.index, full ? null : scope!, stubbed ? ranged : null, dropStale && stale && !durable))
   }
+  // All providers must settle before the next request starts. A cancelled
+  // ranged reader may stop between pieces, but must never seed cacheMemo.
   await Promise.all(reads)
+  scope?.signal?.throwIfAborted()
   state.scope = scopeKey
   cacheMemo = { dir, nonce: envelope.nonce, scope: scopeKey, cache }
   return cache
@@ -1987,6 +2039,13 @@ async function loadProvider(state: CacheState, provider: string, section: Provid
   state.base.set(provider, base)
   // Unreadable: its files re-parse, and the save publishes a fresh index.
   if (!index) markPathDirty(state, provider, ALL_PATHS)
+  // Preserve the original index and order on publication, without decoding
+  // unrelated providers' pieces or dedup keys on a single-provider scan.
+  if (scope?.provider && scope.provider !== 'all' && scope.provider !== provider) {
+    state.visible.set(provider, new Set())
+    state.hidden.set(provider, { section, byPath: base.rows })
+    return
+  }
   const visible = scope ? visibleMonths(base.rows, scope) : null
   state.visible.set(provider, visible)
   const stubs = ranged ? new Map<string, CacheStub>() : undefined
@@ -1996,11 +2055,15 @@ async function loadProvider(state: CacheState, provider: string, section: Provid
 
   const inFull = new Map<string, Array<[string, IndexRow]>>()
   const asStubs = new Map<string, Array<[string, IndexRow]>>()
+  // A rollout may have been touched long after its last call. The parser
+  // considers such files live by mtime. Retain their fingerprint and keys
+  // even if their billing month is hidden, including on same-month widening.
+  const codexFloor = provider === 'codex' && scope && ranged ? Date.parse(scope.fromMonth + '-01T00:00:00Z') : Infinity
   for (const [path, row] of base.rows) {
     // The parser replaces a stale section on first use, keeping only entries
     // whose source is gone or that are durable (getOrCreateProviderSection), so
     // other present ones stay on disk.
-    if ((visible && !visible.has(row.month)) || (stale && !isDurableCachedSource(provider, path, (row.flags & ROW_DURABLE) !== 0) && existsSync(path))) hidden.set(path, row)
+    if ((visible && !visible.has(row.month) && row.fingerprint.mtimeMs < codexFloor) || (stale && !isDurableCachedSource(provider, path, (row.flags & ROW_DURABLE) !== 0) && existsSync(path))) hidden.set(path, row)
     else if (!ranged || fileNeeded(path, row, ranged.startMs, ranged.endMs)) pushTo(inFull, row.day, [path, row])
     else pushTo(asStubs, row.day, [path, row])
   }
@@ -2012,6 +2075,7 @@ async function loadProvider(state: CacheState, provider: string, section: Provid
   const whole = ranged ? [] : [...inFull.keys()].map(day => base.pieces[day] ? loadShardMemoized(state.dir, base.pieces[day]!) : null)
   const scratch = { buf: Buffer.allocUnsafe(0) }
   for (const [i, [day, rows]] of [...inFull].entries()) {
+    if (ranged && scope?.signal?.aborted) return
     const name = base.pieces[day]
     let files: Map<string, CachedFile> | Record<string, CachedFile> | null = null
     if (!ranged) files = await whole[i] ?? null
@@ -2023,6 +2087,7 @@ async function loadProvider(state: CacheState, provider: string, section: Provid
     }
   }
   for (const [day, rows] of asStubs) {
+    if (scope?.signal?.aborted) return
     const lists = base.pieces[day] ? await readKeyLists(state.dir, base.pieces[day]!, rows) : null
     for (const [path, row] of rows) {
       const list = lists?.get(path)
@@ -2909,7 +2974,7 @@ const LOCK_WAIT_MAX_MS = 10 * 60_000
 const LOCK_POLL_MS = 250
 
 type LockRecord = { pid: number; at: number }
-export type HydrationHandle = { waited: boolean; release: () => Promise<void> }
+export type HydrationHandle = { waited: boolean; timedOut?: boolean; release: () => Promise<void> }
 
 const NOOP_HANDLE: HydrationHandle = { waited: false, release: async () => {} }
 
@@ -3005,7 +3070,7 @@ function sleep(ms: number): Promise<void> {
  *  - `waited: false` with a no-op `release` → proceed with the parse unlocked
  *    (not cold, or the lock state was uncertain).
  */
-export async function beginColdHydration(isCold: boolean): Promise<HydrationHandle> {
+export async function beginColdHydration(isCold: boolean, waitMs?: number): Promise<HydrationHandle> {
   if (!isCold) return NOOP_HANDLE
   try {
     if (await writeOurLock()) { armSignalCleanup(); return releaseHandle }
@@ -3018,12 +3083,13 @@ export async function beginColdHydration(isCold: boolean): Promise<HydrationHand
       // leftover lock file: take over — clean the stale lock and re-acquire — so we
       // re-parse under our own lock and remove the leftover on release, instead of
       // leaving it for the next cold start to reclaim.
-      const deadline = Date.now() + LOCK_WAIT_MAX_MS
+      const deadline = Date.now() + (waitMs ?? LOCK_WAIT_MAX_MS)
       let takeover = false
+      let released = false
       while (Date.now() < deadline) {
         await sleep(LOCK_POLL_MS)
         const cur = await readLockRecord()
-        if (!cur) break
+        if (!cur) { released = true; break }
         if (Date.now() - cur.at >= LOCK_FRESH_MS) { takeover = true; break }
         if (!pidLooksAlive(cur.pid)) { takeover = true; break }
       }
@@ -3031,7 +3097,7 @@ export async function beginColdHydration(isCold: boolean): Promise<HydrationHand
         try { await unlink(lockPath()) } catch { /* another process may have; fine */ }
         if (await writeOurLock()) { armSignalCleanup(); return releaseHandle }
       }
-      return { waited: true, release: async () => {} }
+      return { waited: true, ...(waitMs !== undefined && !released && !takeover ? { timedOut: true } : {}), release: async () => {} }
     }
     // Stale, dead-pid, or unreadable lock: replace it and take over.
     try { await unlink(lockPath()) } catch { /* another process may have; fine */ }

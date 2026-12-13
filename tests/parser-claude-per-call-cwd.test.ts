@@ -90,6 +90,22 @@ describe('Claude per-call cwd', () => {
     expect(countSessions(onlyApp)).toBe(1)
   })
 
+  it('rejoins project splits only within the same device and provider', async () => {
+    await writeSession([
+      user('start', HOME, '2099-06-01T10:00:00.000Z'),
+      assistant('m1', HOME, '2099-06-01T10:00:01.000Z', 100),
+      assistant('m2', APP, '2099-06-01T10:00:02.000Z', 200),
+    ])
+    const projects = await parseAllSessions(RANGE, 'claude')
+    const acrossDevices = projects.map(project => ({ ...project, sessions: project.sessions.flatMap(session => [
+      { ...session, device: { id: 'one', name: 'One' } },
+      { ...session, device: { id: 'two', name: 'Two' } },
+    ]) }))
+    const rows = aggregateSessions(mergeProjectSplits(acrossDevices))
+    expect(rows).toHaveLength(2)
+    expect(rows.map(row => [row.device?.id, row.calls, row.inputTokens]).sort()).toEqual([['one', 2, 300], ['two', 2, 300]])
+  })
+
   it('keeps a cd into a subfolder of the same repository on the transcript project', async () => {
     const repo = join(tmpDir, 'repo')
     await mkdir(join(repo, '.git'), { recursive: true })

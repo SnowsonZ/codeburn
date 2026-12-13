@@ -132,6 +132,9 @@ export function buildAssistantCall(opts: {
 
   const model = data.modelID ?? data.model ?? 'unknown'
   const route = routeFromProviderField(data.providerID)?.id
+  // Subscription routes can also report zero. Require all three signals.
+  const free = opts.providerName === 'opencode' && data.providerID === 'opencode' && model.endsWith('-free') && data.cost === 0
+  const local = opts.providerName === 'opencode' && (data.providerID === 'local' || data.providerID === 'qwen4-local')
   let costUSD = calculateCost(
     model,
     tokens.input,
@@ -158,7 +161,8 @@ export function buildAssistantCall(opts: {
     cachedInputTokens: tokens.cacheRead,
     reasoningTokens: tokens.reasoning,
     webSearchRequests: 0,
-    costUSD,
+    costUSD: free ? 0 : costUSD,
+    ...(free ? { billingChannel: 'opencode-free' as const } : local ? { billingChannel: 'local' as const } : {}),
     ...(fallbackCostUSD ? { fallbackCostUSD } : {}),
     // A call with output but no usage recorded has unknown tokens, not zero.
     ...(allZero && costUSD === 0 ? { costIsEstimated: true } : {}),

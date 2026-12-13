@@ -71,6 +71,7 @@ type PiEntry = {
   }
   message?: {
     role?: string
+    provider?: string
     content?: Array<{ type?: string; text?: string; name?: string; arguments?: Record<string, unknown> }> | string
     model?: string
     responseId?: string
@@ -119,6 +120,7 @@ function modelUsageCall(entry: PiEntry, source: SessionSource, sessionId: string
   if (!timestamp) return null
   return {
     provider: source.provider,
+    ...(source.provider === 'pi' && entry.provider === 'openai-codex' ? { billingChannel: 'openai-codex' as const } : {}),
     model,
     inputTokens: input,
     outputTokens: output,
@@ -386,6 +388,7 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
         if (!timestamp) continue
         yield {
           provider: source.provider,
+          ...(source.provider === 'pi' && msg.provider === 'openai-codex' ? { billingChannel: 'openai-codex' as const } : {}),
           model,
           inputTokens: input,
           outputTokens: output,

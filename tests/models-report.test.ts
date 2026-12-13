@@ -132,6 +132,25 @@ function projectFromSessions(sessions: SessionSummary[]): ProjectSummary {
 }
 
 describe('aggregateModels', () => {
+  it('reports mode-specific totals and the Fast premium without doubling cached or reasoning tokens', async () => {
+    const fast = makeCall({ provider: 'codex', model: 'gpt-5.6-sol', input: 1000, output: 500, reasoning: 200, cacheRead: 200, costUSD: 0.02816 })
+    fast.speed = 'fast'
+    fast.usage.cachedInputTokens = 200
+    const standard = { ...fast, speed: 'standard' as const, costUSD: 0.01408 }
+    const flex = { ...fast, speed: 'flex' as const, costUSD: 0.00704 }
+    const project = makeProject([makeTurn('coding', [standard, fast]), makeTurn('testing', [flex])])
+    const [row] = JSON.parse(renderJson(await aggregateModels([project])))
+    expect(row.speedBreakdown).toMatchObject({
+      standard: { calls: 1, tokens: 1700, costUSD: 0.01408 },
+      fast: { calls: 1, tokens: 1700, costUSD: 0.02816 },
+      flex: { calls: 1, tokens: 1700, costUSD: 0.00704 },
+    })
+    expect(row.speedBreakdown.fast.premiumUSD).toBeCloseTo(0.01408, 10)
+    const task = await aggregateModels([project], { byTask: true, taskFilter: 'testing' })
+    expect(task[0]!.speedBreakdown).not.toHaveProperty('fast')
+    expect(task[0]!.speedBreakdown?.flex?.calls).toBe(1)
+  })
+
   it('groups by (provider, model) and sorts by cost descending in default mode', async () => {
     const project = makeProject([
       makeTurn('feature', [

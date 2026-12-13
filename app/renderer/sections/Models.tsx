@@ -3,18 +3,21 @@ import { useState, type ReactNode } from 'react'
 import { CliErrorPanel } from '../components/CliErrorPanel'
 import { EmptyNote } from '../components/EmptyState'
 import { seriesColorForModel } from '../components/ListRow'
+import { ModeComparison, PendingPrice, modeName } from '../components/SpeedUsage'
+import { Icon } from '../components/icons'
+import { hasPending, MODES } from '../lib/speedUsage'
 import { Panel } from '../components/Panel'
 import { SectionSkeleton } from '../components/Skeleton'
 import { SegTabs } from '../components/SegTabs'
 import { StaleBanner } from '../components/StaleBanner'
 import type { Section } from '../components/Sidebar'
-import { usePolled } from '../hooks/usePolled'
+import { polledMemoTimestamp, usePolled } from '../hooks/usePolled'
 import { formatCompact, formatUsd, isEstimatedCost } from '../lib/format'
 import { Usd, tokensOf } from '../components/Usd'
 import { codeburn } from '../lib/ipc'
 import { categoryFilters, modelFilters } from '../lib/investigation'
-import { reportMemoKey } from '../lib/reportMemoKey'
-import type { AuditRow, DateRange, ModelReportRow, Period } from '../lib/types'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
+import type { AuditRow, DateRange, DeviceAccountScope, ModelReportRow, Period, SpeedBreakdown } from '../lib/types'
 import { t } from '../i18n'
 import type { SettingsPane } from './Settings'
 import type { InvestigateRequest } from './Overview'
@@ -37,6 +40,8 @@ export function Models({
   onNavigate,
   onInvestigate,
   ready = true,
+  deviceAccountScope,
+  overviewModels,
 }: {
   period: Period
   provider: string
@@ -45,6 +50,8 @@ export function Models({
   onNavigate?: (section: Section, pane?: SettingsPane) => void
   onInvestigate?: (request: InvestigateRequest) => void
   ready?: boolean
+  deviceAccountScope?: DeviceAccountScope
+  overviewModels?: { key: string; rows: ModelReportRow[]; capturedAt: number }
 }) {
   const [lens, setLens] = useState<ModelsLens>('model')
   const onAddAlias = () => onNavigate?.('settings', 'aliases')
@@ -69,7 +76,7 @@ export function Models({
   return (
     <>
       {lens === 'audit' ? (
-        <AuditLens period={period} provider={provider} range={range} refreshToken={refreshToken} ready={ready} title={title} controls={controls} />
+        <AuditLens period={period} provider={provider} range={range} refreshToken={refreshToken} ready={ready} title={title} controls={controls} deviceAccountScope={deviceAccountScope} />
       ) : (
         <ModelsUsage
           period={period}
@@ -82,6 +89,8 @@ export function Models({
           ready={ready}
           title={title}
           controls={controls}
+          deviceAccountScope={deviceAccountScope}
+          overviewModels={overviewModels}
         />
       )}
     </>
@@ -99,6 +108,8 @@ function ModelsUsage({
   ready,
   title,
   controls,
+  deviceAccountScope,
+  overviewModels,
 }: {
   period: Period
   provider: string
@@ -110,14 +121,24 @@ function ModelsUsage({
   ready: boolean
   title: ReactNode
   controls: ReactNode
+  deviceAccountScope?: DeviceAccountScope
+  overviewModels?: { key: string; rows: ModelReportRow[]; capturedAt: number }
 }) {
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
+  const modelKey = reportMemoKey('models', period, provider, range, String(byTask), undefined, deviceAccountScope)
   const report = usePolled<ModelReportRow[]>(
-    () => range ? codeburn.getModels(period, provider, byTask, range) : codeburn.getModels(period, provider, byTask),
-    [period, provider, byTask, range?.from, range?.to, refreshToken],
-    { enabled: ready, memoKey: reportMemoKey('models', period, provider, range, String(byTask)) },
+    () => deviceAccountScope
+      ? codeburn.getModels(period, provider, byTask, range ?? undefined, undefined, deviceAccountScope)
+      : range ? codeburn.getModels(period, provider, byTask, range) : codeburn.getModels(period, provider, byTask),
+    [period, provider, byTask, range?.from, range?.to, refreshToken, scopeKey],
+    { enabled: ready, memoKey: modelKey, subscribeChanges: true },
   )
 
-  if (!report.data) {
+  const preview = !byTask && overviewModels?.key === modelKey ? overviewModels.rows : undefined
+  const reportAt = polledMemoTimestamp(modelKey) ?? report.lastSuccessAt
+  const usingPreview = preview !== undefined && (report.data == null || reportAt == null || overviewModels!.capturedAt > reportAt)
+  const rows = usingPreview ? preview : report.data
+  if (!rows) {
     if (report.error) return <CliErrorPanel error={report.error} subject={t('common.subject.modelUsage')} />
     return <SectionSkeleton label={t('models.skeleton.scanning')} rows={5} />
   }
@@ -125,9 +146,10 @@ function ModelsUsage({
   return (
     <>
       {report.error && <StaleBanner error={report.error} />}
+      {usingPreview && <div role="status">{t('models.overviewPreview')}</div>}
       <Panel className="scroll-x" title={title} right={controls}>
-        {report.data.length ? (
-          <ModelsTable rows={report.data} byTask={byTask} onAddAlias={onAddAlias} onInvestigate={onInvestigate} />
+        {rows.length ? (
+          <ModelsTable rows={rows} byTask={byTask} onAddAlias={onAddAlias} onInvestigate={onInvestigate} />
         ) : (
           <EmptyNote>{t('models.empty.noUsage')}</EmptyNote>
         )}
@@ -136,11 +158,7 @@ function ModelsUsage({
   )
 }
 
-// The audit lens checks the pricing math, not the token source: " est" marks a
-// row with no live pricing entry, or whose attributed cost diverges from a
-// straight rate x displayed-token recompute (fast-mode multipliers or the
-// 1-hour cache rate that calculateCost applies). The `~` marker in the other
-// lenses is the per-call estimated flag and is a separate signal.
+// Invoiced and included charges can differ from a token-rate estimate.
 function auditEstimated(row: AuditRow): boolean {
   if (!row.rates) return true
   return Math.abs(row.cost.recomputedTotalUSD - row.attributedCostUSD) > 0.005
@@ -154,6 +172,7 @@ function AuditLens({
   ready,
   title,
   controls,
+  deviceAccountScope,
 }: {
   period: Period
   provider: string
@@ -162,11 +181,15 @@ function AuditLens({
   ready: boolean
   title: ReactNode
   controls: ReactNode
+  deviceAccountScope?: DeviceAccountScope
 }) {
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
   const report = usePolled<AuditRow[]>(
-    () => range ? codeburn.getAudit(period, provider, range) : codeburn.getAudit(period, provider),
-    [period, provider, range?.from, range?.to, refreshToken],
-    { enabled: ready, memoKey: reportMemoKey('audit', period, provider, range) },
+    () => deviceAccountScope
+      ? codeburn.getAudit(period, provider, range ?? undefined, deviceAccountScope)
+      : range ? codeburn.getAudit(period, provider, range) : codeburn.getAudit(period, provider),
+    [period, provider, range?.from, range?.to, refreshToken, scopeKey],
+    { enabled: ready, subscribeChanges: true, memoKey: reportMemoKey('audit', period, provider, range, '', undefined, deviceAccountScope) },
   )
 
   if (!report.data) {
@@ -214,26 +237,75 @@ function AuditTable({ rows }: { rows: AuditRow[] }) {
   )
 }
 
-function AuditTableRow({ row }: { row: AuditRow }) {
-  const estimated = auditEstimated(row)
+function DetailToggle({ model, usage, open, toggle, audit = false }: {
+  model: string; usage?: SpeedBreakdown; open: boolean; toggle: () => void; audit?: boolean
+}) {
+  const modes = MODES.filter(mode => usage?.[mode])
+  if (!modes.length && !audit) return null
+  const label = audit ? t('speed.breakdown') : modes.map(modeName).join(' / ')
   return (
-    <tr>
-      <td title={row.model}>
-        <span className="mdot" style={{ display: 'inline-block', background: seriesColorForModel(row.modelDisplayName || row.model), marginRight: 8 }} />
-        {row.modelDisplayName}
-      </td>
-      <td>{fmtInt(row.calls)}</td>
-      <td>{formatCompact(row.raw.inputTokens)}</td>
-      <td>{formatCompact(row.raw.outputTokens)}</td>
-      <td>{formatCompact(row.raw.reasoningTokens)}</td>
-      <td>{formatCompact(row.displayed.outputTokens)}</td>
-      <td>{formatCompact(row.displayed.cacheWriteTokens)}</td>
-      <td>{formatCompact(row.displayed.cacheReadTokens)}</td>
-      <td>
-        {formatUsd(row.attributedCostUSD)}
-        {estimated ? <span className="est" title={t('models.audit.estimatedTitle')}>{t('models.audit.estimatedSuffix')}</span> : null}
-      </td>
-    </tr>
+    <button type="button" className="speed-toggle" aria-expanded={open} onClick={toggle}
+      aria-label={t(audit ? 'speed.parts' : 'speed.compare', { model })}>
+      {label}<Icon name="chevron-down" />
+    </button>
+  )
+}
+
+function CostBreakdown({ row }: { row: AuditRow }) {
+  const { cost } = row
+  const parts = [
+    [t('models.headers.input'), cost.input],
+    [t('models.headers.output'), cost.output],
+    [t('models.headers.cacheRead'), cost.cacheRead],
+    [t('speed.cacheWrite'), cost.cacheWrite],
+    ...(cost.webSearch ? [[t('speed.search'), cost.webSearch] as const] : []),
+    [t('speed.premium'), cost.fastPremium],
+    [t('speed.recomputed'), cost.recomputedTotalUSD],
+  ] as const
+  return (
+    <div role="group" aria-label={t('speed.breakdown')} className="cost-breakdown">
+      {parts.map(([label, value]) => <div key={label}>
+        <span>{label}</span>
+        <strong>{value == null || !row.rates ? '—' : formatUsd(value)}</strong>
+      </div>)}
+      {hasPending(row.speedBreakdown) ? <p>{t('speed.pendingNote')}</p>
+        : auditEstimated(row) && <p>{t('speed.recorded')}</p>}
+    </div>
+  )
+}
+
+function AuditTableRow({ row }: { row: AuditRow }) {
+  const [open, setOpen] = useState(false)
+  const pending = hasPending(row.speedBreakdown) || (!row.speedBreakdown && !row.rates && row.attributedCostUSD === 0)
+  const estimated = !pending && auditEstimated(row)
+  return (
+    <>
+      <tr>
+        <td title={row.model}>
+          <span className="mdot" style={{ display: 'inline-block', background: seriesColorForModel(row.modelDisplayName || row.model), marginRight: 8 }} />
+          {row.modelDisplayName}
+          <span className="speed-subline">{row.providerDisplayName}
+            <DetailToggle audit model={row.modelDisplayName} open={open} toggle={() => setOpen(!open)} />
+          </span>
+        </td>
+        <td>{fmtInt(row.calls)}</td>
+        <td>{formatCompact(row.raw.inputTokens)}</td>
+        <td>{formatCompact(row.raw.outputTokens)}</td>
+        <td>{formatCompact(row.raw.reasoningTokens)}</td>
+        <td>{formatCompact(row.displayed.outputTokens)}</td>
+        <td>{formatCompact(row.displayed.cacheWriteTokens)}</td>
+        <td>{formatCompact(row.displayed.cacheReadTokens)}</td>
+        <td>
+          {(!pending || row.attributedCostUSD > 0) && formatUsd(row.attributedCostUSD)}
+          {pending && <PendingPrice />}
+          {estimated ? <span className="est" title={t('models.audit.estimatedTitle')}>{t('models.audit.estimatedSuffix')}</span> : null}
+        </td>
+      </tr>
+      {open && <tr className="mode-detail"><td colSpan={9}>
+        <CostBreakdown row={row} />
+        {row.speedBreakdown && <ModeComparison usage={row.speedBreakdown} />}
+      </td></tr>}
+    </>
   )
 }
 
@@ -300,13 +372,10 @@ function ModelsByTaskTable({ rows, onAddAlias, onInvestigate }: {
 }
 
 function ModelTableRow({ row, onAddAlias, onInvestigate }: { row: ModelReportRow; onAddAlias: () => void; onInvestigate?: (request: InvestigateRequest) => void }) {
-  const unpriced = row.costUSD === 0 && row.savingsUSD === 0
+  const [open, setOpen] = useState(false)
+  const pending = hasPending(row.speedBreakdown)
+  const unpriced = row.costUSD === 0 && row.savingsUSD === 0 && (pending || !row.speedBreakdown)
   const cellClass = unpriced ? 'dim' : undefined
-  // Calls and token columns are observed usage, not a pricing artifact: a
-  // model with no pricing entry still made real calls and burned real
-  // input/output/cache-read tokens, so they render at full weight. Only
-  // cost/saved collapse to dashes behind the alias affordance — there is no
-  // attributed cost to show for them.
   const dotStyle = {
     display: 'inline-block',
     background: seriesColorForModel(row.modelDisplayName || row.model),
@@ -317,27 +386,35 @@ function ModelTableRow({ row, onAddAlias, onInvestigate }: { row: ModelReportRow
   const drillModelKeys = [row.modelDisplayName].filter(Boolean)
 
   return (
-    <tr>
-      <td className={cellClass} title={row.model}>
-        <span className="mdot" style={dotStyle} />
-        {onInvestigate ? (
-          <button type="button" className="ov-link" title={t('models.viewSessionsFor', { name: row.modelDisplayName })} onClick={() => onInvestigate({ filters: modelFilters(drillModelKeys) })}>{row.modelDisplayName}</button>
-        ) : row.modelDisplayName}
-        {unpriced ? (
-          <>
-            {' '}
-            <button type="button" className="alias" onClick={onAddAlias}>{t('models.addAlias')}</button>
-          </>
-        ) : null}
-        <span style={{ ...providerTagStyle, display: 'block', marginTop: 2, paddingLeft: 16 }}>{row.providerDisplayName}</span>
-      </td>
-      <td>{fmtInt(row.calls)}</td>
-      <td>{formatCompact(row.inputTokens)}</td>
-      <td>{formatCompact(row.outputTokens)}</td>
-      <td>{formatCompact(row.cacheReadTokens)}</td>
-      <td className={cellClass}>{unpriced ? '—' : <Usd value={row.costUSD} tokens={tokensOf(row)} estimated={isEstimatedCost(row.costUSD, row.estimatedCostUSD)} />}</td>
-      <td className={unpriced ? 'dim' : row.savingsUSD > 0 ? 'pos' : undefined}>{unpriced ? '—' : formatUsd(row.savingsUSD)}</td>
-    </tr>
+    <>
+      <tr>
+        <td className={cellClass} title={row.model}>
+          <span className="mdot" style={dotStyle} />
+          {onInvestigate ? (
+            <button type="button" className="ov-link" title={t('models.viewSessionsFor', { name: row.modelDisplayName })} onClick={() => onInvestigate({ filters: modelFilters(drillModelKeys) })}>{row.modelDisplayName}</button>
+          ) : row.modelDisplayName}
+          {unpriced ? (
+            <>
+              {' '}
+              <button type="button" className="alias" onClick={onAddAlias}>{t('models.addAlias')}</button>
+            </>
+          ) : null}
+          <span className="speed-subline">{row.providerDisplayName}
+            <DetailToggle model={row.modelDisplayName} usage={row.speedBreakdown} open={open} toggle={() => setOpen(!open)} />
+          </span>
+        </td>
+        <td>{fmtInt(row.calls)}</td>
+        <td>{formatCompact(row.inputTokens)}</td>
+        <td>{formatCompact(row.outputTokens)}</td>
+        <td>{formatCompact(row.cacheReadTokens)}</td>
+        <td className={cellClass}>
+          {unpriced ? !pending && '—' : <Usd value={row.costUSD} tokens={tokensOf(row)} estimated={isEstimatedCost(row.costUSD, row.estimatedCostUSD)} />}
+          {pending && <PendingPrice />}
+        </td>
+        <td className={unpriced ? 'dim' : row.savingsUSD > 0 ? 'pos' : undefined}>{unpriced ? '—' : formatUsd(row.savingsUSD)}</td>
+      </tr>
+      {open && row.speedBreakdown && <tr className="mode-detail"><td colSpan={7}><ModeComparison usage={row.speedBreakdown} /></td></tr>}
+    </>
   )
 }
 
@@ -347,7 +424,8 @@ function ModelGroupRow({ rows, onAddAlias, onInvestigate }: { rows: ModelReportR
   const costUSD = rows.reduce((sum, row) => sum + row.costUSD, 0)
   const savingsUSD = rows.reduce((sum, row) => sum + row.savingsUSD, 0)
   const estimatedCostUSD = rows.reduce((sum, row) => sum + (row.estimatedCostUSD ?? 0), 0)
-  const unpriced = costUSD === 0 && savingsUSD === 0
+  const pending = rows.some(row => hasPending(row.speedBreakdown))
+  const unpriced = costUSD === 0 && savingsUSD === 0 && (pending || rows.every(row => !row.speedBreakdown))
   const drillModelKeys = [...new Set(rows.map(row => row.modelDisplayName))].filter(Boolean)
 
   return (
@@ -373,31 +451,43 @@ function ModelGroupRow({ rows, onAddAlias, onInvestigate }: { rows: ModelReportR
       <td aria-label={t('models.aggregate.noInput')} />
       <td aria-label={t('models.aggregate.noOutput')} />
       <td aria-label={t('models.aggregate.noCacheRead')} />
-      <td className={unpriced ? 'dim' : undefined}>{unpriced ? '—' : <Usd value={costUSD} estimated={isEstimatedCost(costUSD, estimatedCostUSD)} />}</td>
+      <td className={unpriced ? 'dim' : undefined}>
+        {unpriced ? !pending && '—' : <Usd value={costUSD} estimated={isEstimatedCost(costUSD, estimatedCostUSD)} />}
+        {pending && <PendingPrice />}
+      </td>
       <td className={unpriced ? 'dim' : savingsUSD > 0 ? 'pos' : undefined}>{unpriced ? '—' : formatUsd(savingsUSD)}</td>
     </tr>
   )
 }
 
 function ModelTaskRow({ row, onInvestigate }: { row: ModelReportRow; onInvestigate?: (request: InvestigateRequest) => void }) {
-  const unpriced = row.costUSD === 0 && row.savingsUSD === 0
+  const [open, setOpen] = useState(false)
+  const pending = hasPending(row.speedBreakdown)
+  const unpriced = row.costUSD === 0 && row.savingsUSD === 0 && (pending || !row.speedBreakdown)
   const cellClass = unpriced ? 'dim' : undefined
 
   return (
-    <tr className="model-task-row">
-      <td className={cellClass}>
-        {onInvestigate && row.category ? (
-          <button type="button" className="ov-link" title={t('models.viewCategorySessions', { category: row.category })} onClick={() => onInvestigate({ filters: categoryFilters(row.category!) })}>{row.category ?? 'general'}</button>
-        ) : row.category ?? 'general'}
-      </td>
-      <td>{fmtInt(row.calls)}</td>
-      {/* Observed usage renders even for unpriced models — see ModelTableRow. */}
-      <td>{formatCompact(row.inputTokens)}</td>
-      <td>{formatCompact(row.outputTokens)}</td>
-      <td>{formatCompact(row.cacheReadTokens)}</td>
-      <td className={cellClass}>{unpriced ? '—' : <Usd value={row.costUSD} tokens={tokensOf(row)} estimated={isEstimatedCost(row.costUSD, row.estimatedCostUSD)} />}</td>
-      <td className={unpriced ? 'dim' : row.savingsUSD > 0 ? 'pos' : undefined}>{unpriced ? '—' : formatUsd(row.savingsUSD)}</td>
-    </tr>
+    <>
+      <tr className="model-task-row">
+        <td className={cellClass}>
+          {onInvestigate && row.category ? (
+            <button type="button" className="ov-link" title={t('models.viewCategorySessions', { category: row.category })} onClick={() => onInvestigate({ filters: categoryFilters(row.category!) })}>{row.category ?? 'general'}</button>
+          ) : row.category ?? 'general'}
+          <DetailToggle model={row.category ?? 'general'} usage={row.speedBreakdown} open={open} toggle={() => setOpen(!open)} />
+        </td>
+        <td>{fmtInt(row.calls)}</td>
+        {/* Observed usage renders even for unpriced models — see ModelTableRow. */}
+        <td>{formatCompact(row.inputTokens)}</td>
+        <td>{formatCompact(row.outputTokens)}</td>
+        <td>{formatCompact(row.cacheReadTokens)}</td>
+        <td className={cellClass}>
+          {unpriced ? !pending && '—' : <Usd value={row.costUSD} tokens={tokensOf(row)} estimated={isEstimatedCost(row.costUSD, row.estimatedCostUSD)} />}
+          {pending && <PendingPrice />}
+        </td>
+        <td className={unpriced ? 'dim' : row.savingsUSD > 0 ? 'pos' : undefined}>{unpriced ? '—' : formatUsd(row.savingsUSD)}</td>
+      </tr>
+      {open && row.speedBreakdown && <tr className="mode-detail"><td colSpan={7}><ModeComparison usage={row.speedBreakdown} /></td></tr>}
+    </>
   )
 }
 

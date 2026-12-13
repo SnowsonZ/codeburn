@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
 import { isColdHydrating } from './components/CliErrorPanel'
 import { EmptyNote } from './components/EmptyState'
@@ -11,8 +11,9 @@ import { SplashThenNudge } from './components/StarNudge'
 import { UpdateBanner } from './components/UpdateBanner'
 import { rangeLabel, TopBar } from './components/TopBar'
 import { Window } from './components/Window'
-import { clearPolledMemo, hasPolledMemo, pausePolledPersistence, polledMemoTimestamp, primePolledMemo, usePolled, usePolledInFlight } from './hooks/usePolled'
+import { clearPolledMemo, hasPolledMemo, isCompleteReport, pausePolledPersistence, polledMemoEpoch, polledMemoTimestamp, primePolledMemo, primeStalePolledMemo, sharedPolledRequest, sharedPolledVersion, usePolled, usePolledInFlight } from './hooks/usePolled'
 import { readDailyBudget } from './lib/budget'
+import { hasPending } from './lib/speedUsage'
 import { formatCompact, formatUsd, setActiveCurrency, shortenProjectPath } from './lib/format'
 import {
   EMPTY_FILTERS,
@@ -33,16 +34,17 @@ import {
   type NavState,
 } from './lib/navHistory'
 import { motionClass } from './lib/motion'
-import { clearOverviewHeadlines, readOverviewHeadline, writeOverviewHeadline } from './lib/overviewSnapshot'
+import { clearOverviewHeadlines, readOverviewHeadline, writeOverviewHeadline, type OverviewHeadlineSnapshot } from './lib/overviewSnapshot'
 import { codeburn, normalizeCliError } from './lib/ipc'
 import { showToast } from './lib/toast'
 import { effectiveLocale, isLocaleChoice, LocaleContext, setCurrentLocale, t, type Locale, type LocaleChoice } from './i18n'
 import { trackEvent } from './lib/track'
 import { isIdeHost, isMacPlatform, isModifierChord, shortcutLabel } from './lib/platform'
-import { localDateKey, PERIOD_LABELS } from './lib/period'
+import { localDateKey, periodWindowStart, PERIOD_LABELS, sliceDailyToPeriod } from './lib/period'
 import { generationAt } from './lib/generation'
 import { detectedProviders as detectedProviderList, providerLabel, readDisabledProviders, type DetectedProvider } from './lib/providers'
-import { reportMemoKey } from './lib/reportMemoKey'
+import { deviceAccountScopeKey, reportMemoKey } from './lib/reportMemoKey'
+import { fetchSessionReport } from './lib/sessionReport'
 import { persistRefreshValue, readRefreshValue, resolveCadenceMs, useOnBattery, RefreshCadenceContext, type RefreshCadence } from './lib/refreshCadence'
 import { OverviewContent, type InvestigateRequest } from './sections/Overview'
 import { OptimizeContent } from './sections/Optimize'
@@ -55,7 +57,9 @@ import { Plans } from './sections/Plans'
 import { Settings, type SettingsPane } from './sections/Settings'
 import { SpendContent } from './sections/Spend'
 import { PluginsSection } from './sections/Plugins'
-import type { DateRange, MenubarPayload, ModelReportRow, Period, Scope } from './lib/types'
+import type { AccountChoice, DateRange, DeviceAccountScope, MenubarPayload, ModelReportRow, Period, Scope } from './lib/types'
+import { AccountPicker } from './components/AccountPicker'
+import { DevicePicker, type DevicePickerItem } from './components/DevicePicker'
 import { Icon } from './components/icons'
 import { IdeScopePicker } from './components/IdeScopePicker'
 import { ProjectScopePicker, type TransientProject } from './components/ProjectScopePicker'
@@ -164,13 +168,25 @@ const STANDARD_PERIODS: Period[] = ['today', 'week', '30days', 'month', 'all', '
 // Instant-switch memo key for an overview result. Shared by the overview poll
 // and the provider prefetcher so the two never drift out of sync. Exported so
 // the prefetch-storm test can assert warmed keys survive between polls.
-export function overviewMemoKey(provider: string, period: Period, range: DateRange | null, configSource: string | null, scope: Scope = 'local', now = new Date()): string {
-  const boundary = period === 'today'
+export function overviewMemoKey(
+  provider: string,
+  period: Period,
+  range: DateRange | null,
+  configSource: string | null,
+  scope: Scope = 'local',
+  now = new Date(),
+  deviceAccountScope?: DeviceAccountScope | null,
+): string {
+  const boundary = !range && codeburn?.onDataChanged
     ? localDateKey(now)
-    : period === 'month'
-      ? `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-      : ''
-  return `overview|${provider}|${period}|${range?.from ?? ''}-${range?.to ?? ''}|${configSource ?? ''}|${scope}|${boundary}`
+    : period === 'today'
+      ? localDateKey(now)
+      : period === 'month'
+        ? `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+        : ''
+  const base = `overview|${provider}|${period}|${range?.from ?? ''}-${range?.to ?? ''}|${configSource ?? ''}|${scope}|${boundary}`
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
+  return scopeKey ? `${base}|${scopeKey}` : base
 }
 
 /** Exact report identities that make a top-level destination complete enough
@@ -183,20 +199,21 @@ export function selectedReportMemoKeys(
   range: DateRange | null,
   activeOverviewKey: string,
   disabledProviders: Iterable<string> = readDisabledProviders(),
+  deviceAccountScope?: DeviceAccountScope | null,
 ): string[] {
   if (section === 'overview' || section === 'pullRequests') return [activeOverviewKey]
-  if (section === 'sessions') return [reportMemoKey('sessions', period, provider, range)]
-  if (section === 'spend') return [activeOverviewKey, reportMemoKey('spendflow', period, provider, range)]
+  if (section === 'sessions') return [reportMemoKey('sessions', period, provider, range, '', undefined, deviceAccountScope)]
+  if (section === 'spend') return [activeOverviewKey, reportMemoKey('spendflow', period, provider, range, '', undefined, deviceAccountScope)]
   if (section === 'optimize') return [
     activeOverviewKey,
-    reportMemoKey('optimize', period, provider, range),
-    reportMemoKey('yield', period, provider, range),
+    reportMemoKey('optimize', period, provider, range, '', undefined, deviceAccountScope),
+    reportMemoKey('yield', period, provider, range, '', undefined, deviceAccountScope),
   ]
-  if (section === 'models') return [reportMemoKey('models', period, provider, range, 'false')]
-  if (section === 'compare') return [reportMemoKey('comparemodels', period, provider, range)]
+  if (section === 'models') return [reportMemoKey('models', period, provider, range, 'false', undefined, deviceAccountScope)]
+  if (section === 'compare') return [reportMemoKey('comparemodels', period, provider, range, '', undefined, deviceAccountScope)]
   if (section === 'plans') return [
     `quota-agy-usage-v1|${[...disabledProviders].sort().join(',')}`,
-    reportMemoKey('plans', period),
+    reportMemoKey('plans', period, 'all', null, '', undefined, deviceAccountScope),
   ]
   return []
 }
@@ -257,6 +274,22 @@ function initialProjectFiltered(): boolean {
 
 function persistProjectFiltered(active: boolean): void {
   try { globalThis.localStorage?.setItem('codeburn.projectFiltered', active ? '1' : '0') } catch { /* storage can be unavailable */ }
+}
+
+function readPersistedStringArray(key: string): string[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(key)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : []
+  } catch { return [] }
+}
+
+function persistStringArray(key: string, values: string[]): void {
+  try {
+    if (values.length > 0) globalThis.localStorage?.setItem(key, JSON.stringify(values))
+    else globalThis.localStorage?.removeItem(key)
+  } catch { /* storage can be unavailable */ }
 }
 
 export function refreshedLabel(lastSuccessAt: number | null, loading: boolean, now: number): string {
@@ -343,10 +376,18 @@ const NAV_SECTIONS = new Set<string>(['overview', 'sessions', 'pullRequests', 's
  *  the destination data lands), else the plain defaults. */
 function initialNavState(): NavState {
   const restored = readPersistedNavState()
+  const savedDevices = readPersistedStringArray('codeburn.selectedDevices')
+  const savedAccounts = readPersistedStringArray('codeburn.selectedAccounts')
   if (restored
     && NAV_SECTIONS.has(restored.section)
     && isPeriod(restored.period)) {
-    return { ...restored, range: restored.range ?? null, filters: restored.filters ?? EMPTY_FILTERS }
+    return {
+      ...restored,
+      range: restored.range ?? null,
+      filters: restored.filters ?? EMPTY_FILTERS,
+      devices: restored.devices ?? savedDevices,
+      accounts: restored.accounts ?? savedAccounts,
+    }
   }
   return {
     section: 'overview',
@@ -357,6 +398,8 @@ function initialNavState(): NavState {
     sessionId: null,
     sort: 'cost',
     visibleCount: INITIAL_VISIBLE,
+    devices: savedDevices,
+    accounts: savedAccounts,
   }
 }
 
@@ -370,8 +413,85 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   const historyRef = useRef(history)
   historyRef.current = history
 
+  const [ready, setReady] = useState(false)
+  const [sessionsBootResolved, setSessionsBootResolved] = useState(false)
+  const [knownDevices, setKnownDevices] = useState<DevicePickerItem[]>([])
+  const [knownAccounts, setKnownAccounts] = useState<AccountChoice[]>([])
+  const linkedCatalogScope = useRef<string | null>(null)
   const { section, period, provider, filters, sessionId: openSessionId } = nav
+  const { intervalMs: refreshIntervalMs } = useContext(RefreshCadenceContext)
+  const selectedDevices = nav.devices ?? []
+  const selectedAccounts = nav.accounts ?? []
+  const coldTodaySessions = !!codeburn.getSessionsWithStatus && !ready && section === 'sessions'
+    && period === 'today' && !filtersActive(filters)
+  const onSessionsBootResolved = useCallback(() => { setSessionsBootResolved(true); setReady(true) }, [])
+  // Until a catalog is known, an initial unfiltered Sessions view must include
+  // all devices. Keep that scope stable after the first result resolves.
+  // A configured Hub uses the all-device scope from the first request. A
+  // local bootstrap would briefly show only one device and block the real read.
+  const bootAllDevices = useRef(codeburn.hasConfiguredHubs === true)
+  if (coldTodaySessions) bootAllDevices.current = true
   const customRange = nav.range
+  const deviceAccountScope = useMemo<DeviceAccountScope | undefined>(() => {
+    const devices = selectedDevices.filter(d => d && d !== 'all')
+    const accounts = selectedAccounts.filter(a => a && a !== 'all')
+    const hasMultiDevice = bootAllDevices.current || knownDevices.length > 1 || knownDevices.some(device => device.local === false)
+    if (devices.length === 0 && accounts.length === 0) {
+      return hasMultiDevice ? { devices: ['all'] } : undefined
+    }
+    return {
+      ...(devices.length > 0 ? { devices } : hasMultiDevice ? { devices: ['all'] } : {}),
+      ...(accounts.length > 0 ? { accounts } : {}),
+    }
+  }, [selectedDevices, selectedAccounts, knownDevices, coldTodaySessions])
+  const deviceAccountKey = deviceAccountScopeKey(deviceAccountScope)
+  // Overview sleeps on these pages. A mirror landing can introduce the very
+  // first remote device, so refresh its lightweight catalog independently of
+  // any expensive report and let the scope-key change refresh the visible one.
+  useEffect(() => {
+    if (!ready || !codeburn.onDataChanged || !codeburn.hubStatus || (section !== 'sessions' && section !== 'models')) return
+    let stopped = false, dirty = true, running = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const schedule = () => {
+      if (!stopped && !running && timer == null && document.visibilityState !== 'hidden') timer = setTimeout(drain, 200)
+    }
+    const drain = () => {
+      timer = null
+      if (stopped || !dirty || document.visibilityState === 'hidden') return
+      dirty = false; running = true
+      void codeburn.hubStatus!().then(status => {
+        if (stopped || !Array.isArray(status.mirroredDevices)) return
+        const remoteAccounts = status.mirroredDevices.flatMap(device => device.accounts ?? [])
+          .filter(account => account?.id && account.provider && account.label)
+        if (remoteAccounts.length) setKnownAccounts(previous => {
+          if (linkedCatalogScope.current !== null) return previous
+          const merged = new Map(previous.map(account => [account.id, account]))
+          for (const account of remoteAccounts) if (!merged.has(account.id)) merged.set(account.id, account)
+          const next = [...merged.values()]
+          return JSON.stringify(previous) === JSON.stringify(next) ? previous : next
+        })
+        setKnownDevices(previous => {
+          const local = previous.filter(device => device.local)
+          const localIds = new Set(local.map(device => device.id))
+          const remote = status.mirroredDevices!.filter(device => device.id && !localIds.has(device.id))
+            .map(device => ({ id: device.id, name: device.name, local: false, online: device.online, lastSyncAt: device.lastSyncAt }))
+          const next = [...local, ...remote]
+          return JSON.stringify(previous) === JSON.stringify(next) ? previous : next
+        })
+      }).catch(() => { /* retain the last known catalog until the next event */ }).finally(() => {
+        running = false
+        if (dirty) schedule()
+      })
+    }
+    const unsubscribe = refreshIntervalMs == null ? undefined : codeburn.onDataChanged(event => {
+      if (event.source !== 'mirror') return
+      dirty = true; schedule()
+    })
+    const onVisible = () => { if (dirty) schedule() }
+    document.addEventListener('visibilitychange', onVisible)
+    schedule()
+    return () => { stopped = true; if (timer != null) clearTimeout(timer); unsubscribe?.(); document.removeEventListener('visibilitychange', onVisible) }
+  }, [ready, section, refreshIntervalMs])
   const [settingsPane, setSettingsPane] = useState<SettingsPane>('general')
   const [providerCatalog, setProviderCatalog] = useState<{
     key: string | null
@@ -437,6 +557,8 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     setNav(result.state)
   }, [])
 
+  useLayoutEffect(() => { codeburn.setActivePage?.(section) }, [section])
+
   // Best-effort restart restore of the app position (section, selection,
   // drawer): the snapshot revalidates lazily — the Sessions drawer closes
   // itself when its session is no longer in the reloaded population.
@@ -464,23 +586,120 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   // a provider/config filter, so onScopeChange forces provider='all' and clears
   // the config scope before this poll runs. Passing scope='local' produces the
   // same flag-free argv as before, so local users are unaffected.
-  const activeOverviewKey = overviewMemoKey(provider, period, customRange, claudeConfigSource, scope, new Date())
+  const activeOverviewKey = overviewMemoKey(provider, period, customRange, claudeConfigSource, scope, new Date(), deviceAccountScope)
+  // Returning from a page that does not consume Overview can use an exact
+  // cached report immediately. Give a brief Spend visit time to settle before
+  // restarting that non-primary request; cold views still load immediately.
+  const spendEntry = useRef({ section, serial: 0, deferred: false })
+  if (spendEntry.current.section !== section) {
+    const from = spendEntry.current.section
+    spendEntry.current = {
+      section,
+      serial: spendEntry.current.serial + 1,
+      deferred: !!codeburn.onDataChanged && section === 'spend'
+        && !['overview', 'spend', 'optimize', 'pullRequests'].includes(from)
+        && hasPolledMemo(activeOverviewKey),
+    }
+  }
+  const [settledSpendEntry, setSettledSpendEntry] = useState(0)
+  useEffect(() => {
+    if (section !== 'spend' || !spendEntry.current.deferred) return
+    const serial = spendEntry.current.serial
+    const timer = setTimeout(() => setSettledSpendEntry(serial), 250)
+    return () => clearTimeout(timer)
+  }, [section])
+  const deferSpendOverview = section === 'spend' && spendEntry.current.deferred && settledSpendEntry !== spendEntry.current.serial
   // Provider membership is period/range-specific. Keep the catalog tied to the
   // exact unscoped local overview that produced it so a scoped view cannot leak
   // providers from a different time horizon while its own payload is loading.
-  const allProviderOverviewKey = overviewMemoKey('all', period, customRange, null, 'local', new Date())
+  const allProviderOverviewKey = overviewMemoKey('all', period, customRange, null, 'local', new Date(), deviceAccountScope)
   const overview = usePolled<MenubarPayload>(
-    () => scope === 'combined'
+    () => deviceAccountScope
+      ? codeburn.getOverview(period, provider, customRange ?? undefined, claudeConfigSource ?? undefined, undefined, scope, deviceAccountScope)
+      : scope === 'combined'
       ? codeburn.getOverview(period, 'all', customRange ?? undefined, undefined, undefined, 'combined')
       : claudeConfigSource
       ? codeburn.getOverview(period, provider, customRange ?? undefined, claudeConfigSource)
       : customRange
       ? codeburn.getOverview(period, provider, customRange)
       : codeburn.getOverview(period, provider),
-    [period, provider, customRange?.from, customRange?.to, claudeConfigSource, scope],
-    { memoKey: activeOverviewKey },
+    [period, provider, customRange?.from, customRange?.to, claudeConfigSource, scope, deviceAccountKey],
+    { memoKey: activeOverviewKey, coalescePending: true, enabled: !codeburn.onDataChanged || (!ready && !coldTodaySessions) || (!deferSpendOverview && ['overview', 'spend', 'optimize', 'pullRequests'].includes(section)), subscribeChanges: section === 'overview' || section === 'spend', retryIncomplete: section === 'overview' || section === 'spend' },
   )
+  // Let Sessions settle first, then populate its shared catalog in the background.
+  // Missing catalogs and failures get two bounded retries; a user refresh can
+  // start another round if the catalog is still unavailable.
+  const bootCatalogLoaded = useRef(false)
+  const catalogScope = JSON.stringify([provider, period, customRange, claudeConfigSource, scope, deviceAccountScope?.devices, userRefreshToken])
+  useEffect(() => {
+    const cold = sessionsBootResolved && section === 'sessions' && !bootCatalogLoaded.current
+    const changed = ready && (section === 'sessions' || section === 'models') &&
+      linkedCatalogScope.current !== null && linkedCatalogScope.current !== catalogScope
+    if (!codeburn.onDataChanged || (!cold && !changed)) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let attempt = 0
+    const load = () => {
+      void codeburn.getOverview(period, provider, customRange ?? undefined, claudeConfigSource ?? undefined, true, scope, deviceAccountScope).then(payload => {
+        if (cancelled) return
+        if (payload.availableDevices?.length) setKnownDevices(payload.availableDevices)
+        if (payload.current?.accountUsage || payload.availableAccounts?.length) {
+          bootCatalogLoaded.current = true
+          linkedCatalogScope.current = payload.current?.accountUsage ? catalogScope : null
+          setKnownAccounts(payload.availableAccounts ?? [])
+        } else retry()
+      }).catch(() => { if (!cancelled) retry() })
+    }
+    const retry = () => {
+      const delays = [500, 1500]
+      if (attempt < delays.length) timer = setTimeout(load, delays[attempt++]!)
+    }
+    timer = setTimeout(load, 250)
+    return () => { cancelled = true; if (timer != null) clearTimeout(timer) }
+  }, [sessionsBootResolved, section, ready, catalogScope, deviceAccountKey])
   const refreshOverview = overview.refresh
+  const previousSection = useRef(section)
+  useEffect(() => {
+    const returning = ['spend', 'optimize', 'pullRequests'].includes(previousSection.current) && section === 'overview'
+    previousSection.current = section
+    if (returning && codeburn.onDataChanged) refreshOverview()
+  }, [section, refreshOverview])
+  // A completed unfiltered overview may already contain exact totals for other
+  // standard periods. Keep that one generation in memory for a cold switch;
+  // it cannot answer custom ranges or any filtered scope.
+  const periodGeneration = useRef<{ headlines: Partial<Record<Period, OverviewHeadlineSnapshot>>; daily: MenubarPayload['history']['daily']; dailyAt: number; generated: string; currency?: MenubarPayload['currency']; revision: number; day: string; deviceAccountKey: string } | null>(null)
+  const allDevices = !deviceAccountKey || deviceAccountKey === 'd=all;a='
+  const generationEligible = !customRange && scope === 'local' && provider === 'all'
+    && !claudeConfigSource && allDevices && !projectFiltered && !transientProject
+  const generationDay = localDateKey(new Date())
+  const activeOverviewFetchedAt = polledMemoTimestamp(activeOverviewKey)
+  if (!generationEligible || (periodGeneration.current && (periodGeneration.current.revision !== snapshotRevision || periodGeneration.current.day !== generationDay || periodGeneration.current.deviceAccountKey !== deviceAccountKey))) periodGeneration.current = null
+  else if (overview.dataKey === activeOverviewKey && overview.data?.periodTotals
+    && overview.data.stale !== true && overview.data.hydration?.complete !== false
+    && activeOverviewFetchedAt != null) {
+    const payload = overview.data
+    const capturedAt = activeOverviewFetchedAt
+    const headlines = { ...periodGeneration.current?.headlines }
+    for (const [targetPeriod, totals] of Object.entries(payload.periodTotals!) as Array<[Period, NonNullable<MenubarPayload['periodTotals']>[Period]]>) {
+      if (!totals || (headlines[targetPeriod]?.capturedAt ?? -Infinity) >= capturedAt) continue
+      headlines[targetPeriod] = {
+        version: 2, key: overviewMemoKey('all', targetPeriod, null, null, 'local', new Date(), deviceAccountScope),
+        capturedAt, generated: payload.generated, label: PERIOD_LABELS[targetPeriod],
+        ...(targetPeriod === period && (payload.current.unpricedModels?.length || hasPending(payload.current.speedBreakdown))
+          ? { pendingPricing: true } : {}),
+        cost: totals.cost, calls: totals.calls, inputTokens: totals.inputTokens ?? 0,
+        outputTokens: totals.outputTokens ?? 0, cacheReadTokens: totals.cacheReadTokens ?? 0,
+        cacheWriteTokens: totals.cacheWriteTokens ?? 0, currency: payload.currency,
+      }
+    }
+    const old = periodGeneration.current
+    const latest = !old || capturedAt > old.dailyAt
+    periodGeneration.current = {
+      headlines, daily: latest ? payload.history.daily : old.daily, dailyAt: latest ? capturedAt : old.dailyAt,
+      generated: latest ? payload.generated : old.generated, currency: latest ? payload.currency : old.currency,
+      revision: snapshotRevision, day: generationDay, deviceAccountKey,
+    }
+  }
   // A compact, privacy-minimized last exact headline makes a returning launch or
   // an as-yet-unwarmed period useful immediately. It is never presented as the
   // current answer: the full authoritative fetch starts normally behind it.
@@ -488,14 +707,49 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     () => customRange || scope !== 'local' || transientProject ? null : readOverviewHeadline(activeOverviewKey),
     [activeOverviewKey, customRange, scope, snapshotRevision, transientProject],
   )
+  const batchedHeadline = generationEligible ? periodGeneration.current?.headlines[period] ?? null : null
+  const exactHeadline = batchedHeadline && (!headlineSnapshot || batchedHeadline.capturedAt > headlineSnapshot.capturedAt)
+    ? batchedHeadline : headlineSnapshot
+  const generation = generationEligible ? periodGeneration.current : null
+  const daily = generation?.daily
+  // The 365-entry history can be truncated. Only use it if the requested
+  // window is demonstrably covered; never infer a lifetime total from it.
+  const dailyCoversPeriod = period !== 'lifetime' && daily && daily.length > 0 && (daily.length < 365
+    || daily.some(day => day.date <= periodWindowStart(period)))
+  const dailyWindow = !exactHeadline && dailyCoversPeriod ? sliceDailyToPeriod(daily, period) : null
+  const dailyHeadline: OverviewHeadlineSnapshot | null = generation && dailyWindow && dailyWindow.length > 0 ? {
+    version: 2, key: activeOverviewKey, capturedAt: generation.dailyAt, generated: generation.generated,
+    label: PERIOD_LABELS[period], cost: dailyWindow.reduce((sum, day) => sum + day.cost, 0),
+    calls: dailyWindow.reduce((sum, day) => sum + day.calls, 0), inputTokens: 0, outputTokens: 0,
+    cacheReadTokens: 0, cacheWriteTokens: 0, currency: generation.currency, provisional: true,
+  } : null
+  const visibleHeadline = exactHeadline ?? dailyHeadline
+  // A period-only switch with no exact answer can retain the last complete view
+  // as a labelled, non-interactive transition. Never retain it across a scope
+  // change, a custom range, or invalidation.
+  const transitionScope = JSON.stringify([provider, claudeConfigSource, scope, deviceAccountKey, projectFiltered, transientProject?.path, snapshotRevision, generationDay])
+  const previousOverview = useRef<{ period: Period; scope: string; value: typeof overview } | null>(null)
+  if (customRange || (previousOverview.current && previousOverview.current.scope !== transitionScope)) previousOverview.current = null
+  if (!customRange && overview.dataKey === activeOverviewKey && overview.data
+    && overview.data.stale !== true && overview.data.hydration?.complete !== false
+    && activeOverviewFetchedAt != null) {
+    previousOverview.current = { period, scope: transitionScope, value: overview }
+  }
+  const transition = !codeburn.onDataChanged && !customRange && !visibleHeadline && overview.dataKey !== activeOverviewKey
+    && !overview.error && previousOverview.current?.period !== period
+    ? previousOverview.current : null
+  // Effects swap the hook's data after render; do not expose the former key's
+  // payload for that render beneath the newly selected scope or period.
+  const selectedOverview = overview.dataKey && overview.dataKey !== activeOverviewKey
+    ? { ...overview, data: null, dataKey: null } : overview
 
   useEffect(() => {
     // React renders once with the previous hook result before the dependency-
     // change effect clears or swaps it. Never persist that previous payload
     // beneath the newly selected period/provider key.
-    if (!overview.data || overview.dataKey !== activeOverviewKey || customRange || scope !== 'local' || transientProject) return
-    writeOverviewHeadline(activeOverviewKey, overview.data, overview.lastSuccessAt ?? Date.now())
-  }, [activeOverviewKey, customRange, overview.data, overview.dataKey, overview.lastSuccessAt, scope, transientProject])
+    if (!overview.data || overview.dataKey !== activeOverviewKey || activeOverviewFetchedAt == null || customRange || scope !== 'local' || transientProject) return
+    writeOverviewHeadline(activeOverviewKey, overview.data, activeOverviewFetchedAt)
+  }, [activeOverviewKey, activeOverviewFetchedAt, customRange, overview.data, overview.dataKey, scope, transientProject])
 
   useEffect(() => {
     if (overview.data || !headlineSnapshot?.currency) return
@@ -525,10 +779,16 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   }, [overview.data, period])
 
   const overviewCold = isColdHydrating(overview.error)
-  const [ready, setReady] = useState(false)
   useEffect(() => {
     if (overview.data != null || (overview.error != null && !overviewCold)) setReady(true)
   }, [overview.data, overview.error, overviewCold])
+  const [periodWaitLong, setPeriodWaitLong] = useState(false)
+  useEffect(() => {
+    setPeriodWaitLong(false)
+    if (!ready || section !== 'overview' || !overview.loading || selectedOverview.data || overview.error) return
+    const timer = window.setTimeout(() => setPeriodWaitLong(true), 15_000)
+    return () => window.clearTimeout(timer)
+  }, [activeOverviewKey, overview.loading, overview.error, ready, section, selectedOverview.data])
 
   // Telemetry onboarding page is hidden for now (component kept for later). On
   // first launch, silently complete onboarding with the default (on); users
@@ -591,6 +851,27 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     setProviderCatalog({ key: allProviderOverviewKey, entries: detectedProviderList(overview.data.current) })
   }, [allProviderOverviewKey, claudeConfigSource, overview.data, overview.switching, provider, scope])
 
+  useEffect(() => {
+    if (!overview.data || overview.switching) return
+    if (overview.data.availableDevices && overview.data.availableDevices.length > 0) {
+      const nextDevices = overview.data.availableDevices
+      if (!codeburn.onDataChanged && knownDevices.length <= 1 && nextDevices.length > 1 && selectedDevices.length === 0) {
+        const accounts = selectedAccounts.filter(a => a && a !== 'all')
+        const nextScope: DeviceAccountScope = {
+          devices: ['all'],
+          ...(accounts.length > 0 ? { accounts } : {}),
+        }
+        const nextKey = overviewMemoKey(provider, period, customRange, claudeConfigSource, scope, new Date(), nextScope)
+        primeStalePolledMemo(nextKey, overview.data)
+      }
+      setKnownDevices(nextDevices)
+    }
+    if (overview.data.current.accountUsage || overview.data.availableAccounts?.length) {
+      linkedCatalogScope.current = overview.data.current.accountUsage ? catalogScope : null
+      setKnownAccounts(overview.data.availableAccounts ?? [])
+    }
+  }, [overview.data, overview.switching])
+
   const selectedProviderEntry = useMemo(() => provider === 'all'
     ? null
     : detectedProviders.find(entry => entry.id === provider) ?? { id: provider, label: providerLabel(provider), cost: 0, idle: false },
@@ -642,13 +923,14 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   // re-fired every poll: redundant full-history CLI parses every 30s, forever.
   // Mirror the visible overview's fetch state into a ref so the prefetch can hold
   // for a user-triggered fetch without re-arming the whole loop on each toggle.
+  const prefetchSection = codeburn.onDataChanged ? section : 'overview'
   const overviewBusyRef = useRef(false)
   overviewBusyRef.current = overview.loading
   const warmedKeys = useRef<Set<string>>(new Set())
   useEffect(() => {
     // Keep this first slice local-only; combined scope has its own remote-data
     // lifecycle and must not inherit local-corpus assumptions by accident.
-    if (!ready || overview.data == null || customRange || claudeConfigSource || scope !== 'local' || transientProject) return
+    if (!ready || overview.data == null || customRange || claudeConfigSource || scope !== 'local' || transientProject || prefetchSection !== 'overview') return
     let cancelled = false
     // Pending hidden-window waiters, so teardown can release them instead of
     // leaving the sweep parked on a listener forever.
@@ -672,6 +954,10 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
       }
     }
     const warm = async () => {
+      // The resident has the same exact reports. A background request would
+      // bypass it, rescan every transcript and compete for the refresh lock.
+      if (codeburn.onDataChanged && deviceAccountKey === 'd=all;a=' && overview.dataKey === activeOverviewKey &&
+        overview.data?.desktopSessions && overview.data.desktopModels && overview.data.desktopSpendFlow) return
       const targetPeriod = period
       // The selected period's first-click reports. (Its overview needs no warm:
       // the visible poll's own result is already under that exact memo key.) The
@@ -682,24 +968,32 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
       // and their small payloads persist, so a revisit paints from the snapshot.
       const reportTargets: Array<{ key: string; load: () => Promise<unknown> }> = [
         {
-          key: reportMemoKey('sessions', targetPeriod, provider),
-          load: () => codeburn.getSessions(targetPeriod, provider, undefined, true),
+          key: reportMemoKey('sessions', targetPeriod, provider, null, '', undefined, deviceAccountScope),
+          load: () => fetchSessionReport(targetPeriod, provider, undefined, true, deviceAccountScope),
         },
         {
-          key: reportMemoKey('spendflow', targetPeriod, provider),
-          load: () => codeburn.getSpendFlow(targetPeriod, provider, undefined, true),
+          key: reportMemoKey('spendflow', targetPeriod, provider, null, '', undefined, deviceAccountScope),
+          load: () => deviceAccountScope
+            ? codeburn.getSpendFlow(targetPeriod, provider, undefined, true, deviceAccountScope)
+            : codeburn.getSpendFlow(targetPeriod, provider, undefined, true),
         },
         {
-          key: reportMemoKey('models', targetPeriod, provider, null, 'false'),
-          load: () => codeburn.getModels(targetPeriod, provider, false, undefined, true),
+          key: reportMemoKey('models', targetPeriod, provider, null, 'false', undefined, deviceAccountScope),
+          load: () => deviceAccountScope
+            ? codeburn.getModels(targetPeriod, provider, false, undefined, true, deviceAccountScope)
+            : codeburn.getModels(targetPeriod, provider, false, undefined, true),
         },
         {
-          key: reportMemoKey('yield', targetPeriod, provider),
-          load: () => codeburn.getYield(targetPeriod, provider, undefined, true),
+          key: reportMemoKey('yield', targetPeriod, provider, null, '', undefined, deviceAccountScope),
+          load: () => deviceAccountScope
+            ? codeburn.getYield(targetPeriod, provider, undefined, true, deviceAccountScope)
+            : codeburn.getYield(targetPeriod, provider, undefined, true),
         },
         {
-          key: reportMemoKey('plans', targetPeriod),
-          load: () => codeburn.getPlans(targetPeriod, true),
+          key: reportMemoKey('plans', targetPeriod, 'all', null, '', undefined, deviceAccountScope),
+          load: () => deviceAccountScope
+            ? codeburn.getPlans(targetPeriod, true, deviceAccountScope)
+            : codeburn.getPlans(targetPeriod, true),
         },
       ]
       for (const target of reportTargets) {
@@ -713,12 +1007,15 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
         if (hasPolledMemo(target.key)) continue
         try {
           const configGeneration = configGenerationRef.current
-          const value = await target.load()
+          const cacheGeneration = polledMemoEpoch()
+          const request = codeburn.onDataChanged ? sharedPolledRequest(target.key, target.load) : target.load()
+          const requestVersion = sharedPolledVersion(target.key)
+          const value = await request
           // Deliberately NOT gated on `cancelled`: the memo key names its own
           // period and provider, so a result that lands after this effect was
           // torn down is still the right answer for its own key. Only a config
           // change (new generation) makes it wrong.
-          if (configGeneration === configGenerationRef.current) primePolledMemo(target.key, value)
+          if ((!codeburn.onDataChanged || !cancelled) && configGeneration === configGenerationRef.current && cacheGeneration === polledMemoEpoch() && requestVersion === sharedPolledVersion(target.key)) primePolledMemo(target.key, value)
         } catch { /* on-demand visit will retry and surface the error */ }
         if (!cancelled) await new Promise(resolve => setTimeout(resolve, REPORT_PREFETCH_STAGGER_MS))
       }
@@ -729,18 +1026,26 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
       for (const targetProvider of warmProviderIds ? warmProviderIds.split('\u0000') : []) {
         if (cancelled) break
         if (targetProvider === provider) continue
-        const key = overviewMemoKey(targetProvider, period, null, null)
+        const key = overviewMemoKey(targetProvider, period, null, null, 'local', new Date(), deviceAccountScope)
         if (warmedKeys.current.has(key) || hasPolledMemo(key)) continue
         await holdWhileBusyOrHidden()
         if (cancelled) break
         if (warmedKeys.current.has(key) || hasPolledMemo(key)) continue
         try {
           const configGeneration = configGenerationRef.current
-          const value = await codeburn.getOverview(period, targetProvider, undefined, undefined, true)
+          const cacheGeneration = polledMemoEpoch()
+          const load = () => deviceAccountScope
+            ? codeburn.getOverview(period, targetProvider, undefined, undefined, true, 'local', deviceAccountScope)
+            : codeburn.getOverview(period, targetProvider, undefined, undefined, true)
+          const request = codeburn.onDataChanged ? sharedPolledRequest(key, load) : load()
+          const requestVersion = sharedPolledVersion(key)
+          const value = await request
           // A result is kept, and the key marked warm, only when it is usable:
           // computed under the current config and fully hydrated. A rejection or
           // a partial parse marks nothing, so a later pass retries that key.
-          if (configGeneration === configGenerationRef.current
+          if ((!codeburn.onDataChanged || !cancelled) && configGeneration === configGenerationRef.current
+            && cacheGeneration === polledMemoEpoch()
+            && requestVersion === sharedPolledVersion(key)
             && value.hydration?.complete !== false) {
             primePolledMemo(key, value)
             writeOverviewHeadline(key, value)
@@ -755,7 +1060,7 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     // `overview.data == null` (a boolean) gates on first-resolution without
     // re-running every poll; the data content itself is intentionally not a dep.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, period, provider, warmProviderIds, customRange, claudeConfigSource, scope, snapshotRevision, overview.data == null, transientProject])
+  }, [ready, period, provider, warmProviderIds, customRange, claudeConfigSource, scope, snapshotRevision, overview.data == null, transientProject, deviceAccountKey, prefetchSection])
 
   const refreshVisible = useCallback(() => {
     refreshOverview()
@@ -954,6 +1259,31 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
     persistScope(next)
   }
 
+  const onDevicesChange = useCallback((next: string[]) => {
+    const clean = next.filter(d => d && d !== 'all')
+    persistStringArray('codeburn.selectedDevices', clean)
+    commitNav({ devices: clean, visibleCount: INITIAL_VISIBLE })
+  }, [commitNav])
+
+  const onToggleDevice = useCallback((deviceId: string) => {
+    const current = navRef.current.devices ?? []
+    const next = current.length === 1 && current[0] === deviceId ? [] : [deviceId]
+    onDevicesChange(next)
+  }, [onDevicesChange])
+
+  const onAccountsChange = useCallback((next: string[]) => {
+    const clean = next.filter(a => a && a !== 'all')
+    persistStringArray('codeburn.selectedAccounts', clean)
+    commitNav({ accounts: clean, visibleCount: INITIAL_VISIBLE })
+  }, [commitNav])
+
+  const familyMode = knownAccounts.some(row => row.id.startsWith('family:'))
+  // Do not let a saved account selection hide the first model-based report.
+  useEffect(() => {
+    if (familyMode && selectedAccounts.some(id => !id.startsWith('family:'))) {
+      onAccountsChange(selectedAccounts.filter(id => id.startsWith('family:')))
+    }
+  }, [familyMode, selectedAccounts, onAccountsChange])
   const claudeConfigs = overview.data?.claudeConfigs
   const providerOptions = [
     { value: 'all', label: t('shell.provider.all') },
@@ -963,13 +1293,56 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
   const activeConfigLabel = claudeConfigSource
     ? claudeConfigs?.options.find(option => option.id === claudeConfigSource)?.label ?? null
     : null
+  const activeDevicesLabel = selectedDevices.length === 0
+    ? null
+    : selectedDevices.length === 1
+      ? knownDevices.find(d => d.id === selectedDevices[0])?.name ?? selectedDevices[0]
+      : t('shell.device.count', { count: selectedDevices.length })
+  const activeAccountsLabel = selectedAccounts.length === 0
+    ? null
+    : selectedAccounts.length === 1
+      ? knownAccounts.find(a => a.id === selectedAccounts[0])?.label ?? selectedAccounts[0]
+      : t(familyMode ? 'families.count' : 'shell.account.count', { count: selectedAccounts.length })
   // Combined scope reports unfiltered all-device usage, so the caption reads
   // "Combined" in place of the (forced-'all') provider label.
-  const scopeCaption = scope === 'combined'
+  const scopeCaption = scope === 'combined' && !deviceAccountScope
     ? `${customRange ? rangeLabel(customRange) : PERIOD_LABELS[period]} · ${t('shell.scope.combined')}`
-    : `${customRange ? rangeLabel(customRange) : PERIOD_LABELS[period]} · ${activeProviderLabel}${activeConfigLabel ? ` · ${activeConfigLabel}` : ''}${transientProject ? ` · ${transientProject.label ?? shortenProjectPath(transientProject.path, 2)}` : ''}`
-  const refreshing = usePolledInFlight() || overview.switching || (!!headlineSnapshot && overview.loading)
-  const selectedReportKeys = selectedReportMemoKeys(section, period, provider, customRange, activeOverviewKey)
+    : `${customRange ? rangeLabel(customRange) : PERIOD_LABELS[period]} · ${activeProviderLabel}${activeDevicesLabel ? ` · ${activeDevicesLabel}` : ''}${activeAccountsLabel ? ` · ${activeAccountsLabel}` : ''}${activeConfigLabel ? ` · ${activeConfigLabel}` : ''}${transientProject ? ` · ${transientProject.label ?? shortenProjectPath(transientProject.path, 2)}` : ''}`
+  const refreshing = usePolledInFlight() || overview.switching || (!!visibleHeadline && overview.loading)
+  // A same-key revalidation is background work once the selected complete
+  // report is on screen. The footer still reflects that broader activity.
+  const selectedComplete = !!selectedOverview.data && isCompleteReport(selectedOverview.data)
+  const previewScopeEligible = !!codeburn.onDataChanged && provider === 'all' && !customRange && !claudeConfigSource && scope === 'local'
+    && !projectFiltered && !transientProject && selectedDevices.length === 0 && selectedAccounts.length === 0
+  const candidatePreview = previewScopeEligible && activeOverviewFetchedAt != null && selectedComplete && selectedOverview.dataKey === activeOverviewKey
+    ? selectedOverview.data : null
+  // IPC may return an existing server snapshot. Receipt time must never make
+  // an older snapshot outrank a report independently verified more recently.
+  const desktopSourceAt = Date.parse(candidatePreview?.generated ?? '')
+  const desktopPreview = Number.isFinite(desktopSourceAt) && desktopSourceAt <= Date.now() ? candidatePreview : null
+  const validTodayAsOf = (value: string | undefined): value is string => {
+    if (!value) return false
+    const date = new Date(value)
+    return Number.isFinite(date.getTime()) && date.getTime() <= Date.now() && localDateKey(date) === generationDay
+  }
+  // Today rows are re-folded by the producer from calls up to an explicit
+  // instant, never inferred by filtering a wider period's session rows.
+  const currentTodayAsOf = desktopPreview?.desktopSessionsAsOf
+  const prior = previousOverview.current
+  const priorToday = prior?.scope === transitionScope && !deviceAccountScope?.devices?.some(device => device.toLowerCase() === 'all')
+    ? prior.value.data : null
+  const priorTodayAsOf = priorToday?.desktopTodaySessionsAsOf
+  const sessionPreview = period !== 'today' && Array.isArray(desktopPreview?.desktopSessions)
+    ? { key: reportMemoKey('sessions', period, provider, customRange, '', undefined, deviceAccountScope), rows: desktopPreview.desktopSessions, capturedAt: desktopSourceAt }
+    : period === 'today' && Array.isArray(desktopPreview?.desktopSessions) && validTodayAsOf(currentTodayAsOf)
+      ? { key: reportMemoKey('sessions', period, provider, customRange, '', undefined, deviceAccountScope), rows: desktopPreview.desktopSessions, capturedAt: Date.parse(currentTodayAsOf), asOf: currentTodayAsOf }
+      : previewScopeEligible && period === 'today' && prior && Array.isArray(priorToday?.desktopTodaySessions) && validTodayAsOf(priorTodayAsOf)
+        ? { key: reportMemoKey('sessions', period, provider, customRange, '', undefined, deviceAccountScope), rows: priorToday.desktopTodaySessions, capturedAt: Date.parse(priorTodayAsOf), asOf: priorTodayAsOf }
+        : undefined
+  const switchingView = section === 'overview'
+    ? !selectedComplete && (overview.loading || overview.switching)
+    : refreshing
+  const selectedReportKeys = selectedReportMemoKeys(section, period, provider, customRange, activeOverviewKey, readDisabledProviders(), deviceAccountScope)
   const selectedReportTimestamps = selectedReportKeys.map(polledMemoTimestamp)
   const reportLastSuccessAt = selectedReportKeys.length > 0 && selectedReportTimestamps.every((value): value is number => value != null)
     ? Math.min(...selectedReportTimestamps)
@@ -993,17 +1366,17 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
 
   return (
     <Window>
-      <Sidebar active={section} onNavigate={navigate} status={<StatusLine polled={overview} snapshot={headlineSnapshot} />} />
+      <Sidebar active={section} onNavigate={navigate} status={<StatusLine polled={transition?.value ?? selectedOverview} snapshot={visibleHeadline} />} />
       <ToastHost />
-      <SplashThenNudge hasData={overview.data != null || headlineSnapshot != null} hasError={overview.error != null && !overviewCold} />
-      <div className="ct" aria-busy={refreshing}>
-        <div className={refreshing ? 'switch-line on' : 'switch-line'} aria-hidden="true" />
+      <SplashThenNudge hasData={overview.data != null || visibleHeadline != null || sessionsBootResolved} hasError={overview.error != null && !overviewCold} />
+      <div className="ct" aria-busy={switchingView}>
+        <div className={switchingView ? 'switch-line on' : 'switch-line'} aria-hidden="true" />
         <UpdateBanner />
         <IndexingBanner payload={overview.degraded ?? overview.data ?? null} />
         <DailyBudgetBanner payload={overview.data ?? null} provider={provider} />
         <ErrorBoundary key={section}>
         {section === 'plans' ? (
-          <Plans period={period} refreshToken={refreshToken} userRefreshToken={userRefreshToken} onNavigate={navigate} ready={ready} />
+          <Plans period={period} refreshToken={refreshToken} userRefreshToken={userRefreshToken} onNavigate={navigate} ready={ready} deviceAccountScope={familyMode ? (deviceAccountScope?.devices ? { devices: deviceAccountScope.devices } : undefined) : deviceAccountScope} localDeviceIds={knownDevices.filter(device => device.local).map(device => device.id)} deviceScope={<DevicePicker devices={knownDevices} selected={selectedDevices} onChange={onDevicesChange} />} accountScope={familyMode ? null : <AccountPicker accounts={knownAccounts} selected={selectedAccounts} onChange={onAccountsChange} />} />
         ) : section === 'settings' ? (
           <Settings period={period} refreshToken={refreshToken} userRefreshToken={userRefreshToken} onNavigate={navigate} initialPane={settingsPane} claudeConfigs={claudeConfigs} claudeConfigSource={claudeConfigSource} onConfigMutated={onConfigMutated} scope={scope} onScopeChange={onScopeChange} projectFiltered={projectFiltered} />
         ) : section === 'plugins' ? (
@@ -1028,6 +1401,8 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
               claudeConfigs={claudeConfigs}
               configSource={claudeConfigSource}
               onConfigSelect={onConfigSelect}
+              deviceScope={<DevicePicker devices={knownDevices} selected={selectedDevices} onChange={onDevicesChange} />}
+              accountScope={<AccountPicker accounts={knownAccounts} selected={selectedAccounts} onChange={onAccountsChange} />}
               projectScope={codeburn.ideScope
                 ? <IdeScopePicker scope={codeburn.ideScope} />
                 : codeburn.setTransientProject ? <ProjectScopePicker value={transientProject} onSelect={selectProject} /> : undefined}
@@ -1035,25 +1410,40 @@ function AppMain({ transientProject, onTransientProject }: { transientProject: T
             {/* A project switch remounts the section, so no panel keeps the last project's rows. */}
             <div key={transientProject?.path ?? ''} className={motionClass('body', 'section-fade')}>
               {section === 'overview' ? (
-                <OverviewContent period={period} provider={provider} range={customRange} overview={overview} onNavigate={navigate} onInvestigate={investigate} ready={ready} scope={scope} configSource={claudeConfigSource} refreshToken={refreshToken} headlineSnapshot={headlineSnapshot} />
+                <>
+                  {periodWaitLong && overview.loading && !selectedOverview.data && !overview.error && <div role="status">
+                    {t(transition ? 'overview.snapshot.slowPeriod' : 'overview.snapshot.slowPeriodNoReturn')}{' '}
+                    {transition && <button type="button" onClick={() => commitNav({ period: transition.period, range: null })}>{t('overview.snapshot.returnPeriod', { period: PERIOD_LABELS[transition.period] })}</button>}
+                  </div>}
+                  {transition && <div role="status">{t('overview.snapshot.switchingPeriod', { from: PERIOD_LABELS[transition.period], to: PERIOD_LABELS[period] })}</div>}
+                  <div inert={!!transition}>
+                    <OverviewContent period={transition?.period ?? period} provider={provider} range={transition ? null : customRange} overview={transition?.value ?? selectedOverview} onNavigate={navigate} onInvestigate={investigate} ready={ready} scope={scope} configSource={claudeConfigSource} refreshToken={refreshToken} headlineSnapshot={transition ? null : visibleHeadline}
+                      snapshotDaily={codeburn.onDataChanged && dailyCoversPeriod && generation?.dailyAt === visibleHeadline?.capturedAt ? daily : undefined}
+                      deviceAccountScope={deviceAccountScope} onToggleDevice={onToggleDevice} transitioning={!!transition} />
+                  </div>
+                </>
               ) : section === 'sessions' ? (
                 // A new sort or a changed selection reorders the whole list, so
                 // the pagination depth resets IN THE SAME commit — one history
                 // entry, and the depth a Back/Forward restores stays whatever it
                 // was when that position was committed.
-                <Sessions period={period} provider={provider} range={customRange} refreshToken={refreshToken} detectedProviders={visibleProviderEntries} onProviderChange={onProviderSelect} ready={ready} filters={filters} onFiltersChange={next => commitNav({ filters: next, visibleCount: INITIAL_VISIBLE })} openSessionId={openSessionId} onSessionOpen={key => commitNav({ sessionId: key })} onSessionClose={() => commitNav({ sessionId: null })} sort={nav.sort as SessionSort} onSortChange={value => commitNav({ sort: value, visibleCount: INITIAL_VISIBLE })} visibleCount={nav.visibleCount} onVisibleCountChange={value => commitNav({ visibleCount: value })} />
+                <Sessions availableAccounts={knownAccounts} onBootstrapResolved={coldTodaySessions ? onSessionsBootResolved : undefined} overviewSessions={sessionPreview} hasCompleteOverview={selectedComplete && selectedOverview.dataKey === activeOverviewKey} period={period} provider={provider} range={customRange} refreshToken={refreshToken} detectedProviders={visibleProviderEntries} onProviderChange={onProviderSelect} ready={ready || coldTodaySessions} filters={filters} onFiltersChange={next => commitNav({ filters: next, visibleCount: INITIAL_VISIBLE })} openSessionId={openSessionId} onSessionOpen={key => commitNav({ sessionId: key })} onSessionClose={() => commitNav({ sessionId: null })} sort={nav.sort as SessionSort} onSortChange={value => commitNav({ sort: value, visibleCount: INITIAL_VISIBLE })} visibleCount={nav.visibleCount} onVisibleCountChange={value => commitNav({ visibleCount: value })} deviceAccountScope={deviceAccountScope} />
               ) : section === 'pullRequests' ? (
-                <PullRequestsContent overview={overview} period={period} provider={provider} range={customRange} onInvestigate={investigate} />
+                <PullRequestsContent overview={overview} period={period} provider={provider} range={customRange} onInvestigate={investigate} deviceAccountScope={deviceAccountScope} />
               ) : section === 'spend' ? (
-                <SpendContent period={period} provider={provider} range={customRange} overview={overview} refreshToken={refreshToken} ready={ready} onInvestigate={investigate} />
+                <SpendContent overviewSpendFlow={desktopPreview?.desktopSpendFlow
+                  ? { key: reportMemoKey('spendflow', period, provider, customRange, '', undefined, deviceAccountScope), value: desktopPreview.desktopSpendFlow, capturedAt: desktopSourceAt }
+                  : undefined} period={period} provider={provider} range={customRange} overview={overview} refreshToken={refreshToken} ready={ready} onInvestigate={investigate} deviceAccountScope={deviceAccountScope} />
               ) : section === 'optimize' ? (
-                <OptimizeContent period={period} provider={provider} range={customRange} overview={overview} refreshToken={refreshToken} ready={ready} configSource={claudeConfigSource} scope={scope} />
+                <OptimizeContent period={period} provider={provider} range={customRange} overview={overview} refreshToken={refreshToken} ready={ready} configSource={claudeConfigSource} scope={scope} deviceAccountScope={deviceAccountScope} />
               ) : section === 'models' ? (
-                <Models period={period} provider={provider} range={customRange} refreshToken={refreshToken} onNavigate={navigate} onInvestigate={investigate} ready={ready} />
+                <Models overviewModels={Array.isArray(desktopPreview?.desktopModels)
+                  ? { key: reportMemoKey('models', period, provider, customRange, 'false', undefined, deviceAccountScope), rows: desktopPreview.desktopModels, capturedAt: desktopSourceAt }
+                  : undefined} period={period} provider={provider} range={customRange} refreshToken={refreshToken} onNavigate={navigate} onInvestigate={investigate} ready={ready} deviceAccountScope={deviceAccountScope} />
               ) : section === 'compare' ? (
-                <Compare period={period} provider={provider} range={customRange} refreshToken={refreshToken} ready={ready} onInvestigate={investigate} />
+                <Compare period={period} provider={provider} range={customRange} refreshToken={refreshToken} ready={ready} onInvestigate={investigate} deviceAccountScope={deviceAccountScope} />
               ) : section === 'periods' ? (
-                <PeriodCompare provider={provider} refreshToken={refreshToken} ready={ready} onInspectContribution={inspectContribution} />
+                <PeriodCompare provider={provider} refreshToken={refreshToken} ready={ready} onInspectContribution={inspectContribution} deviceAccountScope={deviceAccountScope} />
               ) : (
                 <SectionPlaceholder title={sectionTitles()[section]} />
               )}
@@ -1098,7 +1488,7 @@ function RefreshMark({ refreshing, label }: { refreshing: boolean; label: string
   return (
     <>
       <span className="sr-only" role="status" aria-live="polite">{refreshing ? t('shell.status.refreshing') : ''}</span>
-      <span>{label}</span>
+      <span title={t('shell.refreshedAt.explanation')}>{label}</span>
       <Icon name="refresh-cw" className={refreshing ? 'refresh-mark spinning' : 'refresh-mark'} />
     </>
   )
@@ -1112,7 +1502,7 @@ function StatusLine({ polled, snapshot }: { polled: ReturnType<typeof usePolled<
       </>
     )
   }
-  if (snapshot) return <>{snapshot.label} <b>{formatUsd(snapshot.cost)}</b> · {t('shell.status.updating')}</>
+  if (snapshot) return <>{snapshot.label} <b>{formatUsd(snapshot.cost)}</b> · {snapshot.provisional ? `${t('overview.snapshot.dailyStatus')} · ` : ''}{t('shell.status.updating')}</>
   if (polled.error?.kind === 'not-found') return <>{t('shell.status.cliNotFound')}</>
   if (polled.loading) return <>{t('shell.status.scanning')}</>
   return <>—</>
@@ -1166,9 +1556,10 @@ function DailyBudgetBanner({ payload, provider }: { payload: MenubarPayload | nu
 
   // Today's entry may be absent when there has been no activity yet: that's 0 used.
   const entry = payload.history.daily.find(day => day.date === todayKey)
+  if (budget.kind === 'tokens' && entry && ![entry.inputTokens, entry.outputTokens, entry.cacheReadTokens, entry.cacheWriteTokens].every(Number.isFinite)) return null
   const used = budget.kind === 'usd'
     ? entry?.cost ?? 0
-    : entry ? entry.inputTokens + entry.outputTokens : 0
+    : entry ? entry.inputTokens + entry.outputTokens + entry.cacheReadTokens + entry.cacheWriteTokens : 0
   const percent = (used / budget.value) * 100
   if (percent < 80) return null
 

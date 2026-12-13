@@ -83,6 +83,33 @@ function authFromMenubarRecord(raw: string): AuthDoc | null {
   }
 }
 
+// Match the CLI's account hash and JWT precedence, using only the credentials
+// actually sent with the successful usage request. Never expose the seed.
+function accountIdForAuth(auth: AuthDoc): string | undefined {
+  const tokens = auth.tokens
+  let seed = typeof tokens?.account_id === 'string' ? tokens.account_id.trim() : ''
+  if (!seed) {
+    const payload = (jwt: unknown): Record<string, unknown> | null => {
+      if (typeof jwt !== 'string') return null
+      const part = jwt.trim().split('.')[1]
+      if (!part || part.length > 64 * 1024) return null
+      try {
+        const parsed: unknown = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'))
+        return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null
+      } catch { return null }
+    }
+    const claims = payload(tokens?.id_token) ?? payload(tokens?.access_token)
+    if (claims) {
+      const authClaim = claims['https://api.openai.com/auth'] as Record<string, unknown> | undefined
+      const account = typeof authClaim?.chatgpt_account_id === 'string' ? authClaim.chatgpt_account_id.trim() : ''
+      const sub = typeof claims.sub === 'string' ? claims.sub.trim() : ''
+      const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : ''
+      seed = account || sub || email
+    }
+  }
+  return seed ? `codex-${createHash('sha256').update(`codex:${seed}`).digest('hex').slice(0, 12)}` : undefined
+}
+
 async function discoverSource(deps: CodexDeps, allowKeychain: boolean): Promise<CodexSource | 'accessDenied' | null> {
   let denied = false
   // (a) CodeBurn menubar's own cached Codex OAuth. Read-only: the menubar owns
@@ -450,7 +477,9 @@ export async function fetchCodexQuota(options: Partial<CodexDeps> & { signal?: A
       return { quota: empty('transientFailure'), retryAfterSeconds: Math.max(Number.isFinite(seconds) ? Math.ceil(seconds) : 300, 60) }
     }
     if (!response.ok) return { quota: { ...empty(response.status >= 400 && response.status < 500 ? 'terminalFailure' : 'transientFailure'), ...(response.status === 401 || response.status === 403 ? { connectable: true } : {}) } }
-    return { quota: decodeCodexUsage(await response.json()) }
+    const quota = decodeCodexUsage(await response.json())
+    const accountId = accountIdForAuth(auth)
+    return { quota: accountId ? { ...quota, accountId } : quota }
   } catch (error) {
     if (options.signal?.aborted) return { quota: empty('transientFailure') }
     console.warn(`Codex quota unavailable: ${sanitizeError(error)}`)

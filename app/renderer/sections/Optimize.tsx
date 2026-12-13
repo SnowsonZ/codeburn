@@ -11,9 +11,9 @@ import { type Polled, usePolled } from '../hooks/usePolled'
 import { asOfLabel, formatCompact, formatCount, formatUsd } from '../lib/format'
 import { codeburn } from '../lib/ipc'
 import { YIELD_SLOW_MS } from '../lib/refreshCadence'
-import { reportMemoKey } from '../lib/reportMemoKey'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
 import { trackEvent } from '../lib/track'
-import type { CliError, DateRange, FindingClass, MenubarPayload, OptimizeBlock, OptimizeJsonReport, Period, SessionYieldJson, WasteAction, YieldJsonReport } from '../lib/types'
+import type { CliError, DateRange, DeviceAccountScope, FindingClass, MenubarPayload, OptimizeBlock, OptimizeJsonReport, Period, SessionYieldJson, WasteAction, YieldJsonReport } from '../lib/types'
 import { Icon, type IconName } from '../components/icons'
 import { t } from '../i18n'
 
@@ -36,12 +36,15 @@ function tabTitle(tab: OptimizeTab): string {
   }[tab]
 }
 
-export function Optimize({ period, provider, range = null }: { period: Period; provider: string; range?: DateRange | null }) {
+export function Optimize({ period, provider, range = null, deviceAccountScope }: { period: Period; provider: string; range?: DateRange | null; deviceAccountScope?: DeviceAccountScope }) {
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
   const overview = usePolled<MenubarPayload>(
-    () => range ? codeburn.getOverview(period, provider, range) : codeburn.getOverview(period, provider),
-    [period, provider, range?.from, range?.to],
+    () => deviceAccountScope
+      ? codeburn.getOverview(period, provider, range ?? undefined, undefined, undefined, undefined, deviceAccountScope)
+      : range ? codeburn.getOverview(period, provider, range) : codeburn.getOverview(period, provider),
+    [period, provider, range?.from, range?.to, daKey],
   )
-  return <OptimizeContent period={period} provider={provider} range={range} overview={overview} />
+  return <OptimizeContent period={period} provider={provider} range={range} overview={overview} deviceAccountScope={deviceAccountScope} />
 }
 
 export function OptimizeContent({
@@ -53,6 +56,7 @@ export function OptimizeContent({
   ready = true,
   configSource = null,
   scope = 'local',
+  deviceAccountScope,
 }: {
   period: Period
   provider?: string
@@ -64,24 +68,30 @@ export function OptimizeContent({
    *  the same one the Overview page uses for the same view. */
   configSource?: string | null
   scope?: string
+  deviceAccountScope?: DeviceAccountScope
 }) {
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
   // Gate on app-level readiness so boot hydrates the cache once (default true
   // keeps standalone renders/tests polling normally).
   const optimizeReport = usePolled<OptimizeJsonReport>(
-    () => range ? codeburn.getOptimizeReport(period, provider, range) : codeburn.getOptimizeReport(period, provider),
-    [period, provider, range?.from, range?.to, refreshToken],
-    { enabled: ready, memoKey: reportMemoKey('optimize', period, provider, range) },
+    () => deviceAccountScope
+      ? codeburn.getOptimizeReport(period, provider, range ?? undefined, undefined, deviceAccountScope)
+      : range ? codeburn.getOptimizeReport(period, provider, range) : codeburn.getOptimizeReport(period, provider),
+    [period, provider, range?.from, range?.to, refreshToken, daKey],
+    { enabled: ready, memoKey: reportMemoKey('optimize', period, provider, range, '', undefined, deviceAccountScope) },
   )
   const yieldReport = usePolled<YieldJsonReport>(
-    () => range ? codeburn.getYield(period, provider, range) : codeburn.getYield(period, provider),
-    [period, provider, range?.from, range?.to, refreshToken],
-    { enabled: ready, memoKey: reportMemoKey('yield', period, provider, range), cadence: { slowMs: YIELD_SLOW_MS } },
+    () => deviceAccountScope
+      ? codeburn.getYield(period, provider, range ?? undefined, undefined, deviceAccountScope)
+      : range ? codeburn.getYield(period, provider, range) : codeburn.getYield(period, provider),
+    [period, provider, range?.from, range?.to, refreshToken, daKey],
+    { enabled: ready, memoKey: reportMemoKey('yield', period, provider, range, '', undefined, deviceAccountScope), cadence: { slowMs: YIELD_SLOW_MS } },
   )
   // This page is the one place the scan is always recomputed on open, so it
   // behaves exactly as it did when the overview poll still carried the block —
   // and its result is what the Overview page's daily figures then read.
   const optimizeSnapshot = useOptimizeSnapshot(
-    { period, provider, range, configSource, scope },
+    { period, provider, range, configSource, scope, deviceAccountScope },
     { enabled: ready, alwaysFresh: true, refreshToken },
   )
   const optimizeBlock: OptimizeBlock | null = optimizeSnapshot.data?.optimize ?? null
@@ -270,6 +280,7 @@ function ActionableFindingRows({ findings, byClass }: { findings: OptimizeFindin
               </span>
               <span className="opt-finding-titlewrap">
                 <b className="opt-finding-title">{finding.title}</b>
+                {finding.device && <span className="device-badge">{finding.device.name}</span>}
                 {finding.trend === 'improving' && (
                   <span className="opt-trend opt-trend-improving">{t('spend.optimize.trend.improving')}<Icon name="arrow-down" className="opt-impact-mark" /></span>
                 )}
@@ -287,9 +298,20 @@ function ActionableFindingRows({ findings, byClass }: { findings: OptimizeFindin
                       <b>{finding.fix.label}</b>
                       {finding.fix.type === 'file-content' && <span className="opt-fix-path">{finding.fix.path}</span>}
                     </div>
-                    <button className="opt-copy" type="button" onClick={() => void copyFix(finding)}>
-                      {copiedId === finding.id ? t('spend.optimize.copy.done') : t('spend.optimize.copy.label')}
-                    </button>
+                    {finding.local === false ? (
+                      <button
+                        className="opt-copy"
+                        type="button"
+                        disabled
+                        title={`Run on ${finding.device?.name ?? 'remote device'}`}
+                      >
+                        {`Run on ${finding.device?.name ?? 'remote device'}`}
+                      </button>
+                    ) : (
+                      <button className="opt-copy" type="button" onClick={() => void copyFix(finding)}>
+                        {copiedId === finding.id ? t('spend.optimize.copy.done') : t('spend.optimize.copy.label')}
+                      </button>
+                    )}
                   </div>
                   <pre className="opt-fix-code"><code>{actionText(finding.fix)}</code></pre>
                 </div>

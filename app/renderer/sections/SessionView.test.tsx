@@ -450,4 +450,18 @@ describe('SessionView', () => {
     await waitFor(() => expect(screen.queryByText('Worth a look')).not.toBeInTheDocument())
     expect(screen.getByRole('button', { name: /Webhook retry/ })).toBeInTheDocument()
   })
+
+  it('degrades cleanly when a remote session source device is offline', async () => {
+    const remoteRow: SessionRow = { ...row, device: { id: 'dev-remote', name: 'Office Mac' } }
+    getSessionWhy.mockResolvedValue({
+      available: false,
+      reason: 'device_offline',
+      deviceId: 'dev-remote',
+      deviceName: 'Office Mac',
+    } as unknown as SessionWhy)
+    render(<SessionView row={remoteRow} filters={EMPTY_FILTERS} onBack={() => {}} />)
+    expect(await screen.findByText(/Office Mac is currently offline/)).toBeInTheDocument()
+    expect(getSessionWhy).toHaveBeenCalledWith(SID, 'dev-remote')
+    expect(screen.getByText(/This session cost/)).toBeInTheDocument()
+  })
 })

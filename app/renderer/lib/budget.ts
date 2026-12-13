@@ -1,6 +1,6 @@
 // Renderer-only daily budget setting (localStorage `codeburn.dailyBudget`).
 // A 'usd' cap is raw-USD (compared against history.daily cost, then displayed
-// via the currency-aware formatUsd); a 'tokens' cap counts input+output tokens.
+// via the currency-aware formatUsd); a 'tokens' cap counts input, output, and cache usage.
 
 export type DailyBudget = { kind: 'usd' | 'tokens'; value: number }
 

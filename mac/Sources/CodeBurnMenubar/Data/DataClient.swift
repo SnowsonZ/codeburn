@@ -62,6 +62,8 @@ struct DataClient {
                       includeOptimize: Bool,
                       scope: MenubarScope = .local,
                       claudeConfigSourceId: String? = nil,
+                      selectedDevice: String? = nil,
+                      selectedAccount: String? = nil,
                       bypassResident: Bool = false,
                       qualityOfService: QualityOfService = .userInitiated) async throws -> MenubarPayload {
 #if DEBUG
@@ -76,7 +78,9 @@ struct DataClient {
             provider: provider,
             includeOptimize: includeOptimize,
             scope: scope,
-            claudeConfigSourceId: claudeConfigSourceId
+            claudeConfigSourceId: claudeConfigSourceId,
+            selectedDevice: selectedDevice,
+            selectedAccount: selectedAccount
         )
         let result = try await runCLI(
             subcommand: subcommand,
@@ -110,18 +114,28 @@ struct DataClient {
                                  provider: ProviderFilter,
                                  includeOptimize: Bool,
                                  scope: MenubarScope = .local,
-                                 claudeConfigSourceId: String? = nil) -> [String] {
+                                 claudeConfigSourceId: String? = nil,
+                                 selectedDevice: String? = nil,
+                                 selectedAccount: String? = nil) -> [String] {
         let effectiveScope: MenubarScope = days.count > 1 ? .local : scope
-        let effectiveProvider: ProviderFilter = effectiveScope == .combined ? .all : provider
+        let hasExplicitDeviceOrAccount = (selectedDevice != nil && !selectedDevice!.isEmpty)
+            || (selectedAccount != nil && !selectedAccount!.isEmpty)
+        let effectiveProvider: ProviderFilter = (!hasExplicitDeviceOrAccount && effectiveScope == .combined) ? .all : provider
         var subcommand = [
             "status",
             "--format", "menubar-json",
             "--provider", effectiveProvider.cliArg,
         ]
-        if effectiveScope == .combined {
+        if let selectedDevice, !selectedDevice.isEmpty {
+            subcommand.append(contentsOf: ["--device", selectedDevice])
+        } else if effectiveScope == .combined {
             subcommand.append(contentsOf: ["--scope", effectiveScope.cliArg])
         }
-        if effectiveScope == .local, let claudeConfigSourceId, !claudeConfigSourceId.isEmpty {
+        if let selectedAccount, !selectedAccount.isEmpty {
+            subcommand.append(contentsOf: ["--account", selectedAccount])
+        }
+        if (effectiveScope == .local || hasExplicitDeviceOrAccount),
+           let claudeConfigSourceId, !claudeConfigSourceId.isEmpty {
             subcommand.append(contentsOf: ["--claude-config-source", claudeConfigSourceId])
         }
         if days.count > 1 {

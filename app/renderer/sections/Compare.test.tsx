@@ -350,6 +350,17 @@ describe('Compare cohorts mode', () => {
     })
   })
 
+  it('includes the device in the selected sample key and filter', async () => {
+    const onInvestigate = vi.fn()
+    mocks.getCompareCohort.mockResolvedValue({ ...cohortReport, modelA: { ...cohortReport.modelA, observations: cohortReport.modelA.observations.map(o => ({ ...o, deviceId: 'device-b' })) } })
+    const user = await openCohorts(onInvestigate)
+    await user.click(screen.getAllByTitle(/^Open session: /)[0]!)
+    expect(onInvestigate).toHaveBeenCalledWith({
+      filters: expect.objectContaining({ sessions: [{ provider: 'claude', sessionId: 's2', deviceId: 'device-b' }] }),
+      sessionId: 'claude\u0000/work/kit\u0000s2\u0000device-b',
+    })
+  })
+
   it('never requests the previous pair against a period whose models do not include it', async () => {
     __resetPolledMemo()
     const haiku = { ...modelA, model: 'Haiku 5' }

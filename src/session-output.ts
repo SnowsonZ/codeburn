@@ -1,5 +1,5 @@
 import { billableOutputTokens, modelRowKey, ownValue } from './models.js'
-import type { CostBasis, SessionSummary } from './types.js'
+import type { CostBasis, ParsedApiCall, SessionSummary } from './types.js'
 
 type UsageLike = {
   outputTokens?: number
@@ -44,7 +44,10 @@ export function resolveModelBreakdownKey(
  * total and the per-model map together, so they can never disagree about which
  * source they came from.
  */
-export function sessionBillableOutput(session: SessionSummary): { total: number, byModel: Record<string, number> } {
+export function sessionBillableOutput(
+  session: SessionSummary,
+  observe?: (key: string, call: ParsedApiCall, billableOutput: number) => void,
+): { total: number, byModel: Record<string, number> } {
   const breakdown = session.modelBreakdown ?? {}
   const byModel: Record<string, number> = Object.create(null)
   let total = 0
@@ -61,6 +64,7 @@ export function sessionBillableOutput(session: SessionSummary): { total: number,
       const key = resolveModelBreakdownKey(call, breakdown)
       if (!key) continue
       byModel[key] = (ownValue(byModel, key) ?? 0) + billable
+      observe?.(key, call, billable)
     }
   }
   if (sawUsage) return { total, byModel }

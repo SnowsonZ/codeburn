@@ -2,7 +2,7 @@ import { cachedProjectIdentitiesForRange } from './daily-cache.js'
 import { reportUnmatchedProjectPatterns } from './project-filter-warnings.js'
 import { filterProjectsByName, foldIdentifiedWindowsPath, parseAllSessions } from './parser.js'
 import { toDateString } from './daily-cache.js'
-import type { DateRange } from './types.js'
+import type { DateRange, ProjectSummary } from './types.js'
 
 export type SpendFlowNode = { id: string; label: string; cost: number }
 export type SpendFlowLink = { model: string; project: string; cost: number }
@@ -89,10 +89,23 @@ function assignDistinguishingProjectLabels(nodes: SpendFlowNode[], labels: Map<s
   }
 }
 
-export async function computeSpendFlow(range: DateRange, provider: string, projectFilter?: string[], excludeFilter?: string[]): Promise<SpendFlow> {
-  const parsed = await parseAllSessions(range, provider)
+export async function computeSpendFlow(
+  range: DateRange,
+  provider: string,
+  projectFilter?: string[],
+  excludeFilter?: string[],
+  opts?: { devices?: string[]; accounts?: string[] },
+): Promise<SpendFlow> {
+  const parsed = opts?.devices || opts?.accounts
+    ? await parseAllSessions(range, provider, { devices: opts.devices, accounts: opts.accounts })
+    : await parseAllSessions(range, provider)
   await reportUnmatchedProjectPatterns(parsed, projectFilter, excludeFilter, () => cachedProjectIdentitiesForRange(range))
   const projects = filterProjectsByName(parsed, projectFilter, excludeFilter)
+  return aggregateSpendFlow(range, projects)
+}
+
+/** Pure aggregation shared with the resident desktop status response. */
+export function aggregateSpendFlow(range: DateRange, projects: ProjectSummary[]): SpendFlow {
   const matrix = new Map<string, Map<string, number>>()
   const projectTotals = new Map<string, number>()
   const modelTotals = new Map<string, number>()

@@ -3,12 +3,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { CliError, DESKTOP_COLD_TIMEOUT_MS, PROGRESS_LINE_PREFIX, type ActionResult, type SpawnPriority } from './cli'
+import { promoteQueuedRead, CliError, DESKTOP_COLD_TIMEOUT_MS, PROGRESS_LINE_PREFIX, type ActionResult, type SpawnPriority } from './cli'
 import type { CompanionUpdateStatus } from './companion-update'
 import type { CompanionStatus, MenubarCompanion } from './menubar'
 import { NO_MAC_MENUBAR, type MacMenubar } from './mac-menubar'
 import { readOptimizeSnapshot, sameLocalDay, writeOptimizeSnapshot, type OptimizeBlock, type OptimizeSnapshot } from './optimize-store'
-import { sanitizeError, type getQuota } from './quota'
+import { getMergedQuota as defaultGetMergedQuota, sanitizeError, type getQuota } from './quota'
 import { cliErrorReason, durationBucket, type Telemetry } from './telemetry'
 import type { UpdateStatus } from './updates'
 
@@ -60,6 +60,100 @@ export function makeProgressReader(emit: (event: unknown) => void): (chunk: stri
 
 function providerArgs(provider: string | undefined): string[] {
   return provider && provider !== 'all' ? ['--provider', provider] : []
+}
+
+export type DeviceAccountScope = { devices?: string[]; accounts?: string[] }
+
+export type AccountRuleInput = {
+  id: string
+  label: string
+  provider: string
+  deviceId?: string
+  configDir?: string
+  modelPrefix?: string
+  plan?: string
+}
+
+export type AccountConfigPayload = {
+  deviceName?: string
+  hubs?: Array<{ id: string; name: string; url: string; fingerprint?: string }>
+  accountRules?: AccountRuleInput[]
+  accountAliases?: Record<string, string>
+  deviceDefaultAccounts?: Record<string, Record<string, string>>
+}
+
+function vScopeTokens(values: unknown, label: string): string[] {
+  if (values === undefined || values === null) return []
+  if (!Array.isArray(values)) throw new CliError('bad-args', `invalid ${label}`)
+  const cleaned: string[] = []
+  for (const item of values) {
+    if (typeof item !== 'string') throw new CliError('bad-args', `invalid ${label}`)
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.startsWith('-') || trimmed.includes('\0') || trimmed.includes(',')) {
+      throw new CliError('bad-args', `invalid ${label}`)
+    }
+    if (!cleaned.includes(trimmed)) cleaned.push(trimmed)
+  }
+  return cleaned
+}
+
+function deviceAccountArgs(scope?: DeviceAccountScope | null): string[] {
+  if (!scope) return []
+  const devices = vScopeTokens(scope.devices, 'devices')
+  const accounts = vScopeTokens(scope.accounts, 'accounts')
+  const args: string[] = []
+  if (devices.length > 0) args.push('--device', devices.join(','))
+  if (accounts.length > 0) args.push('--account', accounts.join(','))
+  return args
+}
+
+function vHubUrl(url: string): string {
+  if (typeof url !== 'string' || !url.trim()) throw new CliError('bad-args', 'invalid hub url')
+  const trimmed = url.trim()
+  if (trimmed.startsWith('-')) throw new CliError('bad-args', 'invalid hub url')
+  let parsed: URL
+  try { parsed = new URL(trimmed) } catch { throw new CliError('bad-args', 'invalid hub url') }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new CliError('bad-args', 'invalid hub url')
+  return trimmed
+}
+
+function readAccountConfig(): AccountConfigPayload {
+  let raw: Record<string, unknown> = {}
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath(), 'utf8')) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed as Record<string, unknown>
+  } catch {
+    return {}
+  }
+  const out: AccountConfigPayload = {}
+  if (typeof raw.deviceName === 'string' && raw.deviceName.trim()) out.deviceName = raw.deviceName.trim()
+  if (Array.isArray(raw.hubs)) out.hubs = raw.hubs as AccountConfigPayload['hubs']
+  if (Array.isArray(raw.accountRules)) out.accountRules = raw.accountRules as AccountRuleInput[]
+  if (raw.accountAliases && typeof raw.accountAliases === 'object' && !Array.isArray(raw.accountAliases)) {
+    out.accountAliases = raw.accountAliases as Record<string, string>
+  }
+  if (raw.deviceDefaultAccounts && typeof raw.deviceDefaultAccounts === 'object' && !Array.isArray(raw.deviceDefaultAccounts)) {
+    out.deviceDefaultAccounts = raw.deviceDefaultAccounts as Record<string, Record<string, string>>
+  }
+  return out
+}
+
+function saveAccountConfig(patch: unknown): AccountConfigPayload {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new CliError('bad-args', 'invalid account config')
+  }
+  const p = patch as AccountConfigPayload
+  if ('accountRules' in p) writeConfigKey('accountRules', Array.isArray(p.accountRules) ? p.accountRules : undefined)
+  if ('accountAliases' in p) {
+    writeConfigKey('accountAliases', p.accountAliases && typeof p.accountAliases === 'object' && !Array.isArray(p.accountAliases) ? p.accountAliases : undefined)
+  }
+  if ('deviceDefaultAccounts' in p) {
+    writeConfigKey('deviceDefaultAccounts', p.deviceDefaultAccounts && typeof p.deviceDefaultAccounts === 'object' && !Array.isArray(p.deviceDefaultAccounts) ? p.deviceDefaultAccounts : undefined)
+  }
+  if ('deviceName' in p) {
+    writeConfigKey('deviceName', typeof p.deviceName === 'string' && p.deviceName.trim() ? p.deviceName.trim() : undefined)
+  }
+  return readAccountConfig()
 }
 
 /** Include/exclude patterns scoping every CLI fetch the app makes. */
@@ -208,6 +302,11 @@ function readConfigKey(key: string): unknown {
 export function readConfigLanguage(): string | null {
   const language = readConfigKey('language')
   return typeof language === 'string' && APP_LOCALES.has(language) ? language : null
+}
+
+export function hasConfiguredHubs(): boolean {
+  const hubs = readConfigKey('hubs')
+  return Array.isArray(hubs) && hubs.length > 0
 }
 
 export function readConfigCursorSync(): boolean {
@@ -424,10 +523,11 @@ function cliErrorProps(err: unknown, argv: readonly string[] | undefined, starte
 }
 
 export type Deps = {
-  spawnCli: (args: string[], opts?: { timeoutMs?: number; onStderr?: (chunk: string) => void; extraEnv?: NodeJS.ProcessEnv; priority?: SpawnPriority }) => Promise<unknown>
-  spawnCliAction: (args: string[], opts?: { timeoutMs?: number }) => Promise<ActionResult>
+  spawnCli: (args: string[], opts?: { timeoutMs?: number; onStderr?: (chunk: string) => void; extraEnv?: NodeJS.ProcessEnv; priority?: SpawnPriority; signal?: AbortSignal; cancellableServe?: boolean; reportStatus?: boolean }) => Promise<unknown>
+  spawnCliAction: (args: string[], opts?: { timeoutMs?: number; extraEnv?: NodeJS.ProcessEnv }) => Promise<ActionResult>
   resolveCodeburnPath: () => string | null
   getQuota: typeof getQuota
+  getMergedQuota?: typeof defaultGetMergedQuota
   /** Forward cold-start scan-progress events to the renderer splash. */
   emitProgress?: (event: unknown) => void
   /** Consent-gated anonymous telemetry; absent under tests unless injected. */
@@ -565,24 +665,66 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
     return stillCold() && error.kind === 'timeout' ? { ...error, cold: true } : error
   }
 
-  const run = (build: (...args: any[]) => string[], backgroundIndex?: number): Handler => async (...args: any[]) => {
+  // Detail scans own their process so a changed overview can stop an obsolete
+  // scan and release its refresh lock before starting work for the new scope.
+  const detailScans = new Set<AbortController>()
+  const scanPages = new Map<AbortController, string[]>()
+  const scanScopes = new Map<AbortController, string[]>()
+  const matchingScope = (a: string[], b: string[]): boolean => {
+    const value = (args: string[], flag: string) => { const i = args.indexOf(flag); return i < 0 ? undefined : args[i + 1] }
+    return ['--period', '--from', '--to', '--device', '--account'].every(flag => value(a, flag) === value(b, flag)) &&
+      (a.includes('--scope') || value(a, '--provider') === value(b, '--provider'))
+  }
+  let activePage: string | undefined
+  const overviewControllers = new Map<string, { controller: AbortController; probeOnly: boolean }>()
+  const detailController = (): AbortController => {
+    const controller = new AbortController()
+    detailScans.add(controller)
+    return controller
+  }
+  const run = (build: (...args: any[]) => string[], backgroundIndex?: number, cancelOnOverview = false, reportStatus = false): Handler => async (...args: any[]) => {
     let argv: string[] | undefined
     const startedAt = Date.now()
+    let controller: AbortController | undefined
     try {
       const background = backgroundIndex !== undefined && args[backgroundIndex] === true
       // `background` is renderer scheduling metadata, not a CLI argument.
-      argv = build(...(backgroundIndex === undefined ? args : args.slice(0, backgroundIndex)))
+      const buildArgs = backgroundIndex === undefined
+        ? args
+        : [...args.slice(0, backgroundIndex), ...args.slice(backgroundIndex + 1)]
+      argv = build(...buildArgs)
+      const page = argv[0] === 'status' ? (argv.includes('--no-optimize') ? 'spend' : 'plans')
+        : ({ sessions: 'sessions', models: 'models', spend: 'spend', yield: 'optimize', optimize: 'optimize', compare: 'compare', 'compare-periods': 'periods' } as Record<string, string>)[argv[0]!]
+      if (!background && activePage && (activePage === 'sessions' || activePage === 'models') && page === activePage && !argv.includes('--contributions') && !argv.includes('--why')) {
+        for (const [existing, prior] of scanScopes) {
+          if (prior[0] === argv[0] && !prior.includes('--contributions') && !prior.includes('--why') && !matchingScope(argv, prior)) existing.abort()
+        }
+      }
+      if (cancelOnOverview || background || (activePage && page)) {
+        controller = detailController()
+        if (page) {
+          const owners = page === 'sessions' ? ['sessions', 'pullRequests']
+            : page === 'optimize' && argv[0] === 'yield' ? ['overview', 'optimize'] : [page]
+          // Interactive calls belong to the page that requested them, including
+          // pages that reuse another report's underlying CLI command.
+          if (!background && activePage && !owners.includes(activePage)) owners.push(activePage)
+          scanPages.set(controller, owners)
+          scanScopes.set(controller, argv)
+        }
+      }
       const baseOpts = readOpts()
       return {
         ok: true,
-        value: await deps.spawnCli(argv, background
-          ? { ...(baseOpts ?? {}), priority: 'background' }
+        value: await deps.spawnCli(argv, background || controller || reportStatus
+          ? { ...(baseOpts ?? {}), ...(reportStatus ? { reportStatus: true } : {}), ...(background ? { priority: 'background' as const } : {}), ...(controller ? { signal: controller.signal, ...(!background && activePage && argv[0] !== 'yield' && argv[0] !== 'optimize' ? { cancellableServe: true } : {}) } : {}) }
           : baseOpts),
       }
     } catch (err) {
       const error = coldError(err)
-      telemetry?.track('cli_error', cliErrorProps(err, argv, startedAt))
+      if (!controller?.signal.aborted) telemetry?.track('cli_error', cliErrorProps(err, argv, startedAt))
       return { ok: false, error }
+    } finally {
+      if (controller) { detailScans.delete(controller); scanPages.delete(controller); scanScopes.delete(controller) }
     }
   }
 
@@ -604,16 +746,18 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
   // fresh ~0.2s scan on every poll. The three figures the UI takes from it come
   // from the once-a-day cache below (`codeburn:getOptimizeSnapshot`), which
   // runs this same argv WITHOUT the flag, so no displayed number changes value.
-  const buildOverviewArgs = (period: string, provider: string, range?: DateRange, configSource?: string | null, scope?: string, optimize = false): string[] => {
+  const buildOverviewArgs = (period: string, provider: string, range?: DateRange, configSource?: string | null, scope?: string, optimize = false, deviceAccountScope?: DeviceAccountScope): string[] => {
     const vScopeValue = vScope(scope)
     const filterArgs = projectArgs()
-    const combined = vScopeValue === 'combined' && filterArgs.length === 0
+    const daArgs = deviceAccountArgs(deviceAccountScope)
+    const combined = daArgs.length === 0 && vScopeValue === 'combined' && filterArgs.length === 0
     return [
       'status', '--format', 'menubar-json', '--period', vPeriod(period), '--no-timeline',
       ...(optimize ? [] : ['--no-optimize']),
       ...(combined ? ['--scope', 'combined'] : providerArgs(vProvider(provider))),
       ...filterArgs,
       ...rangeArgs(vRange(range)), ...configSourceArgs(vConfigSource(configSource)),
+      ...daArgs,
     ]
   }
 
@@ -629,8 +773,8 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
   // the LOCAL day, not a fixed date. Without it a scan taken at 23:50 would be
   // served at 00:10 as today's, and every rolling window would be a day stale.
   const OPTIMIZE_MAX_AGE_MS = 24 * 60 * 60 * 1000
-  const getOptimizeSnapshot: Handler = async (period: string, provider: string, range?: DateRange, configSource?: string | null, scope?: string, maxAgeMs?: number) => {
-    const argv = buildOverviewArgs(period, provider, range, configSource, scope, true)
+  const getOptimizeSnapshot: Handler = async (period: string, provider: string, range?: DateRange, configSource?: string | null, scope?: string, maxAgeMs?: number, deviceAccountScope?: DeviceAccountScope) => {
+    const argv = buildOverviewArgs(period, provider, range, configSource, scope, true, deviceAccountScope)
     const key = argv.join(' ')
     const appVersion = deps.appVersion ?? '0'
     const maxAge = typeof maxAgeMs === 'number' && maxAgeMs >= 0 ? maxAgeMs : OPTIMIZE_MAX_AGE_MS
@@ -643,13 +787,13 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
       if (cached && now - computedAt < maxAge && sameLocalDay(computedAt, now)) return { ok: true, value: cached }
     }
     const startedAt = Date.now()
+    const controller = detailController()
+    scanPages.set(controller, ['overview', 'optimize'])
+    scanScopes.set(controller, argv)
     try {
-      // Background priority, which only applies to the one-shot fallback path:
-      // a serve-routed command (this one is `status`) is dispatched before
-      // priority is read, and the resident child answers strictly FIFO. So this
-      // does NOT let a click overtake it — it only keeps it out of the way when
-      // serve is unavailable.
-      const payload = await deps.spawnCli(argv, { ...(readOpts() ?? {}), priority: 'background' })
+      // A cancellable scan owns its child, leaving the resident available for
+      // the next interactive overview.
+      const payload = await deps.spawnCli(argv, { ...(readOpts() ?? {}), priority: 'background', signal: controller.signal })
       const optimize = (payload as { optimize?: OptimizeBlock } | null)?.optimize
       if (!optimize || !Array.isArray(optimize.topFindings)) {
         return { ok: false, error: { kind: 'nonzero', message: 'No optimize findings in the payload.' } }
@@ -659,27 +803,59 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
       return { ok: true, value: snapshot }
     } catch (err) {
       const error = coldError(err)
-      telemetry?.track('cli_error', cliErrorProps(err, argv, startedAt))
+      if (!controller.signal.aborted) telemetry?.track('cli_error', cliErrorProps(err, argv, startedAt))
       return { ok: false, error }
+    } finally {
+      detailScans.delete(controller)
+      scanPages.delete(controller)
+      scanScopes.delete(controller)
     }
   }
 
   // `background` (renderer prefetch only) drops this fetch to background priority
   // so it yields the CLI's run slots to any interactive poll or click. Optional
   // and defaulting to interactive, so an older preload that omits it is unchanged.
-  const getOverview: Handler = async (period: string, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string) => {
+  const getOverview: Handler = async (period: string, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string, deviceAccountScope?: DeviceAccountScope, purpose?: string) => {
     coldStartBegan ??= Date.now()
     const priority: SpawnPriority | undefined = background ? 'background' : undefined
     const startedAt = Date.now()
     let args: string[] | undefined
+    let requestSignal: AbortSignal | undefined
+    let prefetchController: AbortController | undefined
     try {
-      args = buildOverviewArgs(period, provider, range, configSource, scope)
-      if (overviewWarmed) return { ok: true, value: trackProviderIssues(await deps.spawnCli(args, priority ? { priority } : undefined)) }
+      args = buildOverviewArgs(period, provider, range, configSource, scope, false, deviceAccountScope)
+      const nextScope = JSON.stringify(args)
+      if (!background && !overviewControllers.has(nextScope)) {
+        for (const [key, entry] of overviewControllers) {
+          const previous = JSON.parse(key) as string[]
+          // Pull requests simultaneously consumes a lifetime overview and the
+          // selected period. Neither request supersedes the other.
+          if (activePage === 'pullRequests' && (previous.includes('lifetime') || args.includes('lifetime'))) continue
+          entry.controller.abort()
+          overviewControllers.delete(key)
+        }
+        overviewControllers.set(nextScope, { controller: new AbortController(), probeOnly: purpose === 'pr-probe' })
+        // A child can start first on a scope change; only older scopes are obsolete.
+        if (!(activePage === 'pullRequests' && args.includes('lifetime'))) {
+          for (const controller of detailScans) {
+            const scan = scanScopes.get(controller)
+            if (!activePage || !scan || (scan.includes('--period') && !matchingScope(args, scan))) controller.abort()
+          }
+        }
+      }
+      if (!background && purpose !== 'pr-probe') overviewControllers.get(nextScope)!.probeOnly = false
+      if (background) prefetchController = detailController()
+      const cancellation: { signal?: AbortSignal; cancellableServe?: boolean } = background
+        ? { signal: prefetchController!.signal }
+        : { signal: overviewControllers.get(nextScope)!.controller.signal, cancellableServe: true }
+      requestSignal = cancellation.signal
+      if (overviewWarmed) return { ok: true, value: trackProviderIssues(await deps.spawnCli(args, { ...(priority ? { priority } : {}), ...cancellation })) }
       const value = trackProviderIssues(await deps.spawnCli(args, {
         timeoutMs: WARMUP_TIMEOUT_MS,
         extraEnv: { CODEBURN_PROGRESS: '1' },
         onStderr: makeProgressReader(emitProgress),
         ...(priority ? { priority } : {}),
+        ...cancellation,
       }))
       overviewWarmed = true
       emitProgress({ kind: 'done' })
@@ -687,9 +863,13 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
       return { ok: true, value }
     } catch (err) {
       const error = coldError(err)
-      if (!overviewWarmed) emitColdStart(error.kind === 'timeout')
-      telemetry?.track('cli_error', cliErrorProps(err, args ?? ['status'], startedAt))
+      if (!requestSignal?.aborted) {
+        if (!overviewWarmed) emitColdStart(error.kind === 'timeout')
+        telemetry?.track('cli_error', cliErrorProps(err, args ?? ['status'], startedAt))
+      }
       return { ok: false, error }
+    } finally {
+      if (prefetchController) detailScans.delete(prefetchController)
     }
   }
   const runAction = (build: (...args: any[]) => string[]): Handler => async (...args: any[]) => {
@@ -706,6 +886,51 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
       try { return { ok: true, value: await deps.getQuota({ force: Boolean(force), disabled }) } }
       catch (error) { return { ok: false, error: { kind: 'nonzero', message: sanitizeError(error) } } }
     },
+    'codeburn:getMergedQuota': async (force?: boolean, disabled?: string[]) => {
+      try {
+        const fetcher = deps.getMergedQuota
+          ? deps.getMergedQuota({ force: Boolean(force), disabled })
+          : defaultGetMergedQuota({ force: Boolean(force), disabled, localFetcher: deps.getQuota })
+        return { ok: true, value: await fetcher }
+      } catch (error) {
+        return { ok: false, error: { kind: 'nonzero', message: sanitizeError(error) } }
+      }
+    },
+    'codeburn:hubStatus': run(() => ['hub', 'status', '--format', 'json']),
+    'codeburn:hubSyncNow': run((force?: boolean) => ['hub', 'sync', ...(force ? ['--force'] : []), '--format', 'json']),
+    'codeburn:hubRegister': async (url: string, name?: string, pairingKey?: string) => {
+      try {
+        const result = await deps.spawnCliAction([
+          'hub', 'register', vHubUrl(url), ...(name ? ['--device-name', vToken(name)] : []),
+        ], { extraEnv: pairingKey ? { CODEBURN_HUB_PAIRING_KEY: pairingKey } : undefined })
+        return { ok: true, value: { ...result, stderr: sanitizeError(result.stderr) } }
+      } catch (err) { return { ok: false, error: toEnvelopeError(err) } }
+    },
+    'codeburn:getAccountConfig': async () => {
+      try { return { ok: true, value: readAccountConfig() } }
+      catch (error) { return { ok: false, error: toEnvelopeError(error) } }
+    },
+    'codeburn:saveAccountConfig': async (patch?: unknown) => {
+      try { return { ok: true, value: saveAccountConfig(patch) } }
+      catch (error) { return { ok: false, error: toEnvelopeError(error) } }
+    },
+    'codeburn:setActivePage': async (page: unknown) => {
+      if (typeof page !== 'string' || page.length > 64) return { ok: false, error: { kind: 'bad-args', message: 'invalid page' } }
+      if (page !== activePage) {
+        activePage = page
+        for (const [key, entry] of overviewControllers) {
+          if ((page !== 'pullRequests' && entry.probeOnly) || !['overview', 'pullRequests', 'spend', 'optimize'].includes(page)) {
+            entry.controller.abort()
+            overviewControllers.delete(key)
+          }
+        }
+        for (const [controller, owners] of scanPages) {
+          if (!owners.includes(page)) controller.abort()
+          else promoteQueuedRead(controller.signal)
+        }
+      }
+      return { ok: true, value: undefined }
+    },
     'codeburn:getOverview': getOverview,
     'codeburn:getOptimizeSnapshot': getOptimizeSnapshot,
     'codeburn:powerStatus': async () => {
@@ -716,16 +941,20 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
     // history.timeline (every other fetch keeps --no-timeline lean). The
     // punchcard reads nothing from the optimize scan, which rereads every
     // transcript in the period (tens of seconds on a large history).
-    'codeburn:getTimeline': run((period: string, provider: string, range?: DateRange) => [
+    'codeburn:getTimeline': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       'status', '--format', 'menubar-json', '--period', vPeriod(period), '--no-optimize',
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       ...rangeArgs(vRange(range)),
+      ...deviceAccountArgs(deviceAccountScope),
     ]),
     // Unfiltered like combined scope: a plan is billed on every project.
-    'codeburn:getPlans': run((period: string) => ['status', '--format', 'json', '--period', vPeriod(period)], 1),
+    'codeburn:getPlans': run((period: string, deviceAccountScope?: DeviceAccountScope) => [
+      'status', '--format', 'json', '--period', vPeriod(period),
+      ...deviceAccountArgs(deviceAccountScope),
+    ], 1),
     'codeburn:getActReport': run(() => ['act', 'report', '--json']),
-    'codeburn:getModels': run((period: string, provider: string, byTask: boolean, range?: DateRange) => [
+    'codeburn:getModels': run((period: string, provider: string, byTask: boolean, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       // The CLI defaults minCost to $0.01, which silently dropped every row
       // below a cent — including ALL unpriced rows, so the dimming and
       // add-alias affordances could never fire. Ask for the whole table;
@@ -735,13 +964,22 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
       ...projectArgs(),
       ...(byTask ? ['--by-task'] : []),
       ...rangeArgs(vRange(range)),
+      ...deviceAccountArgs(deviceAccountScope),
     ], 4),
-    'codeburn:getSessions': run((period: string, provider: string, range?: DateRange) => [
+    'codeburn:getSessions': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       'sessions', '--format', 'json', '--period', vPeriod(period),
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       ...rangeArgs(vRange(range)),
+      ...deviceAccountArgs(deviceAccountScope),
     ], 3),
+    'codeburn:getSessionsWithStatus': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
+      'sessions', '--format', 'json', '--period', vPeriod(period),
+      ...providerArgs(vProvider(provider)),
+      ...projectArgs(),
+      ...rangeArgs(vRange(range)),
+      ...deviceAccountArgs(deviceAccountScope),
+    ], 3, false, true),
     // Drill-through report: plain session rows plus per-turn contribution
     // segments (day/category/branch/model/PR). Same filtering semantics as
     // getSessions — one filtering mechanism, additive payload fields only.
@@ -749,46 +987,61 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
     // over all time is ~28MB, past the pipe cap. So it is fetched in fixed
     // slices, one after another (in parallel they would be parallel spawns on
     // the fallback path), and put back in report order here.
-    'codeburn:getSessionsContributions': async (period: string, provider: string, range?: DateRange, background?: boolean) => {
+    'codeburn:getSessionsContributions': async (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => {
       const entries: Array<{ index: number; row: unknown }> = []
       for (let part = 0; part < CONTRIBUTION_PARTS; part++) {
-        const slice = await run((p: string, pv: string, r?: DateRange) => [
+        const slice = await run((p: string, pv: string, r?: DateRange, daScope?: DeviceAccountScope) => [
           'sessions', '--format', 'json', '--contributions', '--period', vPeriod(p),
           ...providerArgs(vProvider(pv)),
           ...projectArgs(),
           ...rangeArgs(vRange(r)),
+          ...deviceAccountArgs(daScope),
           '--part', `${part}/${CONTRIBUTION_PARTS}`,
-        ], 3)(period, provider, range, background)
+        ], 3, false, true)(period, provider, range, background, deviceAccountScope)
         if (!slice.ok) return slice
-        if (!Array.isArray(slice.value)) return { ok: false, error: { kind: 'bad-json', message: 'codeburn sessions --part did not answer a list' } }
-        entries.push(...slice.value as typeof entries)
+        const value = slice.value
+        // Older mocks and one-shot paths may return a bare array. Explicitly
+        // incomplete slices must never be joined into a complete report.
+        if (value && typeof value === 'object' && !Array.isArray(value)
+          && (value as { reportComplete?: unknown }).reportComplete === false) {
+          return { ok: false, error: { kind: 'nonzero', message: 'Session contributions are incomplete; retry when indexing finishes.' } }
+        }
+        const rows = Array.isArray(value) ? value : (value as { rows?: unknown } | null)?.rows
+        if (!Array.isArray(rows)) return { ok: false, error: { kind: 'bad-json', message: 'codeburn sessions --part did not answer a list' } }
+        entries.push(...rows as typeof entries)
       }
       return { ok: true, value: entries.sort((a, b) => a.index - b.index).map(entry => entry.row) }
     },
     // One session's cost diagnosis. Reads that transcript's content on demand;
     // never routed through serve (its output memo would hold the text).
-    'codeburn:getSessionWhy': run((id: string) => ['sessions', '--id', vToken(id), '--why', '--format', 'json']),
-    'codeburn:getCompareModels': run((period: string, provider: string) => [
+    'codeburn:getSessionWhy': run((id: string, deviceId?: string) => [
+      'sessions', '--id', vToken(id), '--why', '--format', 'json',
+      ...(deviceId ? ['--device', vToken(deviceId)] : []),
+    ]),
+    'codeburn:getCompareModels': run((period: string, provider: string, deviceAccountScope?: DeviceAccountScope) => [
       'compare', '--format', 'json', '--period', vPeriod(period),
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
+      ...deviceAccountArgs(deviceAccountScope),
     ], 2),
-    'codeburn:getCompare': run((period: string, provider: string, modelA: string, modelB: string) => [
+    'codeburn:getCompare': run((period: string, provider: string, modelA: string, modelB: string, deviceAccountScope?: DeviceAccountScope) => [
       'compare', '--format', 'json', '--period', vPeriod(period),
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       '--model-a', vToken(modelA), '--model-b', vToken(modelB),
+      ...deviceAccountArgs(deviceAccountScope),
     ]),
     // Compare periods (B minus A). Both ranges are REQUIRED local YYYY-MM-DD
     // key pairs; the renderer computes the 7v7 default so argv stays explicit.
-    'codeburn:getPeriodCompare': run((rangeA: DateRange, rangeB: DateRange, provider: string, background?: boolean) => [
+    'codeburn:getPeriodCompare': run((rangeA: DateRange, rangeB: DateRange, provider: string, deviceAccountScope?: DeviceAccountScope) => [
       'compare-periods', '--format', 'json',
       '--from-a', vRequiredRange(rangeA, 'A').from, '--to-a', vRequiredRange(rangeA, 'A').to,
       '--from-b', vRequiredRange(rangeB, 'B').from, '--to-b', vRequiredRange(rangeB, 'B').to,
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
+      ...deviceAccountArgs(deviceAccountScope),
     ], 3),
-    'codeburn:getPeriodCompareSessions': run((rangeA: DateRange, rangeB: DateRange, provider: string, dimension: string, key: string) => {
+    'codeburn:getPeriodCompareSessions': run((rangeA: DateRange, rangeB: DateRange, provider: string, dimension: string, key: string, deviceAccountScope?: DeviceAccountScope) => {
       if (dimension !== 'project' && dimension !== 'model') throw new CliError('bad-args', 'invalid drill-down dimension')
       return [
         'compare-periods', '--format', 'sessions',
@@ -797,60 +1050,67 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
         ...providerArgs(vProvider(provider)),
         ...projectArgs(),
         '--dimension', dimension, '--key', vContributionKey(key),
+        ...deviceAccountArgs(deviceAccountScope),
       ]
     }),
     // Cohort mode: the facet query (models/projects/categories) and the report
     // for two models over an explicit selection. Same `compare` command, new
     // cohort-json format; project identities are exact, category is one id.
-    'codeburn:getCompareCohortModels': run((period: string, provider: string, range?: DateRange) => [
+    'codeburn:getCompareCohortModels': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       'compare', '--format', 'cohort-json', '--period', vPeriod(period), ...providerArgs(vProvider(provider)),
-      ...projectArgs(), ...rangeArgs(vRange(range)),
+      ...projectArgs(), ...rangeArgs(vRange(range)), ...deviceAccountArgs(deviceAccountScope),
     ], 3),
     // The saved project filter still scopes the population; --project-id then
     // narrows it further to one identity the facet report offered.
-    'codeburn:getCompareCohort': run((period: string, provider: string, modelA: string, modelB: string, range?: DateRange, projects?: string[], category?: string) => [
+    'codeburn:getCompareCohort': run((period: string, provider: string, modelA: string, modelB: string, range?: DateRange, projects?: string[], category?: string, deviceAccountScope?: DeviceAccountScope) => [
       'compare', '--format', 'cohort-json', '--period', vPeriod(period), ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       '--model-a', vToken(modelA), '--model-b', vToken(modelB), ...rangeArgs(vRange(range)),
       ...(vProjectIds(projects)), ...(category ? ['--category', vCategory(category)] : []),
+      ...deviceAccountArgs(deviceAccountScope),
     ], 7),
-    'codeburn:getYield': run((period: string, provider: string, range?: DateRange) => [
+    'codeburn:getYield': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       'yield', '--format', 'json', '--period', vPeriod(period),
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       ...rangeArgs(vRange(range)),
-    ], 3),
-    'codeburn:getSpendFlow': run((period: string, provider: string, range?: DateRange) => [
+      ...deviceAccountArgs(deviceAccountScope),
+    ], 3, true),
+    'codeburn:getSpendFlow': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       'spend', '--format', 'flow-json', '--period', vPeriod(period),
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       ...rangeArgs(vRange(range)),
+      ...deviceAccountArgs(deviceAccountScope),
     ], 3),
     // Spend "By branch" lens: spend per canonical project × branch (plus
     // coverage for sources without branch metadata).
-    'codeburn:getBranchSpend': run((period: string, provider: string, range?: DateRange) => [
+    'codeburn:getBranchSpend': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       'spend', '--format', 'branch-json', '--period', vPeriod(period),
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       ...rangeArgs(vRange(range)),
+      ...deviceAccountArgs(deviceAccountScope),
     ], 3),
-    'codeburn:getOptimizeReport': run((period: string, provider: string, range?: DateRange) => [
+    'codeburn:getOptimizeReport': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       'optimize', '--format', 'json', '--period', vPeriod(period),
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       ...rangeArgs(vRange(range)),
-    ], 3),
+      ...deviceAccountArgs(deviceAccountScope),
+    ], 3, true),
     'codeburn:getDevices': run((period: string) => ['devices', '--format', 'json', '--period', vPeriod(period)]),
     'codeburn:getDevicesScan': run(() => ['devices', 'scan', '--format', 'json']),
     'codeburn:getShareStatus': run(() => ['share', 'status', '--format', 'json']),
     'codeburn:getIdentity': run(() => ['identity', '--format', 'json']),
     'codeburn:getAliases': run(() => ['model-alias', '--list', '--format', 'json']),
     'codeburn:getProxyPaths': run(() => ['proxy-path', '--list', '--format', 'json']),
-    'codeburn:getAudit': run((period: string, provider: string, range?: DateRange) => [
+    'codeburn:getAudit': run((period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => [
       'audit', '--format', 'json', '--period', vPeriod(period),
       ...providerArgs(vProvider(provider)),
       ...projectArgs(),
       ...rangeArgs(vRange(range)),
+      ...deviceAccountArgs(deviceAccountScope),
     ]),
     'codeburn:getPriceOverrides': run(() => ['price-override', '--list', '--format', 'json']),
     'codeburn:getProjectFilter': async () => {
@@ -915,11 +1175,12 @@ export function createBridgeHandlers(deps: Deps): Record<string, Handler> {
     // reachable from a click. The exit code would toast "Exported to <folder>"
     // over a folder the CLI never created, so success reads the saved-path line
     // the CLI prints only after a write.
-    'codeburn:exportData': async (format: string, provider: string, outPath: string) => {
+    'codeburn:exportData': async (format: string, provider: string, outPath: string, deviceAccountScope?: DeviceAccountScope) => {
       try {
         const result = await deps.spawnCliAction([
           'export', '-f', vToken(format), '-o', vOutPath(outPath), '--provider', vProvider(provider),
           ...filterArgs(savedFilter()),
+          ...deviceAccountArgs(deviceAccountScope),
         ])
         const savedPath = exportedPath(result.stdout)
         if (result.ok && savedPath === null) {

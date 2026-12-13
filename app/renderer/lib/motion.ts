@@ -68,9 +68,9 @@ export function useExitAnimation(onDone: () => void, durationMs: number, openKey
  * poll re-render, because callers pass a stable filter key — not the data — as
  * the dependency.
  */
-export function useBarGrowIn(scope: RefObject<HTMLElement | null>, selector: string, deps: unknown[]): void {
+export function useBarGrowIn(scope: RefObject<HTMLElement | null>, selector: string, deps: unknown[], enabled = true): void {
   useGSAP(() => {
-    if (!motionEnabled()) return
+    if (!enabled || !motionEnabled()) return
     const bars = gsap.utils.toArray<HTMLElement>(selector, scope.current)
     if (!bars.length) return
     const each = Math.min(0.02, 0.26 / Math.max(1, bars.length - 1))
@@ -81,5 +81,5 @@ export function useBarGrowIn(scope: RefObject<HTMLElement | null>, selector: str
       ease: 'power1.out',
       stagger: each,
     })
-  }, { scope, dependencies: deps })
+  }, { scope, dependencies: [enabled, ...deps] })
 }

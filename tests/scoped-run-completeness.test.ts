@@ -42,7 +42,7 @@ vi.mock('../src/session-cache.js', async () => {
   }
 })
 
-import { parseAllSessions, clearSessionCache } from '../src/parser.js'
+import { parseAllSessions, clearSessionCache, isSessionHydrationComplete } from '../src/parser.js'
 import { isCacheComplete, type SessionCache } from '../src/session-cache.js'
 import { readCacheOnDisk, writeCacheOnDisk } from './fixtures/session-cache-io.js'
 import { setHome } from './setup/home.js'
@@ -189,6 +189,7 @@ describe('provider-scoped runs and the completeness marker', () => {
     // "nothing to scan", so neither it nor the whole cache is complete.
     expect(isCacheComplete(raw, 'boom-provider')).toBe(false)
     expect(isCacheComplete(raw)).toBe(false)
+    expect(isSessionHydrationComplete()).toBe(false)
   })
 })
 

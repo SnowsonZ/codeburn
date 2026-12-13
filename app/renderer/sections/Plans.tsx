@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 
 import { CliErrorPanel } from '../components/CliErrorPanel'
 import { ConnectAffordance } from '../components/ConnectAffordance'
@@ -14,8 +14,8 @@ import { formatConverted, formatResetTime } from '../lib/format'
 import { codeburn } from '../lib/ipc'
 import { motionClass } from '../lib/motion'
 import { PROVIDER_NAMES, PROVIDER_OWNERS, readDisabledProviders } from '../lib/providers'
-import { reportMemoKey } from '../lib/reportMemoKey'
-import type { BigModelKeyResult, JsonPlanSummary, Period, PlanId, PlanProvider, QuotaProvider, QuotaWindow, StatusJson } from '../lib/types'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
+import type { BigModelKeyResult, DeviceAccountScope, JsonPlanSummary, Period, PlanId, PlanProvider, QuotaProvider, QuotaWindow, StatusJson } from '../lib/types'
 import type { SettingsPane } from './Settings'
 
 const PROVIDER_ORDER: PlanProvider[] = ['all', 'claude', 'codex', 'cursor', 'grok', 'antigravity']
@@ -98,14 +98,46 @@ function isWaiting(quota: QuotaProvider): boolean {
   return (quota.connection === 'transientFailure' || quota.connection === 'stale') && !quota.rateLimited
 }
 
-export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['provider'], QuotaKnown>, now: number): QuotaProvider[] {
+function quotaKey(quota: QuotaProvider): string {
+  return quota.accountId ? `${quota.provider}:account:${quota.accountId}` : `${quota.provider}:device:${quota.deviceId || 'local'}`
+}
+
+function matchesQuotaScope(row: QuotaProvider, scope?: DeviceAccountScope, localDeviceIds: string[] = []): boolean {
+  if (!scope) return true
+  if (scope.devices && scope.devices.length > 0 && !scope.devices.includes('all')) {
+    const ids = [...(row.deviceIds ?? []), row.deviceId ?? (row.deviceIds?.length ? '' : 'local')]
+    if (ids.includes('local')) ids.push(...localDeviceIds)
+    if (!ids.some(id => scope.devices!.includes(id))) return false
+  }
+  if (scope.accounts && scope.accounts.length > 0 && !scope.accounts.includes('all')) {
+    if (!row.accountId || !scope.accounts.includes(row.accountId)) return false
+  }
+  return true
+}
+
+export function stabilizeQuota(raw: QuotaProvider[], known: Map<string, QuotaKnown>, now: number, localDeviceIds: string[] = []): QuotaProvider[] {
   const out: QuotaProvider[] = []
-  const seen = new Set<QuotaProvider['provider']>()
-  for (const provider of raw) {
-    seen.add(provider.provider)
-    const prev = known.get(provider.provider)
+  const seen = new Set<string>()
+  const incomingKeys = new Set(raw.map(quotaKey))
+  const devices = (row: QuotaProvider): Set<string> => {
+    const ids = [...(row.deviceIds ?? []), ...(row.deviceId ? [row.deviceId] : [])]
+    if (!ids.length) ids.push('local')
+    return new Set(ids.map(id => localDeviceIds.includes(id) ? 'local' : id))
+  }
+  for (const [key, entry] of known) {
+    if (entry.last.accountId || incomingKeys.has(key)) continue
+    const coverage = new Set(raw.filter(row => row.provider === entry.last.provider && row.accountId && row.connection === 'connected').flatMap(row => [...devices(row)]))
+    if ([...devices(entry.last)].every(id => coverage.has(id))) known.delete(key)
+  }
+  for (const incoming of raw) {
+    const previous = known.get(quotaKey(incoming))?.last
+    const provider = incoming.accountId && !incoming.accountLabel && previous?.accountId === incoming.accountId && previous.accountLabel
+      ? { ...incoming, accountLabel: previous.accountLabel } : incoming
+    const key = quotaKey(provider)
+    seen.add(key)
+    const prev = known.get(key)
     if (provider.connection === 'connected') {
-      known.set(provider.provider, { last: provider, strikes: 0 })
+      known.set(key, { last: provider, strikes: 0 })
       out.push(provider)
       continue
     }
@@ -114,7 +146,7 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['p
     if (provider.provider !== 'antigravity' && provider.connection === 'disconnected' && prev?.last.connection === 'connected') {
       const strikes = prev.strikes + 1
       if (strikes < DISCONNECT_DEBOUNCE) {
-        known.set(provider.provider, { last: prev.last, strikes })
+        known.set(key, { last: prev.last, strikes })
         out.push(prev.last)
         continue
       }
@@ -124,7 +156,7 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['p
       // transient miss (e.g. a manual Refresh where the serve was busy bringing
       // another provider online): never blank connected bars back to "Waiting…".
       if (provider.provider !== 'antigravity' && prev?.last.connection === 'connected') {
-        known.set(provider.provider, { last: prev.last, strikes: 0 })
+        known.set(key, { last: prev.last, strikes: 0 })
         out.push(prev.last)
         continue
       }
@@ -133,42 +165,44 @@ export function stabilizeQuota(raw: QuotaProvider[], known: Map<QuotaProvider['p
       // spinning forever.
       const waitingSince = prev?.waitingSince ?? now
       if (now - waitingSince >= WAITING_CAP_MS) {
-        known.set(provider.provider, { last: provider, strikes: 0, waitingSince })
+        known.set(key, { last: provider, strikes: 0, waitingSince })
         out.push({ ...provider, connection: 'terminalFailure', connectable: true, footerLines: [t('plans.quota.couldNotReach', { name: PROVIDER_NAMES[provider.provider] })] })
         continue
       }
-      known.set(provider.provider, { last: provider, strikes: 0, waitingSince })
+      known.set(key, { last: provider, strikes: 0, waitingSince })
       out.push(provider)
       continue
     }
-    known.set(provider.provider, { last: provider, strikes: 0 })
+    known.set(key, { last: provider, strikes: 0 })
     out.push(provider)
   }
   // A provider missing from this poll (empty/slow serve) is a transient miss,
   // never a disconnect: keep its last known row.
-  for (const [provider, entry] of known) {
-    if (!seen.has(provider) && provider !== 'antigravity') out.push(entry.last)
+  for (const [key, entry] of known) {
+    if (!seen.has(key) && entry.last.provider !== 'antigravity') out.push(entry.last)
   }
   return out
 }
 
-function useStableQuota(raw: QuotaProvider[] | null, bigModelRevision: number): QuotaProvider[] | null {
+function useStableQuota(raw: QuotaProvider[] | null, bigModelRevision: number, localDeviceIds: string[]): QuotaProvider[] | null {
   const lastBigModelRevision = useRef(bigModelRevision)
-  const known = useRef(new Map<QuotaProvider['provider'], QuotaKnown>())
+  const known = useRef(new Map<string, QuotaKnown>())
   const lastRaw = useRef<QuotaProvider[] | null | undefined>(undefined)
   const stable = useRef<QuotaProvider[] | null>(null)
   if (raw !== lastRaw.current) {
     lastRaw.current = raw
     if (lastBigModelRevision.current !== bigModelRevision) {
-      known.current.delete('zcode')
+      for (const key of [...known.current.keys()]) {
+        if (key === 'zcode' || key.startsWith('zcode:')) known.current.delete(key)
+      }
       lastBigModelRevision.current = bigModelRevision
     }
-    if (raw) stable.current = stabilizeQuota(raw, known.current, Date.now())
+    if (raw) stable.current = stabilizeQuota(raw, known.current, Date.now(), localDeviceIds)
   }
   return raw === null ? null : stable.current
 }
 
-export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNavigate, ready = true }: { period: Period; refreshToken?: number; userRefreshToken?: number; onNavigate?: (section: Section, pane?: SettingsPane) => void; ready?: boolean }) {
+export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNavigate, ready = true, deviceAccountScope, localDeviceIds = [], deviceScope, accountScope }: { period: Period; refreshToken?: number; userRefreshToken?: number; onNavigate?: (section: Section, pane?: SettingsPane) => void; ready?: boolean; deviceAccountScope?: DeviceAccountScope; localDeviceIds?: string[]; deviceScope?: ReactNode; accountScope?: ReactNode }) {
   // Force a fresh fetch (bypassing QuotaService's 5-min cache, and its keychain
   // guard) only on ⌘R or a card's Refresh / Check now. refreshToken also bumps
   // after config changes and project picks, which are no keychain consent.
@@ -176,25 +210,34 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
   const [bigModelRevision, setBigModelRevision] = useState(0)
   const lastForced = useRef(`${userRefreshToken}:${reconnectNonce}`)
   const disabledProviders = readDisabledProviders()
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
   const quotaMemoKey = `quota-agy-usage-v1|${[...disabledProviders].sort().join(',')}`
   const quota = usePolled<QuotaProvider[]>(() => {
     const key = `${userRefreshToken}:${reconnectNonce}`
     const force = key !== lastForced.current
     lastForced.current = key
-    return codeburn.getQuota(force, disabledProviders)
+    return typeof codeburn.getMergedQuota === 'function'
+      ? codeburn.getMergedQuota(force, disabledProviders)
+      : codeburn.getQuota(force, disabledProviders)
   }, [refreshToken, userRefreshToken, reconnectNonce, bigModelRevision, quotaMemoKey], { memoKey: quotaMemoKey })
   const reconnect = () => setReconnectNonce(value => value + 1)
-  const budgetReport = usePolled<StatusJson>(() => codeburn.getPlans(period), [period, refreshToken], {
+  const budgetReport = usePolled<StatusJson>(() => {
+    return deviceAccountScope
+      ? codeburn.getPlans(period, undefined, deviceAccountScope)
+      : codeburn.getPlans(period)
+  }, [period, refreshToken, scopeKey], {
     enabled: ready,
-    memoKey: reportMemoKey('plans', period),
+    memoKey: reportMemoKey('plans', period, 'all', null, '', undefined, deviceAccountScope),
   })
   const manualPlans = budgetReport.data ? manualPlanSummaries(budgetReport.data) : []
-  const stableQuota = useStableQuota(quota.data, bigModelRevision)
+  const stableQuota = useStableQuota(quota.data, bigModelRevision, localDeviceIds)
   // Keep the durable memo for the other providers, but do not paint an old
   // Antigravity percentage as live before this app has fetched it.
+  const filteredQuota = stableQuota ? stableQuota.filter(row => matchesQuotaScope(row, deviceAccountScope, localDeviceIds)) : null
+  const scoped = [deviceAccountScope?.devices, deviceAccountScope?.accounts].some(ids => ids?.some(id => id && id !== 'all'))
   const visibleQuota = quota.lastSuccessAt === null || quota.error
-    ? stableQuota?.filter(row => row.provider !== 'antigravity') ?? null
-    : stableQuota
+    ? filteredQuota?.filter(row => row.provider !== 'antigravity') ?? null
+    : filteredQuota
 
   return (
     <>
@@ -202,20 +245,22 @@ export function Plans({ period, refreshToken = 0, userRefreshToken = 0, onNaviga
         <BarNav />
         <h1 className="t">{t('plans.title')}</h1>
         <div className="sp" />
+        {deviceScope}
+        {accountScope}
         <button type="button" className="btn btn-s" onClick={() => onNavigate?.('settings', 'plans')}>
           {t('plans.addPlan')}
         </button>
       </div>
       <div className={motionClass('body', 'section-fade')}>
         {budgetReport.data && budgetReport.error && <StaleBanner error={budgetReport.error} />}
-        {renderQuota(visibleQuota, quota.error, reconnect, () => setBigModelRevision(value => value + 1))}
+        {renderQuota(visibleQuota, quota.error, reconnect, () => setBigModelRevision(value => value + 1), scoped)}
         {renderBudgetPlans(budgetReport.data, budgetReport.error, manualPlans)}
       </div>
     </>
   )
 }
 
-function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof usePolled<QuotaProvider[]>>['error'], onReconnect: () => void, onBigModelChange: () => void) {
+function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof usePolled<QuotaProvider[]>>['error'], onReconnect: () => void, onBigModelChange: () => void, scoped: boolean) {
   if (!data) {
     if (error) {
       return (
@@ -230,14 +275,14 @@ function renderQuota(data: QuotaProvider[] | null, error: ReturnType<typeof useP
   if (data.length === 0) {
     return (
       <Panel title={t('plans.quota.panelTitle')}>
-        <p className="quota-connection-note">{t('plans.quota.noProviders')}</p>
+        <p className="quota-connection-note">{t(scoped ? 'plans.quota.noneInScope' : 'plans.quota.noProviders')}</p>
       </Panel>
     )
   }
 
   return (
     <div className="plans-grid">
-      {data.map(provider => <QuotaPanel key={provider.provider} quota={provider} onReconnect={onReconnect} onBigModelChange={onBigModelChange} />)}
+      {data.map(provider => <QuotaPanel key={quotaKey(provider)} quota={provider} onReconnect={onReconnect} onBigModelChange={onBigModelChange} />)}
     </div>
   )
 }
@@ -271,20 +316,36 @@ function renderBudgetPlans(data: StatusJson | null, error: ReturnType<typeof use
   )
 }
 
+function formatQuotaUpdatedAt(iso?: string): string | null {
+  if (!iso) return null
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return null
+  return new Intl.DateTimeFormat(localeTag(), { hour: '2-digit', minute: '2-digit' }).format(date)
+}
+
 function QuotaPanel({ quota, onReconnect, onBigModelChange }: {
   quota: QuotaProvider
   onReconnect: () => void
   onBigModelChange: () => void
 }) {
   const providerName = PROVIDER_NAMES[quota.provider]
+  const updatedTime = formatQuotaUpdatedAt(quota.updatedAt)
   return (
     <Panel
       className="quota-card"
-      title={<span className="quota-title">{providerName}{quota.planLabel ? <small>{quota.planLabel}</small> : null}</span>}
+      title={
+        <span className="quota-title">
+          {providerName}
+          {quota.planLabel ? <small>{quota.planLabel}</small> : null}
+          {quota.accountLabel ? <span className="account-badge">{quota.accountLabel}</span> : null}
+          {quota.deviceName ? <span className="device-badge">{quota.deviceName}</span> : null}
+        </span>
+      }
       right={<ConnectionIndicator connection={quota.connection} />}
     >
       <CardEmboss provider={quota.provider} />
       <QuotaContent quota={quota} onReconnect={onReconnect} />
+      {updatedTime ? <div className="quota-footer"><span>{t('plans.quota.updatedAt', { time: updatedTime })}</span></div> : null}
       {quota.provider === 'zcode' && codeburn.platform === 'darwin' && codeburn.setBigModelApiKey && (
         <BigModelKeyForm onChanged={onBigModelChange} />
       )}

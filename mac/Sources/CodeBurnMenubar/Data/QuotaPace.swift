@@ -91,8 +91,9 @@ enum QuotaPace {
     }
 
     /// "15:40" when `date` falls today, "Tue 09:10" otherwise, in local time.
-    static func clockLabel(_ date: Date, now: Date = Date()) -> String {
+    static func clockLabel(_ date: Date, now: Date = Date(), locale: Locale? = nil) -> String {
         let formatter = DateFormatter()
+        if let locale { formatter.locale = locale }
         formatter.dateFormat = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm" : "EEE HH:mm"
         return formatter.string(from: date)
     }

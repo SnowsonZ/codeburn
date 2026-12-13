@@ -26,6 +26,13 @@ export type QuotaProvider = {
    *  as opposed to a genuinely terminal state (retired tier, no allowance). The
    *  UI shows the Connect affordance only when this is set. */
   connectable?: boolean
+  /** Multi-device / multi-account attribution metadata (optional for legacy single-device rows). */
+  accountId?: string
+  accountLabel?: string
+  deviceId?: string
+  deviceIds?: string[]
+  deviceName?: string
+  updatedAt?: string
 }
 
 export type ProviderName = QuotaProvider['provider']

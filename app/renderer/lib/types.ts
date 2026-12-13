@@ -12,6 +12,58 @@ export type Scope = 'local' | 'combined'
 
 export type DateRange = { from: string; to: string }
 
+export type DeviceRef = { id: string; name: string }
+
+export type AccountRef = { id: string; provider: string; label: string; plan?: string }
+export type AccountChoice = AccountRef & { tools?: string[] }
+export type UsageAmounts = { calls: number; tokens: number; costUSD: number; unpricedCalls?: number; dailyOnlyCalls?: number }
+export type ToolUsage = UsageAmounts & { provider: string; clients?: Array<UsageAmounts & { source: 'code' | 'desktop' | 'unknown' }> }
+export type SessionAccountUsage = AccountRef & UsageAmounts
+export type AccountUsage = SessionAccountUsage & { tools: ToolUsage[] }
+
+export type AccountRule = {
+  id: string
+  label: string
+  provider: string
+  deviceId?: string
+  configDir?: string
+  modelPrefix?: string
+  plan?: string
+}
+
+export type DeviceAccountScope = {
+  devices?: string[]
+  accounts?: string[]
+}
+
+export type HubDeviceInfo = {
+  id: string
+  name: string
+  online?: boolean
+  local?: boolean
+  lastSyncAt?: string | null
+  sessionCount?: number
+  accounts?: AccountRef[]
+}
+
+export type HubStatusReport = {
+  configured: boolean
+  hubs: Array<{ id: string; name: string; url: string; reachable?: boolean; error?: string }>
+  devices: HubDeviceInfo[]
+  /** Current hub status CLI returns the local mirror catalog under this name. */
+  mirroredDevices?: HubDeviceInfo[]
+  lastSyncAt?: string | null
+  lastSyncError?: string | null
+}
+
+export type AccountConfig = {
+  deviceName?: string
+  hubs?: Array<{ id: string; name: string; url: string; fingerprint?: string }>
+  accountRules?: AccountRule[]
+  accountAliases?: Record<string, string>
+  deviceDefaultAccounts?: Record<string, Record<string, string>>
+}
+
 export type CliErrorKind = 'not-found' | 'nonzero' | 'bad-json' | 'timeout' | 'too-large' | 'bad-args'
 
 /** Structured failure surfaced across the IPC boundary as plain data. */
@@ -56,6 +108,12 @@ export type QuotaProvider = {
    *  expired token), or when a stuck "waiting" is capped to an actionable state,
    *  so the card shows the Connect affordance. */
   connectable?: boolean
+  accountId?: string
+  accountLabel?: string
+  deviceId?: string
+  deviceIds?: string[]
+  deviceName?: string
+  updatedAt?: string
 }
 
 export type ProviderName = QuotaProvider['provider']
@@ -69,6 +127,8 @@ export type DailyModelBreakdown = {
   calls: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
   // Raw provider/model ids that collapsed into this display name. Present
   // only when more than one folded in; absent for an older CLI (#1239).
   rawModels?: string[]
@@ -179,8 +239,26 @@ export type CursorSyncStatus = {
   error?: string
 }
 
+export type SpeedMode = 'standard' | 'fast' | 'flex' | 'ultrafast'
+export type SpeedUsage = {
+  calls: number
+  tokens: number
+  costUSD: number
+  premiumUSD?: number | null
+  unpricedCalls?: number
+  unpricedTokens?: number
+}
+export type SpeedBreakdown = Partial<Record<SpeedMode, SpeedUsage>>
+
 export type MenubarPayload = {
   generated: string
+  /** Desktop-only same-scope model preview, absent unless fully derived. */
+  desktopModels?: ModelReportRow[]
+  desktopSessions?: SessionRow[]
+  desktopSessionsAsOf?: string
+  desktopTodaySessions?: SessionRow[]
+  desktopTodaySessionsAsOf?: string
+  desktopSpendFlow?: SpendFlow
   /** Consecutive active days across every provider, independent of the selected
    *  period and provider filter. Omitted by CLIs that predate the field. */
   streak?: number
@@ -202,6 +280,8 @@ export type MenubarPayload = {
    *  CLIs and whenever Cursor is not on this machine. */
   cursorSync?: CursorSyncStatus
   current: {
+    speedBreakdown?: SpeedBreakdown
+    accountUsage?: AccountUsage[]
     label: string
     cost: number
     calls: number
@@ -294,6 +374,8 @@ export type MenubarPayload = {
       // Raw session project (the sessions-list row key); `project` stays the
       // friendly display name.
       projectKey?: string
+      device?: DeviceRef
+      account?: AccountRef
     }>
     // Workflow-intelligence rollups (src/menubar-json.ts buildWorkflow /
     // buildTopReworkedFiles). Optional: older CLIs omit them, so the Overview
@@ -400,6 +482,9 @@ export type MenubarPayload = {
   currency?: { code: string; symbol: string; rate: number }
   combined?: CombinedUsage
   claudeConfigs?: ClaudeConfigSelector
+  availableDevices?: Array<DeviceRef & { local?: boolean; online?: boolean; lastSyncAt?: string | null }>
+  availableAccounts?: AccountChoice[]
+  activeFilter?: { devices?: string[]; accounts?: string[] }
   // The CLI's anonymised, fully bucketed daily aggregate (src/telemetry-snapshot.ts).
   // Sent verbatim as the `usage_snapshot` telemetry event, so the desktop app and
   // the Windows tray report identical shapes. Opaque here: the renderer never reads
@@ -426,6 +511,7 @@ export type TaskCategory =
   | 'general'
 
 export type ModelReportRow = {
+  speedBreakdown?: SpeedBreakdown
   provider: string
   providerDisplayName: string
   model: string
@@ -646,6 +732,8 @@ export type OptimizeJsonReport = {
     class: FindingClass
     basis: 'measured' | 'estimated'
     fix: WasteAction
+    device?: DeviceRef
+    local?: boolean
   }>
   /** Still-applied fixes, re-measured on every run. Absent on older CLIs. */
   appliedFixes?: Array<{
@@ -699,6 +787,8 @@ export type ActReportJson = {
 
 // ————— src/sessions-report.ts —————
 export type SessionRow = {
+  accountBreakdown?: SessionAccountUsage[]
+  speedBreakdown?: SpeedBreakdown
   sessionId: string
   // Captured human title (src/sessions-report.ts). Empty string when the
   // transcript produced none; optional so older CLIs that predate the field
@@ -730,6 +820,8 @@ export type SessionRow = {
   // The Claude account active when the session started; only when the period
   // holds two or more.
   identity?: { hash: string; label: string }
+  device?: DeviceRef
+  account?: AccountRef
 }
 
 // ————— src/session-contributions.ts (drill-through, `sessions --contributions`) —————
@@ -748,7 +840,7 @@ export type ContributionSegment = {
    *  Sums to `cost`; the unattributable remainder rides under ''. */
   models: Record<string, number>
   /** Per-model request/token counts; absent in old cached reports. */
-  modelUsage?: Record<string, { calls: number; inputTokens: number; outputTokens: number }>
+  modelUsage?: Record<string, { speedBreakdown?: SpeedBreakdown; calls: number; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }>
   prs: string[]
   /** True when the PR set is the legacy whole-session even split (transcript
    *  expired before per-turn capture); absent otherwise. */
@@ -758,6 +850,8 @@ export type ContributionSegment = {
   savingsUSD: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
 }
 
 /** Additive fields on SessionRow, present only in the contributions report. */
@@ -832,7 +926,16 @@ export type WhyRules = {
   coordinationMinCalls: number; coordinationToolShare: number; rereadShare: number; rereadMinCalls: number
   carryTokens: number; prefixTokens: number; idleMs: number; slowCallMs: number
 }
+export type SessionWhyUnavailable = {
+  available: false
+  reason: 'device_offline' | 'unavailable'
+  deviceId?: string
+  deviceName?: string
+  message?: string
+}
+
 export type SessionWhy = {
+  available?: true
   sessionId: string
   title: string
   project: string
@@ -919,6 +1022,7 @@ export type CompareJsonReport = {
  *  another model's, never the session total). */
 export type CohortObservation = {
   sessionId: string
+  deviceId?: string
   provider: string
   project: string
   timestamp: string
@@ -1125,6 +1229,7 @@ export type ModelCosts = {
 /** One (provider, model) audit bucket (src/audit-report.ts AuditRow): raw
  * provider token fields vs the normalized totals codeburn prices. */
 export type AuditRow = {
+  speedBreakdown?: SpeedBreakdown
   provider: string
   providerDisplayName: string
   model: string
@@ -1152,6 +1257,7 @@ export type AuditRow = {
     cacheWrite: number
     cacheRead: number
     webSearch: number
+    fastPremium?: number
     recomputedTotalUSD: number
   }
   attributedCostUSD: number
@@ -1319,6 +1425,9 @@ import type { BigModelKeyResult } from '../../electron/bigmodel-key'
 export type { BigModelKeyResult } from '../../electron/bigmodel-key'
 
 export interface CodeburnBridge {
+  /** Optional desktop source-change notification; older hosts continue polling. */
+  onDataChanged?(cb: (event: { source: 'local' | 'mirror' }) => void): () => void
+  setActivePage?(page: string): void
   /** Local macOS desktop connection. The key is entered once and never returned by the bridge. */
   setBigModelApiKey?(value: string | null): Promise<BigModelKeyResult>
   /** Set by the VS Code extension's webview bridge; absent in the desktop app. */
@@ -1337,6 +1446,7 @@ export interface CodeburnBridge {
   /** The Electron app's own UI language tag (app.getLocale()), for the 'system'
    *  locale choice. Absent on preloads that predate desktop localization. */
   readonly appLocale?: string
+  readonly hasConfiguredHubs?: boolean
   /** The persisted shared config `language` (null/absent = follow the system). */
   getLanguage?(): Promise<string | null>
   /** Persist the config `language` (null clears it) and propagate to the menu bar. */
@@ -1359,44 +1469,51 @@ export interface CodeburnBridge {
   onCompanionUpdate?(cb: (status: CompanionUpdateStatus) => void): () => void
   updateCompanions?(): Promise<boolean>
   getQuota(force?: boolean, disabled?: ProviderName[]): Promise<QuotaProvider[]>
+  getMergedQuota?(force?: boolean, disabled?: ProviderName[]): Promise<QuotaProvider[]>
+  hubStatus?(): Promise<HubStatusReport>
+  hubSyncNow?(force?: boolean): Promise<unknown>
+  hubRegister?(url: string, name?: string, pairingKey?: string): Promise<ActionResult>
+  getAccountConfig?(): Promise<AccountConfig>
+  saveAccountConfig?(patch: Partial<AccountConfig>): Promise<AccountConfig>
   // `background` (prefetch only) requests background CLI-spawn priority; optional
   // so an older preload that ignores it degrades to interactive priority.
   // `scope` selects local-device usage ('local', default) or paired-device
   // aggregate ('combined'); optional so an older preload degrades to local.
-  getOverview(period: Period, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string): Promise<MenubarPayload>
-  getTimeline(period: Period, provider: string, range?: DateRange): Promise<MenubarPayload>
-  getPlans(period: Period, background?: boolean): Promise<StatusJson>
+  getOverview(period: Period, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string, deviceAccountScope?: DeviceAccountScope, purpose?: 'pr-probe'): Promise<MenubarPayload>
+  getTimeline(period: Period, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope): Promise<MenubarPayload>
+  getPlans(period: Period, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<StatusJson>
   getActReport(): Promise<ActReportJson>
   readonly platform: string
   /** Node process.arch of the host ('arm64', 'x64', ...). Absent on preloads
    *  that predate the direct-download update link. */
   readonly arch?: string
-  getModels(period: Period, provider: string, byTask: boolean, range?: DateRange, background?: boolean): Promise<ModelReportRow[]>
-  getSessions(period: Period, provider: string, range?: DateRange, background?: boolean): Promise<SessionRow[]>
+  getModels(period: Period, provider: string, byTask: boolean, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<ModelReportRow[]>
+  getSessions(period: Period, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<SessionRow[]>
+  getSessionsWithStatus?(period: Period, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<{ rows: SessionRow[]; reportComplete?: boolean }>
   /** Session rows with per-turn contribution segments (`sessions --contributions`).
    *  Same population and filtering semantics as getSessions; additive fields only. */
-  getSessionsContributions(period: Period, provider: string, range?: DateRange, background?: boolean): Promise<SessionDrillRow[]>
-  /** One Claude Code session's cost diagnosis, read on demand (`sessions --id <id> --why`). */
-  getSessionWhy(id: string): Promise<SessionWhy>
-  getCompareModels(period: Period, provider: string, background?: boolean): Promise<ModelStats[]>
-  getCompare(period: Period, provider: string, modelA: string, modelB: string): Promise<CompareJsonReport>
+  getSessionsContributions(period: Period, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<SessionDrillRow[]>
+  /** One session's cost diagnosis, read on demand (`sessions --id <id> --why`). */
+  getSessionWhy(id: string, deviceId?: string): Promise<SessionWhy | SessionWhyUnavailable>
+  getCompareModels(period: Period, provider: string, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<ModelStats[]>
+  getCompare(period: Period, provider: string, modelA: string, modelB: string, deviceAccountScope?: DeviceAccountScope): Promise<CompareJsonReport>
   /** Cohort mode facets: models, canonical projects, activity categories. */
-  getCompareCohortModels(period: Period, provider: string, range?: DateRange, background?: boolean): Promise<CohortFacets>
+  getCompareCohortModels(period: Period, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<CohortFacets>
   /** Cohort mode report; projects contains exact ids from CohortFacets. */
-  getCompareCohort(period: Period, provider: string, modelA: string, modelB: string, range?: DateRange, projects?: string[], category?: string, background?: boolean): Promise<CohortComparisonReport>
+  getCompareCohort(period: Period, provider: string, modelA: string, modelB: string, range?: DateRange, projects?: string[], category?: string, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<CohortComparisonReport>
   /** Compare periods (B minus A). Both ranges are required local YYYY-MM-DD keys. */
-  getPeriodCompare(rangeA: DateRange, rangeB: DateRange, provider: string, background?: boolean): Promise<PeriodDiffReport>
+  getPeriodCompare(rangeA: DateRange, rangeB: DateRange, provider: string, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<PeriodDiffReport>
   /** Sessions behind one project/model contribution, joined across A and B. */
-  getPeriodCompareSessions(rangeA: DateRange, rangeB: DateRange, provider: string, dimension: 'project' | 'model', key: string): Promise<PeriodSessionDiff>
-  getYield(period: Period, provider: string, range?: DateRange, background?: boolean): Promise<YieldJsonReport>
-  getSpendFlow(period: Period, provider: string, range?: DateRange, background?: boolean): Promise<SpendFlow>
+  getPeriodCompareSessions(rangeA: DateRange, rangeB: DateRange, provider: string, dimension: 'project' | 'model', key: string, deviceAccountScope?: DeviceAccountScope): Promise<PeriodSessionDiff>
+  getYield(period: Period, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<YieldJsonReport>
+  getSpendFlow(period: Period, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<SpendFlow>
   /** Spend per canonical project × branch (`spend --format branch-json`). */
-  getBranchSpend(period: Period, provider: string, range?: DateRange, background?: boolean): Promise<BranchSpendReport>
-  getOptimizeReport(period: Period, provider: string, range?: DateRange, background?: boolean): Promise<OptimizeJsonReport>
+  getBranchSpend(period: Period, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<BranchSpendReport>
+  getOptimizeReport(period: Period, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope): Promise<OptimizeJsonReport>
   /** The once-a-day optimize scan for this query scope, cached on disk.
    *  `maxAgeMs` 0 forces a recompute. Optional so an older preload degrades to
    *  no coach figures rather than throwing. */
-  getOptimizeSnapshot?(period: Period, provider: string, range?: DateRange, configSource?: string | null, scope?: string, maxAgeMs?: number): Promise<OptimizeSnapshot>
+  getOptimizeSnapshot?(period: Period, provider: string, range?: DateRange, configSource?: string | null, scope?: string, maxAgeMs?: number, deviceAccountScope?: DeviceAccountScope): Promise<OptimizeSnapshot>
   /** Whether the machine is on battery. Optional: an older preload reads as AC. */
   powerStatus?(): Promise<boolean>
   /** Subscribe to power-source changes; returns an unsubscribe fn. */
@@ -1407,7 +1524,7 @@ export interface CodeburnBridge {
   getIdentity(): Promise<Identity>
   getAliases(): Promise<AliasRow[]>
   getProxyPaths(): Promise<string[]>
-  getAudit(period: Period, provider: string, range?: DateRange): Promise<AuditRow[]>
+  getAudit(period: Period, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope): Promise<AuditRow[]>
   getPriceOverrides(): Promise<PriceOverrideList>
   getProjectFilter(): Promise<ProjectFilter>
   setProjectFilter(filter: ProjectFilter): Promise<ProjectFilter>
@@ -1425,7 +1542,7 @@ export interface CodeburnBridge {
   removeDevice(name: string): Promise<ActionResult>
   setPlan(id: string, provider: string): Promise<ActionResult>
   resetPlan(provider: string): Promise<ActionResult>
-  exportData(format: string, provider: string, outPath: string): Promise<ExportResult>
+  exportData(format: string, provider: string, outPath: string, deviceAccountScope?: DeviceAccountScope): Promise<ExportResult>
   chooseDirectory(): Promise<string | null>
   cliStatus(): Promise<{ found: boolean; path: string | null; error?: string }>
   telemetryStatus(): Promise<TelemetryStatus | null>

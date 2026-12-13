@@ -25,6 +25,12 @@ struct MenubarPayload: Codable, Sendable {
     /// Cursor's usage sync from cursor.com. Absent on an older CLI and whenever
     /// Cursor is not on this machine.
     let cursorSync: CursorSyncStatus?
+    /// Known local + mirrored devices available for orthogonal filtering.
+    let availableDevices: [MenubarDeviceRef]?
+    /// Known accounts available for orthogonal filtering.
+    let availableAccounts: [MenubarAccountRef]?
+    /// Active device/account filter applied by the CLI when building this payload.
+    let activeFilter: MenubarActiveFilter?
 
     init(generated: String,
          current: CurrentBlock,
@@ -35,7 +41,10 @@ struct MenubarPayload: Codable, Sendable {
          stale: Bool? = nil,
          liveSessions: LiveSessionsBlock? = nil,
          telemetrySnapshot: JSONValue? = nil,
-         cursorSync: CursorSyncStatus? = nil) {
+         cursorSync: CursorSyncStatus? = nil,
+         availableDevices: [MenubarDeviceRef]? = nil,
+         availableAccounts: [MenubarAccountRef]? = nil,
+         activeFilter: MenubarActiveFilter? = nil) {
         self.cursorSync = cursorSync
         self.liveSessions = liveSessions
         self.telemetrySnapshot = telemetrySnapshot
@@ -46,11 +55,14 @@ struct MenubarPayload: Codable, Sendable {
         self.history = history
         self.combined = combined
         self.claudeConfigs = claudeConfigs
+        self.availableDevices = availableDevices
+        self.availableAccounts = availableAccounts
+        self.activeFilter = activeFilter
     }
 
     enum CodingKeys: String, CodingKey {
         case generated, stale, current, optimize, history, combined, claudeConfigs, liveSessions
-        case telemetrySnapshot, cursorSync
+        case telemetrySnapshot, cursorSync, availableDevices, availableAccounts, activeFilter
     }
 
     init(from decoder: Decoder) throws {
@@ -66,7 +78,27 @@ struct MenubarPayload: Codable, Sendable {
         telemetrySnapshot = try c.decodeIfPresent(JSONValue.self, forKey: .telemetrySnapshot)
         // A status line must never cost the whole payload.
         cursorSync = try? c.decodeIfPresent(CursorSyncStatus.self, forKey: .cursorSync)
+        availableDevices = try c.decodeIfPresent([MenubarDeviceRef].self, forKey: .availableDevices)
+        availableAccounts = try c.decodeIfPresent([MenubarAccountRef].self, forKey: .availableAccounts)
+        activeFilter = try c.decodeIfPresent(MenubarActiveFilter.self, forKey: .activeFilter)
     }
+}
+
+struct MenubarDeviceRef: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+}
+
+struct MenubarAccountRef: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let provider: String
+    let label: String
+    var plan: String? = nil
+}
+
+struct MenubarActiveFilter: Codable, Hashable, Sendable {
+    var devices: [String]? = nil
+    var accounts: [String]? = nil
 }
 
 struct CursorSyncStatus: Codable, Sendable, Equatable {
@@ -228,10 +260,12 @@ struct DailyModelBreakdown: Codable, Sendable {
     let inputTokens: Int
     let outputTokens: Int
 
-    var totalTokens: Int { inputTokens + outputTokens }
+    let cacheReadTokens: Int
+    let cacheWriteTokens: Int
+    var totalTokens: Int { inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens }
 
     enum CodingKeys: String, CodingKey {
-        case name, cost, savingsUSD, calls, inputTokens, outputTokens
+        case name, cost, savingsUSD, calls, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -241,6 +275,8 @@ struct DailyModelBreakdown: Codable, Sendable {
         calls = try c.decode(Int.self, forKey: .calls)
         inputTokens = try c.decode(Int.self, forKey: .inputTokens)
         outputTokens = try c.decode(Int.self, forKey: .outputTokens)
+        cacheReadTokens = try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0
+        cacheWriteTokens = try c.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0
     }
 }
 
@@ -375,6 +411,9 @@ struct CurrentBlock: Codable, Sendable {
     /// absent or empty -> the Models section's unpriced line hides.
     var unpricedModels: [UnpricedModelEntry] = []
     var identities: [IdentitySplitRow] = []
+    var cacheReadTokens: Int = 0
+    var cacheWriteTokens: Int = 0
+    var totalTokens: Int { inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens }
 }
 
 struct IdentitySplitRow: Codable, Sendable, Equatable {
@@ -409,7 +448,7 @@ extension CurrentBlock {
              cacheHitPercent, codexCredits, topActivities, topModels, localModelSavings, providers, providerDetails, topProjects,
              modelEfficiency, topSessions, retryTax, routingWaste,
              tools, skills, subagents, mcpServers,
-             workflow, topReworkedFiles, pullRequests, unpricedModels, identities
+             workflow, topReworkedFiles, pullRequests, unpricedModels, identities, cacheReadTokens, cacheWriteTokens
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -442,6 +481,8 @@ extension CurrentBlock {
         pullRequests = try c.decodeIfPresent(PullRequestsBlock.self, forKey: .pullRequests)
         unpricedModels = try c.decodeIfPresent([UnpricedModelEntry].self, forKey: .unpricedModels) ?? []
         identities = try c.decodeIfPresent([IdentitySplitRow].self, forKey: .identities) ?? []
+        cacheReadTokens = try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0
+        cacheWriteTokens = try c.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0
     }
 }
 
@@ -735,6 +776,8 @@ struct TopSessionEntry: Codable, Sendable {
     let savingsUSD: Double
     let calls: Int
     let date: String
+    var device: MenubarDeviceRef? = nil
+    var account: MenubarAccountRef? = nil
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -743,10 +786,12 @@ struct TopSessionEntry: Codable, Sendable {
         savingsUSD = try c.decodeIfPresent(Double.self, forKey: .savingsUSD) ?? 0
         calls = try c.decode(Int.self, forKey: .calls)
         date = try c.decode(String.self, forKey: .date)
+        device = try c.decodeIfPresent(MenubarDeviceRef.self, forKey: .device)
+        account = try c.decodeIfPresent(MenubarAccountRef.self, forKey: .account)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case project, cost, savingsUSD, calls, date
+        case project, cost, savingsUSD, calls, date, device, account
     }
 }
 

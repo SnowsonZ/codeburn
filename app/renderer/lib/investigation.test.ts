@@ -84,6 +84,44 @@ describe('filters normalization', () => {
 })
 
 describe('contribution math', () => {
+  it('retains a selected segment carrying only cache-read tokens', () => {
+    const subject = row({ sessionId: 'cache-only', contributions: { segments: [segment({ day: '2026-09-10', cacheReadTokens: 500, cacheWriteTokens: 0 })] } })
+    const selected = applyInvestigation([subject], dayFilters('2026-09-10'), true)
+    expect(selected.included).toHaveLength(1)
+    expect(selected.included[0]).toMatchObject({ tokens: 500, inputOutputTokens: 0, cacheReadTokens: 500, cacheWriteTokens: 0, tokensComplete: true })
+  })
+
+  it('uses only evidenced cache tokens from selected contribution slices', () => {
+    const subject = row({ sessionId: 's', cost: 2, calls: 2, inputTokens: 1000, outputTokens: 100, cacheReadTokens: 9000, cacheWriteTokens: 900,
+      contributions: { segments: [
+        segment({ day: '2026-09-10', cost: 1, calls: 1, inputTokens: 50, outputTokens: 10, cacheReadTokens: 100, cacheWriteTokens: 5,
+          models: { a: 1 }, modelUsage: { a: { calls: 1, inputTokens: 50, outputTokens: 10, cacheReadTokens: 100, cacheWriteTokens: 5 } } }),
+        segment({ day: '2026-09-11', cost: 1, calls: 1, inputTokens: 950, outputTokens: 90, models: { b: 1 }, modelUsage: { b: { calls: 1, inputTokens: 950, outputTokens: 90 } } }),
+      ] } })
+    const complete = applyInvestigation([subject], dayFilters('2026-09-10'), true).included[0]!
+    expect(complete).toMatchObject({ tokens: 165, inputOutputTokens: 60, cacheReadTokens: 100, cacheWriteTokens: 5, tokensComplete: true })
+    const missing = applyInvestigation([subject], dayFilters('2026-09-11'), true).included[0]!
+    expect(missing).toMatchObject({ tokens: 1040, inputOutputTokens: 1040, tokensComplete: false })
+    const model = applyInvestigation([subject], withFilterValue(dayFilters('2026-09-10'), 'models', 'a'), true).included[0]!
+    expect(model).toMatchObject({ tokens: 165, tokensComplete: true })
+  })
+
+  it('retains known cache components when other segments or models lack them', () => {
+    const subject = row({ sessionId: 'partial', cacheReadTokens: 500, cacheWriteTokens: undefined as unknown as number, inputTokens: 10, outputTokens: 5,
+      contributions: { segments: [
+        segment({ day: '2026-09-10', inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, cacheWriteTokens: undefined,
+          models: { a: 1, b: 1 }, modelUsage: {
+            a: { calls: 1, inputTokens: 3, outputTokens: 2, cacheReadTokens: 40, cacheWriteTokens: 7 },
+            b: { calls: 1, inputTokens: 7, outputTokens: 3, cacheWriteTokens: 8 },
+          } }),
+        segment({ day: '2026-09-10', cacheReadTokens: undefined, cacheWriteTokens: 20, modelUsage: {} }),
+      ] } })
+    expect(applyInvestigation([subject], EMPTY_FILTERS, true).included[0]).toMatchObject({ tokens: 515, cacheReadTokens: 500, cacheWriteTokens: 0, tokensComplete: false })
+    expect(applyInvestigation([subject], dayFilters('2026-09-10'), true).included[0]).toMatchObject({ tokens: 135, cacheReadTokens: 100, cacheWriteTokens: 20, tokensComplete: false })
+    const selection = withFilterValue(withFilterValue(dayFilters('2026-09-10'), 'models', 'a'), 'models', 'b')
+    expect(applyInvestigation([subject], selection, true).included[0]).toMatchObject({ tokens: 70, cacheReadTokens: 40, cacheWriteTokens: 15, tokensComplete: false })
+  })
+
   it('the 100/20 category fixture: selection sums 20, full cost labeled 100', () => {
     // Session cost 1.00 with 0.20 coding and 0.80 debugging. The coding
     // selection must show 0.20 — never the whole 1.00 — and the full cost
@@ -205,6 +243,13 @@ describe('contribution math', () => {
     expect(claudeSelection.included[0]!.row.provider).toBe('codex')
   })
 
+  it('scopes a selected session to its device while legacy selections still match both', () => {
+    const a = row({ sessionId: 'same', provider: 'claude', cost: 1, device: { id: 'a', name: 'A' } })
+    const b = row({ sessionId: 'same', provider: 'claude', cost: 2, device: { id: 'b', name: 'B' } })
+    expect(applyInvestigation([a, b], sessionFilters({ provider: 'claude', sessionId: 'same', deviceId: 'b' })).cost).toBe(2)
+    expect(applyInvestigation([a, b], sessionFilters({ provider: 'claude', sessionId: 'same' })).cost).toBe(3)
+  })
+
   it('a session chip for a folded subagent selects its parent row', () => {
     const parent = row({ sessionId: 'parent', provider: 'claude', cost: 3, subagents: [row({ sessionId: 'agent-x', provider: 'claude', cost: 1 })] })
     const other = row({ sessionId: 'other', provider: 'claude', cost: 5 })
@@ -308,4 +353,21 @@ describe('contribution math', () => {
     expect(filterChipKey('days', '2026-09-10')).toBe('2026-09-10')
     expect(filterChipKey('prs', 'https://github.com/o/r/pull/7')).toBe('https://github.com/o/r/pull/7')
   })
+})
+
+it('attributes the selected day, model and PR fraction to the same speed and premium', () => {
+  const fast = { calls: 2, tokens: 400, costUSD: 8, premiumUSD: 4 }
+  const standard = { calls: 1, tokens: 90, costUSD: 3 }
+  const sample = row({ sessionId: 'mixed', speedBreakdown: { fast, standard },
+    contributions: { segments: ['2026-09-10', '2026-09-11'].map(day => segment({
+      day, calls: 3, cost: 11, prs: [PR_X, PR_Y], models: { A: 8, B: 3 },
+      modelUsage: {
+        A: { calls: 2, inputTokens: 300, outputTokens: 20, cacheReadTokens: 80, cacheWriteTokens: 0, speedBreakdown: { fast } },
+        B: { calls: 1, inputTokens: 80, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, speedBreakdown: { standard } },
+      },
+    })) },
+  })
+  const result = applyInvestigation([sample], { ...EMPTY_FILTERS, models: ['A'], days: ['2026-09-11'], prs: [PR_X] }, true)
+  expect(result.included[0]).toMatchObject({ cost: 4, calls: 1, tokens: 200 })
+  expect(result.included[0]?.speedBreakdown).toEqual({ fast: { calls: 1, tokens: 200, costUSD: 4, premiumUSD: 2 } })
 })

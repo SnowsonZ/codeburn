@@ -294,6 +294,17 @@ describe('hermes session ledger unit', () => {
     expect(observation.costBasis).toBe('included')
   })
 
+  it('keeps an ambiguous legacy estimated flag when recovering a missing ledger', async () => {
+    const call = {
+      provider: 'hermes', model: 'gpt-5.5', costUSD: 1, isEstimated: true,
+      usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, cachedInputTokens: 0, reasoningTokens: 0, webSearchRequests: 0, cacheCreationOneHourTokens: 0 },
+      speed: 'standard', timestamp: '2026-08-21T10:00:00.000Z', tools: [], bashCommands: [], skills: [], subagentTypes: [], deduplicationKey: 'hermes:default:legacy',
+    } as CachedCall
+    const section: ProviderSection = { envFingerprint: 'test', files: { '/tmp/state.db#hermes-session=legacy': { fingerprint: { dev: 1, ino: 1, mtimeMs: 1, sizeBytes: 1 }, mcpInventory: [], turns: [{ timestamp: call.timestamp, sessionId: 'legacy', userMessage: '', calls: [call] }] } } }
+    await seedHermesCursorsFromProviderSection(section)
+    expect(loadHermesSessionLedger().cursors.default!.legacy!.observations[0]!.costBasis).toBe('estimated')
+  })
+
   it('publication failure is a typed retryable error', async () => {
     await mkdir(hermesSessionLedgerPath())
     let caught: unknown

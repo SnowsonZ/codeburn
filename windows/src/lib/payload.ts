@@ -12,6 +12,8 @@ export type MenubarPayload = {
     oneShotRate: number | null
     inputTokens: number
     outputTokens: number
+    cacheReadTokens: number
+    cacheWriteTokens: number
     cacheHitPercent: number
     topActivities: Activity[]
     topModels: Model[]
@@ -91,6 +93,8 @@ export type CombinedUsage = {
     sessions: number
     inputTokens: number
     outputTokens: number
+    cacheReadTokens: number
+    cacheCreateTokens: number
     deviceCount: number
     reachableCount: number
   }
@@ -186,6 +190,8 @@ export type DailyModel = {
   calls: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
 }
 
 export type DailyEntry = {

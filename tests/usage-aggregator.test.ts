@@ -109,8 +109,8 @@ describe('addProviderSlice', () => {
 describe('mergeDayModelsByDisplayName', () => {
   it('collapses two raw MiniMax routes into one display-name row and keeps both raw ids (#1239)', () => {
     const merged = mergeDayModelsByDisplayName({
-      'minimax/MiniMax-M3': modelStats({ calls: 355, cost: 6.99, inputTokens: 500, outputTokens: 100 }),
-      'MiniMaxAI/MiniMax-M3': modelStats({ calls: 60, cost: 0.37, inputTokens: 200, outputTokens: 50 }),
+      'minimax/MiniMax-M3': modelStats({ calls: 355, cost: 6.99, inputTokens: 500, outputTokens: 100, cacheReadTokens: 300, cacheWriteTokens: 40 }),
+      'MiniMaxAI/MiniMax-M3': modelStats({ calls: 60, cost: 0.37, inputTokens: 200, outputTokens: 50, cacheReadTokens: 20, cacheWriteTokens: 10 }),
     })
 
     expect(merged).toHaveLength(1)
@@ -120,6 +120,8 @@ describe('mergeDayModelsByDisplayName', () => {
     expect(merged[0]!.cost).toBeCloseTo(7.36, 6)
     expect(merged[0]!.inputTokens).toBe(700)
     expect(merged[0]!.outputTokens).toBe(150)
+    expect(merged[0]!.cacheReadTokens).toBe(320)
+    expect(merged[0]!.cacheWriteTokens).toBe(50)
   })
 
   it('keeps distinct models on separate rows with a single-entry rawModels', () => {

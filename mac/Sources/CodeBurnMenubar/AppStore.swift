@@ -37,19 +37,25 @@ struct PayloadCacheKey: Hashable {
     let day: String?
     let days: Set<String>
     let claudeConfigSourceId: String?
+    let deviceId: String?
+    let accountId: String?
 
     init(scope: MenubarScope = .local,
          period: Period,
          provider: ProviderFilter,
          day: String? = nil,
          days: Set<String> = [],
-         claudeConfigSourceId: String? = nil) {
+         claudeConfigSourceId: String? = nil,
+         deviceId: String? = nil,
+         accountId: String? = nil) {
         self.scope = scope
         self.period = period
         self.provider = provider
         self.day = days.count <= 1 ? (day ?? days.first) : nil
         self.days = days.count > 1 ? days : []
         self.claudeConfigSourceId = claudeConfigSourceId
+        self.deviceId = deviceId
+        self.accountId = accountId
     }
 
     var label: String {
@@ -72,6 +78,8 @@ final class AppStore {
     var selectedPeriod: Period = .today
     var selectedScope: MenubarScope = MenubarScope.savedMenubarScope()
     var selectedClaudeConfigSourceId: String?
+    var selectedDeviceId: String?
+    var selectedAccountId: String?
     var selectedDays: Set<String> = []
     /// True while the status-item popover is on screen. The popover's hosting
     /// view is created once and lives forever, so repeat-forever animations
@@ -136,11 +144,11 @@ final class AppStore {
     /// tracking tokens, otherwise USD cost. 0 means the alert is off.
     var activeDailyBudget: Double { isTokenMetric ? dailyTokenBudget : dailyBudget }
 
-    /// Today's total in the active metric (USD cost, or input+output tokens),
+    /// Today's total in the active metric (USD cost, or total tokens),
     /// or nil when today's payload has not loaded yet.
     var todayMetricTotal: Double? {
         guard let current = todayPayload?.current else { return nil }
-        return isTokenMetric ? Double(current.inputTokens + current.outputTokens) : current.cost
+        return isTokenMetric ? Double(current.totalTokens) : current.cost
     }
 
     /// True when today's usage has reached or passed the active daily budget.
@@ -329,9 +337,9 @@ final class AppStore {
     }
 
     private var menubarStatusKey: PayloadCacheKey {
-        // Scope the menu-bar figure to the selected Claude config so the icon
+        // Scope the menu-bar figure to the selected Claude config/device/account so the icon
         // matches the popover instead of always showing the merged All total.
-        PayloadCacheKey(scope: .local, period: menubarPeriod, provider: .all, day: nil, claudeConfigSourceId: selectedClaudeConfigSourceId)
+        PayloadCacheKey(scope: .local, period: menubarPeriod, provider: .all, day: nil, claudeConfigSourceId: selectedClaudeConfigSourceId, deviceId: selectedDeviceId, accountId: selectedAccountId)
     }
 
     private var currentKey: PayloadCacheKey {
@@ -341,7 +349,9 @@ final class AppStore {
             provider: selectedProvider,
             day: selectedDay,
             days: selectedDays,
-            claudeConfigSourceId: selectedClaudeConfigSourceId
+            claudeConfigSourceId: selectedClaudeConfigSourceId,
+            deviceId: selectedDeviceId,
+            accountId: selectedAccountId
         )
     }
 
@@ -352,7 +362,9 @@ final class AppStore {
             provider: selectedProvider,
             day: selectedDay,
             days: selectedDays,
-            claudeConfigSourceId: selectedClaudeConfigSourceId
+            claudeConfigSourceId: selectedClaudeConfigSourceId,
+            deviceId: selectedDeviceId,
+            accountId: selectedAccountId
         )
     }
 
@@ -363,7 +375,9 @@ final class AppStore {
             provider: .all,
             day: selectedDay,
             days: selectedDays,
-            claudeConfigSourceId: selectedClaudeConfigSourceId
+            claudeConfigSourceId: selectedClaudeConfigSourceId,
+            deviceId: selectedDeviceId,
+            accountId: selectedAccountId
         )
     }
 
@@ -486,6 +500,28 @@ final class AppStore {
 
     var shouldShowClaudeConfigSelector: Bool {
         claudeConfigOptions.count > 1
+    }
+
+    var availableDevices: [MenubarDeviceRef] {
+        payload.availableDevices
+            ?? periodAllPayload?.availableDevices
+            ?? todayPayload?.availableDevices
+            ?? []
+    }
+
+    var availableAccounts: [MenubarAccountRef] {
+        payload.availableAccounts
+            ?? periodAllPayload?.availableAccounts
+            ?? todayPayload?.availableAccounts
+            ?? []
+    }
+
+    var shouldShowDeviceSelector: Bool {
+        availableDevices.count > 1
+    }
+
+    var shouldShowAccountSelector: Bool {
+        availableAccounts.count > 1
     }
 
     var isDayMode: Bool {
@@ -758,14 +794,26 @@ final class AppStore {
         startInteractiveSelectionRefresh()
     }
 
+    func switchTo(deviceId: String?) {
+        guard selectedDeviceId != deviceId else { return }
+        selectedDeviceId = deviceId
+        startInteractiveSelectionRefresh()
+    }
+
+    func switchTo(accountId: String?) {
+        guard selectedAccountId != accountId else { return }
+        selectedAccountId = accountId
+        startInteractiveSelectionRefresh()
+    }
+
     func switchTo(scope: MenubarScope) {
-        let shouldResetProvider = scope == .combined && selectedProvider != .all
+        let shouldResetProvider = scope == .combined && selectedDeviceId == nil && selectedAccountId == nil && selectedProvider != .all
         guard selectedScope != scope || shouldResetProvider else { return }
         selectedScope = scope
         if shouldResetProvider {
             selectedProvider = .all
         }
-        if scope == .combined {
+        if scope == .combined && selectedDeviceId == nil && selectedAccountId == nil {
             selectedClaudeConfigSourceId = nil
         }
         startInteractiveSelectionRefresh()
@@ -782,9 +830,11 @@ final class AppStore {
         let day = selectedDay
         let days = selectedDays
         let claudeConfigSourceId = selectedClaudeConfigSourceId
-        let key = PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
-        let localKey = PayloadCacheKey(scope: .local, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
-        let allKey = PayloadCacheKey(scope: .local, period: period, provider: .all, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId)
+        let deviceId = selectedDeviceId
+        let accountId = selectedAccountId
+        let key = PayloadCacheKey(scope: scope, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId, deviceId: deviceId, accountId: accountId)
+        let localKey = PayloadCacheKey(scope: .local, period: period, provider: provider, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId, deviceId: deviceId, accountId: accountId)
+        let allKey = PayloadCacheKey(scope: .local, period: period, provider: .all, day: day, days: days, claudeConfigSourceId: claudeConfigSourceId, deviceId: deviceId, accountId: accountId)
         switchTask = Task { [weak self] in
             guard let self else { return }
             // The all-provider slice is the evidence that lets a scoped false
@@ -1070,6 +1120,8 @@ final class AppStore {
             includeOptimize: includeOptimize,
             scope: key.scope,
             claudeConfigSourceId: key.claudeConfigSourceId,
+            selectedDevice: key.deviceId,
+            selectedAccount: key.accountId,
             qualityOfService: qualityOfService
         )
         // The all-provider slice is the evidence providerPayloadContradictsAll
@@ -1089,6 +1141,8 @@ final class AppStore {
             includeOptimize: includeOptimize,
             scope: key.scope,
             claudeConfigSourceId: key.claudeConfigSourceId,
+            selectedDevice: key.deviceId,
+            selectedAccount: key.accountId,
             bypassResident: true,
             qualityOfService: qualityOfService
         )
@@ -2368,7 +2422,7 @@ final class AppStore {
         return MenubarRowSnapshot(
             quota: MenubarQuotaRowSelection.primary(from: menubarQuotaCandidates),
             todayCost: today?.cost,
-            todayTotalTokens: today.map { $0.inputTokens + $0.outputTokens },
+            todayTotalTokens: today.map { $0.totalTokens },
             activeSessionCount: menubarPayload?.liveSessions?.sessions.count,
             currencySymbol: CurrencyState.shared.symbol,
             currencyRate: CurrencyState.shared.rate

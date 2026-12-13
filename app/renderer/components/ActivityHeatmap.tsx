@@ -42,14 +42,6 @@ function dateFromKey(key: string): Date {
   return new Date(year, month - 1, day)
 }
 
-function formatDate(key: string): string {
-  return dateFromKey(key).toLocaleString(localeTag(), {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  })
-}
-
 function intensityLevel(cost: number, maxCost: number): number {
   if (cost <= 0 || maxCost <= 0) return 0
   const ratio = Math.min(1, cost / maxCost)
@@ -97,6 +89,9 @@ function buildHeatmapDays(daily: DailyHistoryEntry[], now: Date, weeks: number):
 
 export function ActivityHeatmap({ daily, bare = false }: { daily: DailyHistoryEntry[]; bare?: boolean }) {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const locale = localeTag()
+  const dates = useMemo(() => new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', year: 'numeric' }), [locale])
+  const formatDate = (key: string) => dates.format(dateFromKey(key))
   const [weeks, setWeeks] = useState(MAX_WEEKS)
   const days = useMemo(() => buildHeatmapDays(daily, new Date(), weeks), [daily, weeks])
   const monthMarkers = useMemo(() => {
@@ -108,7 +103,7 @@ export function ActivityHeatmap({ daily, bare = false }: { daily: DailyHistoryEn
       const key = `${date.getFullYear()}-${date.getMonth()}`
       if (seen.has(key)) continue
       seen.add(key)
-      markers.push({ key, label: date.toLocaleString(localeTag(), { month: 'short' }), week: Math.floor(index / 7) })
+      markers.push({ key, label: date.toLocaleString(locale, { month: 'short' }), week: Math.floor(index / 7) })
     }
     // Two labels closer than MIN_LABEL_COLUMNS would collide. Real month starts
     // are always four or five weeks apart, so this only ever drops the leading
@@ -117,7 +112,7 @@ export function ActivityHeatmap({ daily, bare = false }: { daily: DailyHistoryEn
       const next = markers[index + 1]
       return !next || next.week - marker.week >= MIN_LABEL_COLUMNS
     })
-  }, [days])
+  }, [days, locale])
   const activeDays = useMemo(
     () => buildHeatmapDays(daily, new Date(), MAX_WEEKS).filter(day => !day.isFuture && day.cost > 0).length,
     [daily],

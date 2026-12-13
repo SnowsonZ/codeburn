@@ -16,6 +16,10 @@ import {
 import { callCommands, createHead, ghPrCommands, isCommit, namedPrNumber, pushes, readPrNumbers, readsCode, rounds } from './pr-signals.js'
 import { sessionCacheHitPercent } from './sessions-report.js'
 import { estimateTokensFromChars } from './token-estimate.js'
+import type { CodeburnConfig } from './config.js'
+import type { HubAuthStore } from './hub/auth-store.js'
+import { fetchRemoteSessionWhy } from './hub/client.js'
+import { MirrorStore } from './hub/mirror-store.js'
 import type { CostBasis, JournalEntry, ParsedApiCall } from './types.js'
 
 // One Claude Code session, read on demand: where its money went, prompt by
@@ -1049,7 +1053,7 @@ export function renderSessionWhyText(why: SessionWhy): string {
   out.push(`${usd(why.cost)} this session${why.helperCount ? `  +${usd(why.helperCost)} in ${plural(why.helperCount, 'helper')}` : ''}  ·  ${plural(why.turns.length, 'prompt')} · ${plural(why.calls, 'call')} · ${formatWhyDuration(Date.parse(why.endedAt) - Date.parse(why.startedAt))}`)
   out.push(verdictText(why))
   out.push('')
-  out.push(why.findings.length ? 'Worth a look, ranked by cost' : 'Nothing flagged.')
+  out.push(why.findings.length ? 'Worth a look, ranked by cost' : why.detailsOmitted ? 'Detailed findings are unavailable.' : 'Nothing flagged.')
   for (const f of why.findings) {
     const { title, lines } = findingText(f, why)
     const figure = f.usd === null ? ('timeMs' in f ? formatWhyDuration(f.timeMs) : '') : `${'estimate' in f ? '≈' : ''}${usd(f.usd)}`
@@ -1094,14 +1098,99 @@ export function fitWhyJson(why: SessionWhy, budget = WHY_JSON_BUDGET_BYTES): Ses
   return why
 }
 
-export async function runSessionWhy(id: string, format: string): Promise<number> {
-  const { findClaudeSession } = await import('./context-tree.js')
-  const ref = await findClaudeSession(id)
-  if (!ref) {
+export type SessionWhyUnavailable = {
+  available: false
+  reason: 'device_offline' | 'no_hub' | 'error'
+  deviceId: string
+  deviceName?: string
+  sessionId: string
+  message?: string
+}
+
+export type ResolveSessionWhyOpts = {
+  deviceId?: string
+  mirrorStore?: MirrorStore
+  config?: CodeburnConfig
+  authStore?: HubAuthStore
+  timeoutMs?: number
+}
+
+export async function resolveSessionWhy(
+  id: string,
+  opts: ResolveSessionWhyOpts = {},
+): Promise<{ available: true; why: SessionWhy } | SessionWhyUnavailable | null> {
+  let explicitDeviceId = opts.deviceId?.trim() || undefined
+  let rawId = id
+  if (id.includes('\u0000')) {
+    const parts = id.split('\u0000')
+    if (parts.length >= 3) {
+      explicitDeviceId = explicitDeviceId ?? parts[0]
+      rawId = parts.slice(2).join('\u0000')
+    }
+  }
+
+  if (!explicitDeviceId || explicitDeviceId === 'local') {
+    const { findClaudeSession } = await import('./context-tree.js')
+    const ref = await findClaudeSession(rawId)
+    if (ref) {
+      return { available: true, why: await buildSessionWhy(ref.filePath) }
+    }
+  }
+
+  let remoteDeviceId = explicitDeviceId && explicitDeviceId !== 'local' ? explicitDeviceId : undefined
+  let remoteDeviceName: string | undefined
+  const store = opts.mirrorStore ?? new MirrorStore()
+  if (!remoteDeviceId) {
+    const mirrored = await store.readSessions()
+    const match = mirrored.find(s => s.sessionId === rawId || s.sessionId.startsWith(rawId))
+    if (match?.device?.id) {
+      remoteDeviceId = match.device.id
+      remoteDeviceName = match.device.name
+    }
+  } else {
+    const meta = await store.readDevicesMeta()
+    remoteDeviceName = meta.devices[remoteDeviceId]?.name
+  }
+
+  if (!remoteDeviceId) return null
+
+  const remote = await fetchRemoteSessionWhy(remoteDeviceId, rawId, {
+    config: opts.config,
+    authStore: opts.authStore,
+    timeoutMs: opts.timeoutMs,
+  })
+  if (remote.available) {
+    return { available: true, why: remote.payload as SessionWhy }
+  }
+  return {
+    available: false,
+    reason: remote.reason,
+    deviceId: remoteDeviceId,
+    deviceName: (remote.deviceName && remote.deviceName !== remoteDeviceId ? remote.deviceName : undefined) ?? remoteDeviceName ?? remoteDeviceId,
+    sessionId: rawId,
+    ...(remote.message ? { message: remote.message } : {}),
+  }
+}
+
+export async function runSessionWhy(
+  id: string,
+  format: string,
+  opts: ResolveSessionWhyOpts = {},
+): Promise<number> {
+  const resolved = await resolveSessionWhy(id, opts)
+  if (!resolved) {
     process.stderr.write(`codeburn: no Claude Code session matches "${id}". --why reads Claude Code sessions only.\n`)
     return 1
   }
-  const why = await buildSessionWhy(ref.filePath)
-  process.stdout.write((format === 'json' ? JSON.stringify(fitWhyJson(why)) : renderSessionWhyText(why)) + '\n')
+  if (!resolved.available) {
+    if (format === 'json') {
+      process.stdout.write(JSON.stringify(resolved) + '\n')
+      return 0
+    }
+    const devLabel = resolved.deviceName ?? resolved.deviceId
+    process.stderr.write(`codeburn: session "${resolved.sessionId}" belongs to ${devLabel}, which is currently offline (${resolved.reason}).\n`)
+    return 1
+  }
+  process.stdout.write((format === 'json' ? JSON.stringify(fitWhyJson(resolved.why)) : renderSessionWhyText(resolved.why)) + '\n')
   return 0
 }

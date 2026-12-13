@@ -11,7 +11,7 @@
  *   it even when the parent recorded nothing itself.
  * - Fail closed: a parent id that matches no session in range leaves the child
  *   ungrouped for that view; a cycle or self-reference is broken and every
- *   participant is marked `unknown`; a duplicate (provider, id) pair is
+ *   participant is marked `unknown`; a duplicate (device, provider, id) is
  *   ambiguous and never folds either way.
  * - No inference from time adjacency, shared projects, or directory layout.
  * - Deterministic: the same input set yields byte-identical output regardless
@@ -25,17 +25,18 @@ import type { SessionLineage } from './types.js'
 
 export type WorkUnitRole = 'root' | 'child' | 'unknown'
 
-/// Minimal session shape the resolver needs. `provider` scopes the lineage
-/// linkage so a cross-provider session-id collision can never fold (MAIN-02).
+/// Device and provider scope lineage linkage; missing device denotes the
+/// untagged local dataset and never matches a tagged device.
 export type WorkUnitSession = {
   sessionId: string
   provider: string
+  device?: { id: string }
   lineage?: SessionLineage
 }
 
 export type WorkUnit = {
-  /// deriveTraceId(rootSessionId): the exact trace-id derivation sync uses, so
-  /// a work unit's identity matches the root trace identity already on the wire.
+  /// Untagged data uses sync's deriveTraceId(rootSessionId); tagged data uses
+  /// the device-scoped key so identical ids on different devices stay distinct.
   workUnitId: string
   rootSessionId: string
   /// Sorted member children (transitive descendants fold under the top root).
@@ -48,8 +49,8 @@ export type WorkUnit = {
 export type WorkUnitResolution = {
   /// Every input session belongs to exactly one unit. Sorted by workUnitId.
   units: WorkUnit[]
-  /// workUnitSessionKey(provider, sessionId) -> workUnitId, for presentation.
-  /// Ambiguous duplicate (provider, id) records are deliberately absent.
+  /// workUnitSessionKey(provider, sessionId, deviceId) -> workUnitId.
+  /// Ambiguous duplicate records are deliberately absent.
   bySession: Map<string, string>
 }
 
@@ -57,9 +58,11 @@ export type WorkUnitResolution = {
 // never collide (mirrors the by-PR linkage keying in sessions-report.ts).
 const KEY_SEP = String.fromCharCode(0)
 
-export function workUnitSessionKey(provider: string, sessionId: string): string {
-  return `${provider}${KEY_SEP}${sessionId}`
+export function workUnitSessionKey(provider: string, sessionId: string, deviceId?: string): string {
+  return `${provider}${KEY_SEP}${sessionId}${deviceId ? `${KEY_SEP}${deviceId}` : ''}`
 }
+
+const keyOf = (session: WorkUnitSession): string => workUnitSessionKey(session.provider, session.sessionId, session.device?.id)
 
 /// A session is a child edge only when the provider durably recorded both the
 /// child role and the parent id. Any other shape (root, missing parent id, a
@@ -75,13 +78,13 @@ export function resolveWorkUnits(sessions: WorkUnitSession[]): WorkUnitResolutio
   // Canonical processing order: provider+id, then lineage content as a
   // tie-break so duplicate-id records order identically under any input order.
   const sorted = [...sessions].sort((a, b) =>
-    workUnitSessionKey(a.provider, a.sessionId).localeCompare(workUnitSessionKey(b.provider, b.sessionId))
+    keyOf(a).localeCompare(keyOf(b))
     || JSON.stringify(a.lineage ?? null).localeCompare(JSON.stringify(b.lineage ?? null)))
 
   const byKey = new Map<string, WorkUnitSession>()
   const ambiguous = new Set<string>()
   for (const session of sorted) {
-    const key = workUnitSessionKey(session.provider, session.sessionId)
+    const key = keyOf(session)
     if (byKey.has(key)) ambiguous.add(key)
     else byKey.set(key, session)
   }
@@ -93,16 +96,16 @@ export function resolveWorkUnits(sessions: WorkUnitSession[]): WorkUnitResolutio
     const visited = new Set<string>()
     let current = start
     while (isRecordedChild(current)) {
-      const currentKey = workUnitSessionKey(current.provider, current.sessionId)
+      const currentKey = keyOf(current)
       if (visited.has(currentKey)) return null
       visited.add(currentKey)
-      const parentKey = workUnitSessionKey(current.provider, current.lineage!.parentSessionId!)
+      const parentKey = workUnitSessionKey(current.provider, current.lineage!.parentSessionId!, current.device?.id)
       if (ambiguous.has(parentKey)) return null
       const parent = byKey.get(parentKey)
       if (!parent) return null
       current = parent
     }
-    return workUnitSessionKey(current.provider, current.sessionId)
+    return keyOf(current)
   }
 
   // Children fold under their resolved root, keyed by the root's session key.
@@ -111,7 +114,7 @@ export function resolveWorkUnits(sessions: WorkUnitSession[]): WorkUnitResolutio
   const childrenByRootKey = new Map<string, WorkUnitSession[]>()
   const foldedRecords = new Set<WorkUnitSession>()
   for (const session of sorted) {
-    const key = workUnitSessionKey(session.provider, session.sessionId)
+    const key = keyOf(session)
     if (ambiguous.has(key) || !isRecordedChild(session)) continue
     const rootKey = resolveRoot(session)
     if (!rootKey || rootKey === key) continue
@@ -125,7 +128,7 @@ export function resolveWorkUnits(sessions: WorkUnitSession[]): WorkUnitResolutio
   const bySession = new Map<string, string>()
   for (const session of sorted) {
     if (foldedRecords.has(session)) continue // emitted with its root's unit
-    const key = workUnitSessionKey(session.provider, session.sessionId)
+    const key = keyOf(session)
     const children = (childrenByRootKey.get(key) ?? [])
       .map(child => child.sessionId)
       .sort()
@@ -136,7 +139,7 @@ export function resolveWorkUnits(sessions: WorkUnitSession[]): WorkUnitResolutio
     const roles: Record<string, WorkUnitRole> = { [session.sessionId]: role }
     for (const childId of children) roles[childId] = 'child'
     const unit: WorkUnit = {
-      workUnitId: deriveTraceId(session.sessionId),
+      workUnitId: deriveTraceId(session.device?.id ? key : session.sessionId),
       rootSessionId: session.sessionId,
       childSessionIds: children,
       roles,
@@ -147,7 +150,7 @@ export function resolveWorkUnits(sessions: WorkUnitSession[]): WorkUnitResolutio
     if (!ambiguous.has(key)) {
       bySession.set(key, unit.workUnitId)
       for (const child of childrenByRootKey.get(key) ?? []) {
-        bySession.set(workUnitSessionKey(child.provider, child.sessionId), unit.workUnitId)
+        bySession.set(keyOf(child), unit.workUnitId)
       }
     }
   }

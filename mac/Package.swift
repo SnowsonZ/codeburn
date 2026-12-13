@@ -44,12 +44,19 @@ let package = Package(
                 .linkedLibrary("sqlite3")
             ]
         ),
+        .target(
+            name: "LocaleTestBootstrap",
+            path: "Tests/CodeBurnMenubarTests/LocaleTestBootstrap",
+            publicHeadersPath: "."
+        ),
         .testTarget(
             name: "CodeBurnMenubarTests",
-            dependencies: ["CodeBurnMenubar"],
+            dependencies: ["CodeBurnMenubar", "LocaleTestBootstrap"],
             path: "Tests/CodeBurnMenubarTests",
+            exclude: ["LocaleTestBootstrap"],
             linkerSettings: [
-                .linkedLibrary("sqlite3")
+                .linkedLibrary("sqlite3"),
+                .unsafeFlags(["-Xlinker", "-u", "-Xlinker", "_codeburn_locale_test_bootstrap"])
             ]
         )
     ]

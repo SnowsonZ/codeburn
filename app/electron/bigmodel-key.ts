@@ -7,10 +7,14 @@ import { fetchZcodeQuota } from './quota/zcode'
 export type BigModelKeyResult = 'saved' | 'removed' | 'invalid-key' | 'unavailable' | 'storage-error'
 
 const KEY_FILE = 'bigmodel-coding-plan.key'
+let keyDirectory: string | undefined
+
+/** A background Electron profile still reads the GUI profile's encrypted key. */
+export function setBigModelKeyDirectory(directory: string): void { keyDirectory = directory }
 
 export async function readBigModelApiKey(): Promise<string | null> {
   const { app, safeStorage } = await import('electron')
-  const encrypted = await readSecureFile(path.join(app.getPath('userData'), KEY_FILE), 4096)
+  const encrypted = await readSecureFile(path.join(keyDirectory ?? app.getPath('userData'), KEY_FILE), 4096)
   if (!encrypted) return null
   return (await safeStorage.decryptStringAsync(Buffer.from(encrypted, 'base64'))).result
 }

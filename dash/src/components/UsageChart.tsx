@@ -280,9 +280,10 @@ export function UsageChart({ daily, unit = 'cost' }: { daily: DailyEntry[]; unit
 }
 
 function LegacyUsageChart({ daily, unit = 'cost' }: { daily: DailyEntry[]; unit?: Unit }) {
+  const missingModelCache = unit === 'tokens' && daily.some(d => d.topModels.some(m => m.cacheReadTokens == null || m.cacheWriteTokens == null))
   const { rows, series, labels } = useMemo(() => {
-    const measure = (m: { cost: number; inputTokens: number; outputTokens: number }) =>
-      unit === 'tokens' ? m.inputTokens + m.outputTokens : m.cost
+    const measure = (m: { cost: number; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }) =>
+      unit === 'tokens' ? m.inputTokens + m.outputTokens + (m.cacheReadTokens ?? 0) + (m.cacheWriteTokens ?? 0) : m.cost
     const totals = new Map<string, number>()
     for (const d of daily) for (const m of d.topModels) totals.set(m.name, (totals.get(m.name) ?? 0) + measure(m))
     const top = [...totals.entries()].sort((a, b) => b[1] - a[1]).slice(0, TOP_N).map(([k]) => k)
@@ -303,7 +304,7 @@ function LegacyUsageChart({ daily, unit = 'cost' }: { daily: DailyEntry[]; unit?
     return { rows: rowData, series, labels }
   }, [daily, unit])
 
-  return <StackedBars rows={rows} series={series} labels={labels} unit={unit} />
+  return missingModelCache ? <div>Token breakdown unavailable for older model data.</div> : <StackedBars rows={rows} series={series} labels={labels} unit={unit} />
 }
 
 export function GranularUsageChart({
@@ -356,6 +357,7 @@ export function GranularUsageChart({
 
 // Spend (or tokens) per day, stacked by device (one color per device) for the All view.
 export function DeviceUsageChart({ devices, unit = 'cost' }: { devices: DeviceUsage[]; unit?: Unit }) {
+  const missingTokens = unit === 'tokens' && devices.some(d => d.payload?.history.daily.some(day => day.tokenDataComplete === false))
   const { rows, series, labels } = useMemo(() => {
     const named = devices.filter((d) => d.payload)
     const dailyOf = (d: DeviceUsage) => d.payload?.history?.daily ?? []
@@ -378,7 +380,7 @@ export function DeviceUsageChart({ devices, unit = 'cost' }: { devices: DeviceUs
       const row: Record<string, number | string> = { period: date }
       named.forEach((d) => {
         const e = dailyOf(d).find((x) => x.date === date)
-        row[keyOf(d)] = e ? (unit === 'tokens' ? e.inputTokens + e.outputTokens : e.cost) : 0
+        row[keyOf(d)] = e ? (unit === 'tokens' ? e.inputTokens + e.outputTokens + e.cacheReadTokens + e.cacheWriteTokens : e.cost) : 0
       })
       return row
     })
@@ -386,5 +388,5 @@ export function DeviceUsageChart({ devices, unit = 'cost' }: { devices: DeviceUs
     return { rows: rowData, series, labels }
   }, [devices, unit])
 
-  return <StackedBars rows={rows} series={series} labels={labels} unit={unit} />
+  return missingTokens ? <div>Token data unavailable.</div> : <StackedBars rows={rows} series={series} labels={labels} unit={unit} />
 }

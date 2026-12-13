@@ -7,7 +7,9 @@ import { spawnSync } from 'node:child_process'
 import { describe, expect, it, vi } from 'vitest'
 import { CACHE_SCHEMA_VERSION } from '../src/models.js'
 import { STATUS_SNAPSHOT_RENDER_VERSION } from '../src/status-snapshot-semantic.js'
+import { DAILY_CACHE_VERSION } from '../src/daily-cache.js'
 import { noonTz, utcDaysAgo } from './fixtures/clock.js'
+import { MirrorStore } from '../src/hub/mirror-store.js'
 
 // Derive the revision tags rather than hard-coding them: a snapshot revision
 // bump on one branch would otherwise leave another branch's assertion pinned
@@ -103,6 +105,144 @@ function assistantLine(sessionId: string, timestamp: string, messageId: string, 
 }
 
 describe('codeburn status --format menubar-json', () => {
+  it('projects a real local Claude session into the opt-in harness account and restores unknown on disable', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'codeburn-harness-cli-'))
+    try {
+      const projectDir = join(home, '.claude', 'projects', 'fixture'), configDir = join(home, '.config', 'codeburn')
+      await mkdir(projectDir, { recursive: true }); await mkdir(configDir, { recursive: true })
+      const now = new Date().toISOString()
+      await writeFile(join(projectDir, 'session.jsonl'), [userLine('s1', now), assistantLine('s1', now, 'm1')].join('\n'))
+      const configPath = join(configDir, 'config.json')
+      await writeFile(configPath, JSON.stringify({ harnessAccountFallback: true }))
+      const args = ['status', '--format', 'menubar-json', '--period', 'today', '--no-optimize', '--no-timeline']
+      const read = (extra: string[]) => {
+        const result = runCli([...args, ...extra], home)
+        expect(result.status, result.stderr).toBe(0)
+        return JSON.parse(result.stdout)
+      }
+      const all = read([]), named = read(['--account', 'harness:claude']), unknown = read(['--account', 'unattributed'])
+      expect(all.current.calls).toBe(1)
+      expect(named.current.calls).toBe(1)
+      expect(unknown.current.calls).toBe(0)
+      expect(all.availableAccounts.some((a: { id: string; label: string }) => a.id === 'harness:claude' && a.label === 'Claude（工具）')).toBe(true)
+      expect(named.current.cost).toBe(all.current.cost)
+      await writeFile(configPath, JSON.stringify({ harnessAccountFallback: false }))
+      expect(read(['--account', 'unattributed']).current.calls).toBe(1)
+      expect(read([]).availableAccounts?.some((a: { id: string }) => a.id === 'harness:claude') ?? false).toBe(false)
+    } finally { await rm(home, { recursive: true, force: true }) }
+  })
+  it('combines live local and mirrored daily-only harness usage without inventing an unknown provider', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'codeburn-harness-devices-'))
+    try {
+      const projectDir = join(home, '.claude', 'projects', 'fixture'), configDir = join(home, '.config', 'codeburn')
+      await mkdir(projectDir, { recursive: true }); await mkdir(configDir, { recursive: true })
+      const now = new Date().toISOString(), day = utcDaysAgo(1)
+      await writeFile(join(projectDir, 'session.jsonl'), [userLine('s1', now), assistantLine('s1', now, 'm1')].join('\n'))
+      await writeFile(join(configDir, 'config.json'), JSON.stringify({ harnessAccountFallback: true }))
+      const store = new MirrorStore(join(home, '.cache', 'codeburn', 'mirrors'))
+      const slice = { calls: 2, cost: 3, savingsUSD: 0, inputTokens: 30, outputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 0 }
+      const other = { calls: 1, cost: 1, savingsUSD: 0, inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 }
+      const combined = { calls: 3, cost: 4, savingsUSD: 0, inputTokens: 40, outputTokens: 12, cacheReadTokens: 5, cacheWriteTokens: 0 }
+      const entry = { date: day, ...combined, sessions: 2, editTurns: 0, oneShotTurns: 0, models: {}, categories: {}, providers: { claude: slice, opencode: other }, byAccount: { unattributed: { ...combined, providers: { claude: slice, opencode: other } } } }
+      await store.upsertDeviceMeta({ id: 'home', name: 'Home', registeredAt: now })
+      await store.upsertDailyEntries('home', [entry])
+      const args = ['status', '--format', 'menubar-json', '--period', 'week', '--provider', 'claude', '--no-optimize', '--no-timeline']
+      const read = (device: string, account?: string) => {
+        const result = runCli([...args, '--device', device, ...(account ? ['--account', account] : [])], home)
+        expect(result.status, result.stderr).toBe(0)
+        return JSON.parse(result.stdout)
+      }
+      const all = read('all'), named = read('all', 'harness:claude'), local = read('local', 'harness:claude'), remote = read('home', 'harness:claude'), unknown = read('all', 'unattributed')
+      expect([all.current.calls, named.current.calls, local.current.calls, remote.current.calls, unknown.current.calls]).toEqual([3, 3, 1, 2, 0])
+      expect(named.current.cost).toBeCloseTo(all.current.cost)
+      expect(named.current.inputTokens).toBe(all.current.inputTokens)
+      expect(named.availableAccounts.some((a: { id: string }) => a.id === 'harness:opencode')).toBe(true)
+      expect(unknown.availableAccounts.some((a: { id: string }) => a.id === 'harness:opencode')).toBe(true)
+      expect((await store.readDailyEntries('home'))[0]!.byAccount?.unattributed?.cost).toBe(4)
+    } finally { await rm(home, { recursive: true, force: true }) }
+  })
+  it('reports unassigned legacy history only for unattributed or unfiltered accounts', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'codeburn-legacy-account-'))
+    try {
+      const projectDir = join(home, '.claude', 'projects', 'myapp')
+      await mkdir(projectDir, { recursive: true })
+      const day = utcDaysAgo(30)
+      const transcript = join(projectDir, 'session.jsonl')
+      await writeFile(transcript, [userLine('s1', `${day}T12:00:00Z`), assistantLine('s1', `${day}T12:01:00Z`, 'm1')].join('\n'))
+      const args = ['status', '--format', 'menubar-json', '--day', day, '--no-optimize', '--no-timeline']
+      const first = runCli(args, home, { TZ: 'UTC' })
+      expect(first.status, first.stderr).toBe(0)
+      const cost = JSON.parse(first.stdout).current.cost
+      expect(cost).toBeGreaterThan(0)
+      const cacheDir = join(home, '.cache', 'codeburn')
+      const currentPath = join(cacheDir, `daily-cache.v${DAILY_CACHE_VERSION}.json`)
+      const cache = JSON.parse(await readFile(currentPath, 'utf8'))
+      cache.version = DAILY_CACHE_VERSION - 1
+      for (const entry of cache.days) delete entry.byAccount
+      await writeFile(join(cacheDir, `daily-cache.v${DAILY_CACHE_VERSION - 1}.json`), JSON.stringify(cache))
+      await rm(currentPath)
+      await rm(transcript)
+      const unfiltered = runCli(args, home, { TZ: 'UTC' })
+      const unattributed = runCli([...args, '--account', 'unattributed', '--provider', 'claude', '--project', 'myapp'], home, { TZ: 'UTC' })
+      const named = runCli([...args, '--account', 'work'], home, { TZ: 'UTC' })
+      for (const result of [unfiltered, unattributed, named]) expect(result.status, result.stderr).toBe(0)
+      expect(JSON.parse(unfiltered.stdout).current.cost).toBeCloseTo(cost)
+      expect(JSON.parse(unattributed.stdout).current.cost).toBeCloseTo(cost)
+      expect(JSON.parse(named.stdout).current.cost).toBe(0)
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('retains account provider and project slices after a local transcript expires', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'codeburn-account-retention-'))
+    try {
+      const projectDir = join(home, '.claude', 'projects', 'myapp')
+      await mkdir(projectDir, { recursive: true })
+      const day = utcDaysAgo(30)
+      const transcript = join(projectDir, 'session.jsonl')
+      await writeFile(transcript, [userLine('s1', `${day}T12:00:00Z`), assistantLine('s1', `${day}T12:01:00Z`, 'm1')].join('\n'))
+      const args = ['status', '--format', 'menubar-json', '--day', day, '--no-optimize', '--no-timeline']
+      const first = runCli(args, home, { TZ: 'UTC' })
+      expect(first.status, first.stderr).toBe(0)
+      expect(JSON.parse(first.stdout).current.cost).toBeGreaterThan(0)
+      expect(existsSync(join(home, '.config', 'codeburn', 'sharing', 'device-key.pem'))).toBe(false)
+      await rm(transcript)
+      const retained = runCli([...args, '--account', 'unattributed', '--provider', 'claude', '--project', 'myapp'], home, { TZ: 'UTC' })
+      expect(retained.status, retained.stderr).toBe(0)
+      expect(JSON.parse(retained.stdout).current.cost).toBeGreaterThan(0)
+      const other = runCli([...args, '--account', 'unattributed', '--provider', 'claude', '--project', 'other'], home, { TZ: 'UTC' })
+      expect(other.status, other.stderr).toBe(0)
+      expect(JSON.parse(other.stdout).current.cost).toBe(0)
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('refreshes the device catalog when a mirror appears after a warm snapshot', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'codeburn-catalog-snapshot-'))
+    try {
+      const args = ['status', '--format', 'menubar-json', '--no-optimize', '--no-timeline']
+      const first = runCli(args, home)
+      expect(first.status, first.stderr).toBe(0)
+      expect(findSnapshotFiles(join(home, '.cache', 'codeburn')).length).toBeGreaterThan(0)
+      const mirrors = join(home, '.cache', 'codeburn', 'mirrors')
+      await mkdir(mirrors, { recursive: true })
+      await writeFile(join(mirrors, 'devices-meta.json'), JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), devices: { studio: { id: 'studio', name: 'Studio' } }, cursors: {} }))
+      const registered = runCli(args, home)
+      expect(registered.status, registered.stderr).toBe(0)
+      expect(JSON.parse(registered.stdout).availableDevices).toBeUndefined()
+      await mkdir(join(mirrors, 'studio'), { recursive: true })
+      const second = runCli(args, home)
+      expect(second.status, second.stderr).toBe(0)
+      const payload = JSON.parse(second.stdout)
+      expect(payload.availableDevices).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'studio', name: 'Studio' })]))
+      expect(payload.activeFilter).toBeUndefined()
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
   it('returns valid MenubarPayload with expected top-level fields', async () => {
     const home = await mkdtemp(join(tmpdir(), 'codeburn-menubar-'))
 

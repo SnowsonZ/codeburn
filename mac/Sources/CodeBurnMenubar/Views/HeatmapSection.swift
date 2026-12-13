@@ -527,8 +527,10 @@ private struct TrendBar: Identifiable {
     let outputTokens: Double
     let isToday: Bool
     let topModels: [DailyModelBreakdown]
+    let cacheReadTokens: Double
+    let cacheWriteTokens: Double
 
-    var tokens: Double { inputTokens + outputTokens }
+    var tokens: Double { inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens }
 }
 
 private struct TrendStats {
@@ -558,7 +560,9 @@ private func buildTrendBars(from days: [DailyHistoryEntry], dayCount: Int) -> [T
             inputTokens: Double(entry?.inputTokens ?? 0),
             outputTokens: Double(entry?.outputTokens ?? 0),
             isToday: key == todayKey,
-            topModels: entry?.topModels ?? []
+            topModels: entry?.topModels ?? [],
+            cacheReadTokens: Double(entry?.cacheReadTokens ?? 0),
+            cacheWriteTokens: Double(entry?.cacheWriteTokens ?? 0)
         ))
     }
     return bars
@@ -826,7 +830,9 @@ struct ContributionDay: Identifiable, Equatable {
     let isFuture: Bool
 
     var id: String { date }
-    var totalTokens: Int { inputTokens + outputTokens }
+    var cacheReadTokens: Int = 0
+    var cacheWriteTokens: Int = 0
+    var totalTokens: Int { inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens }
 
     @MainActor var helpText: String {
         if isFuture { return L("%@: future day", prettyDate(date)) }
@@ -903,7 +909,9 @@ func buildContributionWeeks(
                 outputTokens: isFuture ? 0 : (entry?.outputTokens ?? 0),
                 level: isFuture ? 0 : contributionLevel(value: cost, maxValue: maxCost),
                 isToday: key == todayKey,
-                isFuture: isFuture
+                isFuture: isFuture,
+                cacheReadTokens: isFuture ? 0 : (entry?.cacheReadTokens ?? 0),
+                cacheWriteTokens: isFuture ? 0 : (entry?.cacheWriteTokens ?? 0)
             ))
         }
 

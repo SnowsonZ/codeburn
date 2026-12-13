@@ -1,3 +1,4 @@
+import { isOutputMemoEligible, shouldBoundDesktopSessionWait } from '../src/serve.js'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { spawn, type ChildProcess } from 'child_process'
 import { readFileSync } from 'fs'
@@ -6,6 +7,22 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { classifyRootReuse, createOutputMemoEntry, fileDaySpan, outputMemoKey, scansTranscripts, servedDayRange, serveMemoryPressure, serveMemoryPressureAfterCollect } from '../src/serve.js'
 import { noonTz } from './fixtures/clock.js'
+
+it('keeps the ordinary lock wait for contribution reports', () => {
+  expect(shouldBoundDesktopSessionWait(['sessions', '--format', 'json'])).toBe(true)
+  expect(shouldBoundDesktopSessionWait(['sessions', '--format', 'json', '--contributions'])).toBe(false)
+  expect(shouldBoundDesktopSessionWait(['sessions', '--format', 'json', '--contributions', '--part', '0/2'])).toBe(false)
+  expect(shouldBoundDesktopSessionWait(['sessions', '--format', 'json', '--part=0/2'])).toBe(false)
+})
+
+it('does not memoize stale, partial, or invalid status output', () => {
+  const args = ['status', '--format', 'menubar-json']
+  expect(isOutputMemoEligible(args, JSON.stringify({ stale: true, hydration: { complete: false, indexedFiles: 0, totalFiles: 0 } }))).toBe(false)
+  expect(isOutputMemoEligible(args, JSON.stringify({ hydration: { complete: false } }))).toBe(false)
+  expect(isOutputMemoEligible(args, JSON.stringify({ stale: true }))).toBe(false)
+  expect(isOutputMemoEligible(args, '{broken')).toBe(false)
+  expect(isOutputMemoEligible(args, JSON.stringify({ hydration: { complete: true } }))).toBe(true)
+})
 
 it('timestamps a completed output memo before parsing begins', () => {
   const parseStartedAt = 100

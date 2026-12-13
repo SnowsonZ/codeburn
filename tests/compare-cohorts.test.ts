@@ -145,6 +145,13 @@ describe('percentile convention (pinned)', () => {
 // ————— Observation extraction —————
 
 describe('extractCohortObservations', () => {
+  it('carries only the device id needed to open the originating session', () => {
+    const project = makeProject('shared', [makeTurn('opus-4-6', 1)])
+    project.sessions[0]!.device = { id: 'device-b', name: 'private-device-name' }
+    const observation = extractCohortObservations({ projects: [project] }).perModel.get('opus-4-6')![0]!
+    expect(observation.deviceId).toBe('device-b')
+    expect(JSON.stringify(observation)).not.toContain('private-device-name')
+  })
   it('retains supplementary spend and tokens without giving it behavioral ownership', () => {
     const turn = makeTurn('opus-4-6', 1, { inputTokens: 100 })
     turn.assistantCalls.push({

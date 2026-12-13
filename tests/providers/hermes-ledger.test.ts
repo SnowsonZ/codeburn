@@ -442,7 +442,7 @@ skipUnlessSqlite('hermes post-finalization ledger proofs', () => {
     expect(calls[0]!.supplementaryAccounting).toBeUndefined()
   })
 
-  it('P8: calculated-cost growth stays estimated on fresh and warm-cache reads', async () => {
+  it('P8: calculated-cost growth stays calculated on fresh and warm-cache reads', async () => {
     const started = localDay(-1).unixSec
     const dbPath = createHermesDb(hermesHome)
     withTestDb(dbPath, (db) => {
@@ -452,7 +452,7 @@ skipUnlessSqlite('hermes post-finalization ledger proofs', () => {
     const first = await parseDiscovered()
     expect(first.calls).toHaveLength(1)
     expect(first.calls[0]!.deduplicationKey).toBe('hermes:default:calc-est')
-    expect(first.calls[0]!.costIsEstimated).toBe(true)
+    expect(first.calls[0]!.costIsEstimated).toBe(false)
     expect(first.calls[0]!.costUSD).toBeGreaterThan(0)
     expect(getHermesCursor(loadHermesSessionLedger(), 'default', 'calc-est')?.lastSeen.costBasis).toBe('calculated')
 
@@ -465,7 +465,7 @@ skipUnlessSqlite('hermes post-finalization ledger proofs', () => {
     expect(deltas[0]!.deduplicationKey).toBe('hermes:default:calc-est:obs:1')
     expect(deltas[0]!.inputTokens).toBe(50)
     expect(deltas[0]!.costUSD).toBeGreaterThan(0)
-    expect(deltas[0]!.costIsEstimated).toBe(true)
+    expect(deltas[0]!.costIsEstimated).toBe(false)
     expect(getHermesCursor(loadHermesSessionLedger(), 'default', 'calc-est')?.observations[1]?.costBasis).toBe('calculated')
 
     const parser = await loadParser()
@@ -474,16 +474,20 @@ skipUnlessSqlite('hermes post-finalization ledger proofs', () => {
     const freshCalls = fresh.flatMap(p => p.sessions.flatMap(s => s.turns.flatMap(t => t.assistantCalls)))
     const freshBaseline = freshCalls.find(c => c.deduplicationKey === 'hermes:default:calc-est')
     const freshDelta = freshCalls.find(c => c.deduplicationKey === 'hermes:default:calc-est:obs:1')
-    expect(freshBaseline?.isEstimated).toBe(true)
-    expect(freshDelta?.isEstimated).toBe(true)
+    expect(freshBaseline?.isEstimated).toBeFalsy()
+    expect(freshDelta?.isEstimated).toBeFalsy()
+    expect(freshBaseline?.costBasis).toBe('calculated')
+    expect(freshDelta?.costBasis).toBe('calculated')
     expect(freshDelta?.costUSD).toBeGreaterThan(0)
 
     const warm = await parser.parseAllSessions(undefined, 'hermes')
     const warmCalls = warm.flatMap(p => p.sessions.flatMap(s => s.turns.flatMap(t => t.assistantCalls)))
     const warmBaseline = warmCalls.find(c => c.deduplicationKey === 'hermes:default:calc-est')
     const warmDelta = warmCalls.find(c => c.deduplicationKey === 'hermes:default:calc-est:obs:1')
-    expect(warmBaseline?.isEstimated).toBe(true)
-    expect(warmDelta?.isEstimated).toBe(true)
+    expect(warmBaseline?.isEstimated).toBeFalsy()
+    expect(warmDelta?.isEstimated).toBeFalsy()
+    expect(warmBaseline?.costBasis).toBe('calculated')
+    expect(warmDelta?.costBasis).toBe('calculated')
     expect(warmDelta?.costUSD).toBeGreaterThan(0)
   })
 })

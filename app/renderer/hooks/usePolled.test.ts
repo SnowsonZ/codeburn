@@ -2,6 +2,7 @@
 import { createElement, type ReactNode } from 'react'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { render, renderHook, act } from '@testing-library/react'
+import { decompressFromUTF16 } from 'lz-string'
 
 import { RefreshCadenceContext, resolveCadenceMs, type RefreshCadence } from '../lib/refreshCadence'
 import { __resetPolledMemo, clearPolledMemo, hasPolledMemo, polledMemoTimestamp, primePolledMemo, usePolled } from './usePolled'
@@ -25,6 +26,28 @@ afterEach(() => {
 })
 
 describe('usePolled', () => {
+  it('coalesces continuous polling but starts fresh after a rapid return', async () => {
+    vi.useFakeTimers()
+    const pending: Array<{ key: string; resolve: (value: string) => void; reject: (reason: unknown) => void }> = []
+    const fetcher = vi.fn((key: string) => new Promise<string>((resolve, reject) => { pending.push({ key, resolve, reject }) }))
+    const { result, rerender } = renderHook(
+      ({ key }: { key: string }) => usePolled(() => fetcher(key), [key], { memoKey: key, intervalMs: 30_000, coalescePending: true }),
+      { initialProps: { key: 'month' } },
+    )
+    rerender({ key: 'all' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(90_000) })
+    expect(fetcher.mock.calls.filter(([key]) => key === 'all')).toHaveLength(1)
+    rerender({ key: 'week' })
+    rerender({ key: 'all' })
+    expect(fetcher.mock.calls.filter(([key]) => key === 'all')).toHaveLength(2)
+    await act(async () => { pending.find(entry => entry.key === 'all')!.reject({ kind: 'nonzero', message: 'cancelled' }) })
+    expect(result.current.error).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    expect(fetcher.mock.calls.filter(([key]) => key === 'all')).toHaveLength(2)
+    await act(async () => { pending.filter(entry => entry.key === 'all')[1]!.resolve('six months') })
+    expect(result.current.data).toBe('six months')
+    vi.useRealTimers()
+  })
   it('discards a stale in-flight fetch that resolves after a newer one (epoch guard)', async () => {
     // A fetcher we resolve by hand, one deferred per call, so we can force a
     // SLOW deps-A fetch to resolve AFTER a FAST deps-B fetch.
@@ -214,6 +237,15 @@ describe('usePolled', () => {
     expect(hasPolledMemo('newest')).toBe(true)
   })
 
+  it('keeps desktop overview previews in memory only', () => {
+    const value = { generated: 'now', desktopModels: [{ model: 'm' }], desktopSessions: [{ sessionId: 's' }], desktopSessionsAsOf: '2026-06-01T10:00:00Z', desktopTodaySessions: [{ sessionId: 't' }], desktopTodaySessionsAsOf: '2026-06-01T10:00:00Z', desktopSpendFlow: { links: [] } }
+    primePolledMemo('overview|preview', value)
+    const result = renderHook(() => usePolled(() => new Promise<typeof value>(() => {}), [], { memoKey: 'overview|preview', intervalMs: null }))
+    expect(result.result.current.data).toEqual(value)
+    const envelope = JSON.parse(localStorage.getItem('codeburn.reportSnapshot.v1.overview|preview')!) as { data: string }
+    expect(JSON.parse(decompressFromUTF16(envelope.data))).toEqual({ generated: 'now' })
+  })
+
   it('restores the last successful keyed payload after a renderer restart, then refreshes behind it', async () => {
     const firstFetcher = vi.fn().mockResolvedValue({ total: 42 })
     const first = renderHook(() => usePolled(firstFetcher, [], { memoKey: 'sessions|today|all', intervalMs: null }))
@@ -246,11 +278,11 @@ describe('usePolled', () => {
 
     // The consumers of `lastSuccessAt` (the generation and the persisted
     // headline) read it every render, so sample every render, not the settled one.
-    const started = Date.now()
     const stamps: Array<number | null> = []
     const { rerender } = renderHook(
       ({ k }: { k: string }) => {
-        const polled = usePolled(vi.fn().mockResolvedValue({ total: 43 }), [k], { memoKey: k, intervalMs: null })
+        const polled = usePolled(() => k === 'overview|B'
+          ? new Promise<{ total: number }>(() => {}) : Promise.resolve({ total: 43 }), [k], { memoKey: k, intervalMs: null })
         stamps.push(polled.lastSuccessAt)
         return polled
       },
@@ -261,7 +293,7 @@ describe('usePolled', () => {
 
     rerender({ k: 'overview|B' })
     expect(stamps.length).toBeGreaterThan(0)
-    expect(stamps.filter(at => at !== null && at < started)).toEqual([])
+    expect(stamps).toEqual(stamps.map(() => null))
   })
 
   it('reports no refresh time for a snapshot restored from a previous app run', async () => {
@@ -279,6 +311,34 @@ describe('usePolled', () => {
     await act(async () => {})
     expect(polledMemoTimestamp('overview|restart')).toBeCloseTo(Date.now(), -3)
     second.unmount()
+  })
+
+  it('does not let late worker results restore an old period report after replacement or invalidation', () => {
+    const jobs: Array<{ key: string; id: number; json: string }> = []
+    let reply!: (index: number) => void
+    class Compressor {
+      onmessage!: (event: { data: object }) => void
+      postMessage(job: typeof jobs[number]) {
+        jobs.push(job)
+        reply = index => this.onmessage({ data: { ...jobs[index], data: 'compressed-' + index } })
+      }
+      terminate() {}
+    }
+    vi.stubGlobal('Worker', Compressor)
+    try {
+      const key = 'overview|all|week'
+      primePolledMemo(key, { cost: 1, history: 'x'.repeat(80_000), desktopSessions: [{ title: 'private' }] })
+      primePolledMemo(key, { cost: 2, history: 'x'.repeat(80_000) })
+      expect(jobs).toHaveLength(2)
+      expect(jobs[0]!.json).not.toContain('private')
+      reply(1)
+      reply(0)
+      expect(localStorage.getItem('codeburn.reportSnapshot.v1.' + key)).toContain('compressed-1')
+      primePolledMemo(key, { cost: 3, history: 'x'.repeat(80_000) })
+      clearPolledMemo()
+      reply(2)
+      expect(localStorage.getItem('codeburn.reportSnapshot.v1.' + key)).toBeNull()
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('compresses a heavy report snapshot before placing it in renderer storage', async () => {

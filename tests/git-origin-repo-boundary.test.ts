@@ -1,6 +1,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -38,6 +40,32 @@ afterEach(() => {
 })
 
 describe('git origin stops at the repository that owns a folder', () => {
+  it('uses only recorded origins without touching checkout paths in widget mode', () => {
+    const checkout = repo(join(root, 'work', 'app'), 'https://github.com/new/app.git')
+    writeFileSync(join(root, 'cache', 'git-origins.json'), JSON.stringify({ version: 1, paths: { [checkout]: 'github.com/recorded/app' } }))
+    const moduleUrl = pathToFileURL(join(process.cwd(), 'src', 'git-origin.ts')).href
+    const script = `
+      import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+      const checkout = process.env.CHECKOUT; let touched = 0;
+      if (process.env.CODEBURN_RECORDED_GIT_ORIGINS_ONLY === '1') {
+        for (const name of ['readFileSync', 'existsSync', 'statSync']) {
+          const original = fs[name]; fs[name] = function(path, ...args) {
+            if (String(path).startsWith(checkout)) { touched++; throw new Error('checkout accessed'); }
+            return original.call(this, path, ...args);
+          };
+        }
+        syncBuiltinESMExports();
+      }
+      const mod = await import(${JSON.stringify(moduleUrl)});
+      const values = [mod.projectOriginKey(checkout), mod.readGitOriginUrl(checkout), mod.folderNameOriginKey(checkout)];
+      process.stdout.write(JSON.stringify([...values, touched]));
+    `
+    const run = (recordedOnly: boolean) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      cwd: process.cwd(), env: { ...process.env, CHECKOUT: checkout, CODEBURN_RECORDED_GIT_ORIGINS_ONLY: recordedOnly ? '1' : '0' }, encoding: 'utf8',
+    }))
+    expect(run(true)).toEqual(['github.com/recorded/app', 'github.com/recorded/app', null, 0])
+    expect(run(false)).toEqual(['github.com/new/app', 'https://github.com/new/app.git', null, 0])
+  })
   it('gives a local-only repo nested in another repo no origin, and never records the outer one', () => {
     const outer = repo(join(root, 'work', 'monorepo'), 'git@github.com:me/monorepo.git')
     const inner = repo(join(outer, 'experiments', 'foo'))

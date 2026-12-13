@@ -21,6 +21,8 @@ function apiCall(options: {
   input?: number
   output?: number
   cacheRead?: number
+  cacheWrite?: number
+  reasoning?: number
 }): ParsedApiCall {
   return {
     provider: options.provider ?? 'claude',
@@ -30,6 +32,8 @@ function apiCall(options: {
       inputTokens: options.input ?? 0,
       outputTokens: options.output ?? 0,
       cacheReadInputTokens: options.cacheRead ?? 0,
+      cacheCreationInputTokens: options.cacheWrite ?? 0,
+      reasoningTokens: options.reasoning ?? 0,
     },
     costUSD: options.cost ?? 0,
     tools: [],
@@ -260,7 +264,7 @@ describe('granular history', () => {
           id: 'session-alpha-123456',
           project: 'alpha',
           calls: [
-            apiCall({ timestamp: '2026-07-15T01:07:00.000Z', model: 'claude-opus-4-6', cost: 1, input: 100, output: 50, cacheRead: 9_999 }),
+            apiCall({ timestamp: '2026-07-15T01:07:00.000Z', model: 'claude-opus-4-6', cost: 1, input: 100, output: 50, cacheRead: 9_999, cacheWrite: 7, reasoning: 30 }),
             apiCall({ timestamp: '2026-07-15T01:14:00.000Z', model: 'claude-opus-4-6', cost: 0.5, input: 25, output: 25 }),
             apiCall({ timestamp: '2026-07-15T01:16:00.000Z', model: 'claude-sonnet-4-6', cost: 0.25, input: 10, output: 5 }),
           ],
@@ -281,7 +285,7 @@ describe('granular history', () => {
     const firstActive = history.points.find(point => point.timestamp === '2026-07-15T01:00:00.000Z')!
     const secondActive = history.points.find(point => point.timestamp === '2026-07-15T01:15:00.000Z')!
     const idle = history.points.find(point => point.timestamp === '2026-07-15T01:30:00.000Z')!
-    expect(firstActive).toMatchObject({ cost: 1.5, tokens: 200 })
+    expect(firstActive).toMatchObject({ cost: 1.5, tokens: 10206 })
     expect(secondActive).toMatchObject({ cost: 0.25, tokens: 15 })
     expect(idle).toMatchObject({ cost: 0, tokens: 0, models: [], sessions: [] })
 
@@ -291,8 +295,18 @@ describe('granular history', () => {
     const beta = history.sessionSeries.find(series => series.label === 'sessio…4321 (codex) · repos/demo')!
     expect(sumSeries(history, 'sessions', alpha.id, 'cost')).toBe(1.75)
     expect(sumSeries(history, 'sessions', beta.id, 'tokens')).toBe(300)
-    // Cache reads are intentionally not folded into the browser's Tokens line.
-    expect(history.points.reduce((sum, point) => sum + point.tokens, 0)).toBe(515)
+    expect(sumSeries(history, 'sessions', alpha.id, 'tokens')).toBe(10221)
+    expect(history.points.reduce((sum, point) => sum + point.tokens, 0)).toBe(10521)
+  })
+
+  it('counts reasoning only when the provider reports it separately', () => {
+    const start = new Date('2026-07-15T00:00:00.000Z')
+    const end = new Date('2026-07-15T23:59:59.999Z')
+    const history = buildGranularHistory([project([{ id: 'reasoning-test', project: 'demo', calls: [
+      apiCall({ timestamp: '2026-07-15T01:00:00.000Z', provider: 'codex', input: 100, output: 50, cacheRead: 20, cacheWrite: 10, reasoning: 30 }),
+      apiCall({ timestamp: '2026-07-15T01:01:00.000Z', provider: 'gemini', input: 100, output: 50, cacheRead: 20, cacheWrite: 10, reasoning: 30 }),
+    ] }])], { start, end }, end)
+    expect(history.points.reduce((sum, point) => sum + point.tokens, 0)).toBe(390)
   })
 
   it('caps detail series, retains both cost-heavy and token-heavy leaders, and preserves totals in Other', () => {

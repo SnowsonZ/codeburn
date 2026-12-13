@@ -7,11 +7,14 @@ import { ChartTip } from '../components/ChartTip'
 import { EmptyNote } from '../components/EmptyState'
 import { ListRow } from '../components/ListRow'
 import { SectionSkeleton } from '../components/Skeleton'
+import { AccountPanel } from '../components/AccountUsage'
+import { FastSummary, PendingPrice, PricedAmount } from '../components/SpeedUsage'
+import { hasPending } from '../lib/speedUsage'
 import { StaleBanner } from '../components/StaleBanner'
 import { DUR, motionEnabled, useBarGrowIn } from '../lib/motion'
 import { useOptimizeSnapshot } from '../hooks/useOptimizeSnapshot'
 import { type Polled, usePolled } from '../hooks/usePolled'
-import { asOfLabel, estimatedPortion, formatCompact, formatCount, formatUsd, formatUsdWithCurrency, isEstimatedCost } from '../lib/format'
+import { asOfLabel, formatCompact, formatCount, formatUsd, formatUsdWithCurrency } from '../lib/format'
 import { Usd, sumTokens, tokensOf, useUsdPop } from '../components/Usd'
 import { codeburn } from '../lib/ipc'
 import {
@@ -23,7 +26,7 @@ import {
 } from '../lib/investigation'
 import { contiguousDailyWindow, dataStartKey, formatChartDate, localDateKey, sliceDailyToPeriod, sliceDailyToRange } from '../lib/period'
 import { ACT_SLOW_MS, YIELD_SLOW_MS } from '../lib/refreshCadence'
-import { reportMemoKey } from '../lib/reportMemoKey'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
 import { barBucketDays, barLayout, formatAxisMoney, niceTicks, ticksClearOfPeak } from '../lib/chartAxis'
 import { generationHeadline, generationModels, rememberGeneration } from '../lib/generation'
 import { rememberStreak } from '../lib/streak'
@@ -33,6 +36,7 @@ import type {
   CombinedUsage,
   DailyHistoryEntry,
   DateRange,
+  DeviceAccountScope,
   MenubarPayload,
   OptimizeBlock,
   Period,
@@ -594,17 +598,12 @@ function streakDays(daily: DailyHistoryEntry[], now: Date): number {
 }
 
 /**
- * Hero cost with a count-up that fires on mount and whenever the filter key
- * changes (a user action), but never on the 30s poll: a value that arrives
- * under the same `animateKey` snaps in place instead of re-animating.
+ * Hero cost animates on its initial mount and eligible filter changes. Period
+ * switches and periodic refreshes display the target value immediately.
  */
-function CountUp({ value, tokens, animateKey, animate = true, estimated = false }: { value: number; tokens?: ReturnType<typeof tokensOf>; animateKey: string; animate?: boolean; estimated?: boolean }) {
-  const pop = useUsdPop<HTMLDivElement>(tokens, false, estimated)
-  const mark = estimated ? '~' : ''
+function CountUp({ value, tokens, animateKey, animate = true }: { value: number; tokens?: ReturnType<typeof tokensOf>; animateKey: string; animate?: boolean }) {
+  const pop = useUsdPop<HTMLDivElement>(tokens, false)
   const formattedValue = formatUsd(value)
-  // React owns the marker and wrapper; GSAP owns only the empty number span.
-  // Replacing React's text children made React insert the estimate marker
-  // before a detached node (#1760).
   const ref = useRef<HTMLSpanElement>(null)
   const keyRef = useRef<string | null>(null)
 
@@ -629,7 +628,7 @@ function CountUp({ value, tokens, animateKey, animate = true, estimated = false 
 
   return (
     <>
-      <div ref={pop.ref} className="ov-hero-num" data-countup={value} data-countup-animation={animate ? 'enabled' : 'suppressed'} {...pop.props}>{mark}<span ref={ref} /></div>
+      <div ref={pop.ref} className="ov-hero-num" data-countup={value} data-countup-animation={animate ? 'enabled' : 'suppressed'} {...pop.props}><span ref={ref} /></div>
       {pop.pop}
     </>
   )
@@ -658,8 +657,6 @@ type AggregatedModel = {
   cacheReadTokens?: number
   // No column of its own; the cost cell's token popover reads it.
   cacheWriteTokens?: number
-  // Absent on the history.daily fallback, which carries no estimated split.
-  estimatedCostUSD?: number
 }
 
 /** Provider-filtered source: `current.topModels` is already period/range/provider-scoped by the CLI. */
@@ -673,7 +670,6 @@ function topModelsToAggregated(models: MenubarPayload['current']['topModels']): 
       ...(model.outputTokens === undefined ? {} : { outputTokens: model.outputTokens }),
       ...(model.cacheReadTokens === undefined ? {} : { cacheReadTokens: model.cacheReadTokens }),
       ...(model.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: model.cacheWriteTokens }),
-      ...(model.estimatedCostUSD === undefined ? {} : { estimatedCostUSD: model.estimatedCostUSD }),
     }))
     .sort((a, b) => b.cost - a.cost)
 }
@@ -688,18 +684,22 @@ function aggregateModels(daily: DailyHistoryEntry[]): AggregatedModel[] {
         calls: 0,
         inputTokens: 0,
         outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
       }
       row.cost += model.cost
       row.calls += model.calls
       row.inputTokens = (row.inputTokens ?? 0) + model.inputTokens
       row.outputTokens = (row.outputTokens ?? 0) + model.outputTokens
+      row.cacheReadTokens = row.cacheReadTokens === undefined || model.cacheReadTokens === undefined ? undefined : row.cacheReadTokens + model.cacheReadTokens
+      row.cacheWriteTokens = row.cacheWriteTokens === undefined || model.cacheWriteTokens === undefined ? undefined : row.cacheWriteTokens + model.cacheWriteTokens
       byName.set(model.name, row)
     }
   }
   return [...byName.values()].sort((a, b) => b.cost - a.cost)
 }
 
-function ModelsTable({ models, onSelectModel }: { models: AggregatedModel[]; onSelectModel?: (name: string) => void }) {
+function ModelsTable({ models, unpriced, onSelectModel }: { models: AggregatedModel[]; unpriced: MenubarPayload['current']['unpricedModels']; onSelectModel?: (name: string) => void }) {
   if (!models.length) return <EmptyNote>{t('overview.models.noUsage')}</EmptyNote>
 
   return (
@@ -727,7 +727,11 @@ function ModelsTable({ models, onSelectModel }: { models: AggregatedModel[]; onS
               <td className="num mono">{model.inputTokens === undefined ? '—' : formatCompact(model.inputTokens)}</td>
               <td className="num mono">{model.outputTokens === undefined ? '—' : formatCompact(model.outputTokens)}</td>
               <td className="num mono">{model.cacheReadTokens === undefined ? '—' : formatCompact(model.cacheReadTokens)}</td>
-              <td className="num mono"><Usd value={model.cost} tokens={tokensOf(model)} estimated={isEstimatedCost(model.cost, model.estimatedCostUSD)} /></td>
+              <td className="num mono">
+                <PricedAmount value={model.cost} pending={!!unpriced?.some(item => item.model === model.name)}>
+                  <Usd value={model.cost} tokens={tokensOf(model)} />
+                </PricedAmount>
+              </td>
               <td className="num">{model.calls.toLocaleString('en-US')}</td>
             </tr>
           ))}
@@ -745,7 +749,7 @@ export type InvestigateRequest = {
 }
 
 /** A drawn column: a single day, or a bucket that also carries the first day it covers. */
-type ChartDay = DailyHistoryEntry & { spanStart?: string }
+type ChartDay = DailyHistoryEntry & { spanStart?: string; days?: string[] }
 
 /** The days a column stands for. A bucket sums a week, so naming only its last
  *  day presents a weekly figure as a daily one. */
@@ -764,6 +768,7 @@ function bucketDays(daily: DailyHistoryEntry[], size: number): ChartDay[] {
     buckets.push({
       ...slice[slice.length - 1],
       spanStart: slice[0].date,
+      days: slice.map(day => day.date),
       cost: slice.reduce((total, day) => total + day.cost, 0),
       calls: slice.reduce((total, day) => total + day.calls, 0),
       inputTokens: slice.reduce((total, day) => total + day.inputTokens, 0),
@@ -784,7 +789,42 @@ const TOKEN_TIP_ROWS = [
   ['overview.models.cacheWrite', 'cacheWriteTokens'],
 ] as const
 
-function DailyChart({ daily, dataStart = null, animateKey = '', onSelectDay, bucketed = false }: { daily: ChartDay[]; dataStart?: string | null; animateKey?: string; onSelectDay?: (date: string) => void; bucketed?: boolean }) {
+function DailySpendPanel({ daily, period, range, animateKey, onInvestigate }: {
+  daily: DailyHistoryEntry[]
+  period: Period
+  range: DateRange | null
+  animateKey: string
+  onInvestigate?: (request: InvestigateRequest) => void
+}) {
+  const now = new Date()
+  const rangeActive = !!range
+  const anchorIsToday = !range || range.to === localDateKey(now)
+  const periodDaily = sliceDailyToPeriod(daily, period, now)
+  // Daily chart: contiguous zero-filled calendar window. A custom range spans
+  // [from..to]; otherwise the trend covers at least the last 30 days, extended
+  // back to the earliest active day already in the period window.
+  const defaultChartStart = localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29))
+  const chartDaily = rangeActive
+    ? contiguousDailyWindow(daily, range.from, range.to)
+    : contiguousDailyWindow(
+        daily,
+        periodDaily[0] && periodDaily[0].date < defaultChartStart ? periodDaily[0].date : defaultChartStart,
+        localDateKey(now),
+      )
+  // The chips read the same series the chart draws. Past the fit ceiling the
+  // chart folds days into weeks, and a Peak taken from the raw days then named a
+  // day the chart has no bar for, so the guide and the chip disagreed.
+  const chartBucketSize = barBucketDays(chartDaily.length)
+  const drawnDaily = bucketDays(chartDaily, chartBucketSize)
+  return (
+    <div className="ov-card ov-panel ov-chart-widget">
+      <div className="ov-panel-head"><Icon name="chart-column" /><h3>{t('overview.chartWidget.dailySpend')}</h3>{daily.length ? <span className="r"><DailySummaries daily={drawnDaily} anchorIsToday={anchorIsToday} bucketed={chartBucketSize > 1} /></span> : null}</div>
+      <div className="ov-panel-body">{daily.length ? <DailyChart daily={drawnDaily} bucketed={chartBucketSize > 1} dataStart={dataStartKey(daily)} animateKey={animateKey} onSelectDay={onInvestigate && (dates => onInvestigate({ filters: dayFilters(dates[0], ...dates.slice(1)) }))} /> : <EmptyNote>{t('overview.chartWidget.noSpendYet')}</EmptyNote>}</div>
+    </div>
+  )
+}
+
+function DailyChart({ daily, dataStart = null, animateKey = '', onSelectDay, bucketed = false }: { daily: ChartDay[]; dataStart?: string | null; animateKey?: string; onSelectDay?: (dates: string[]) => void; bucketed?: boolean }) {
   const bars = barLayout(daily.length)
   const isNoData = (day: ChartDay) => dataStart !== null && day.date < dataStart
   const max = Math.max(...daily.map(day => day.cost), 0)
@@ -803,7 +843,9 @@ function DailyChart({ daily, dataStart = null, animateKey = '', onSelectDay, buc
   const ticks = tickIndexes.map(index => daily[index])
   const [tip, setTip] = useState<{ day: ChartDay; x: number; y: number } | null>(null)
   const chartRef = useRef<HTMLDivElement>(null)
-  useBarGrowIn(chartRef, '.col', [animateKey])
+  // Desktop switches show this chart both before and after validation.
+  // Starting the columns at zero twice hides the readings during the handoff.
+  useBarGrowIn(chartRef, '.col', [animateKey], !codeburn.onDataChanged)
   const columnCentre = (index: number) => ((index + 0.5) / Math.max(1, daily.length)) * 100
 
   return (
@@ -838,7 +880,7 @@ function DailyChart({ daily, dataStart = null, animateKey = '', onSelectDay, buc
                   onMouseEnter={event => setTip({ day, x: event.clientX, y: event.clientY })}
                   onMouseMove={event => setTip({ day, x: event.clientX, y: event.clientY })}
                   onMouseLeave={() => setTip(null)}
-                  onClick={drillable ? () => onSelectDay!(day.date) : undefined}
+                  onClick={drillable ? () => onSelectDay!(day.days ?? [day.date]) : undefined}
                 />
               )
             })}
@@ -989,16 +1031,34 @@ export function Overview({ period, provider }: { period: Period; provider: strin
 /** Combined-scope hero footer: a per-device cost breakdown plus a reachable/
  *  total device count, mirroring the menubar's combined view. An unreachable
  *  device (powered off, off-network) shows its error in place of a cost. */
-function CombinedDevices({ usage }: { usage: CombinedUsage }) {
+function CombinedDevices({ usage, selectedDevices, onToggleDevice }: { usage: CombinedUsage; selectedDevices?: string[]; onToggleDevice?: (deviceId: string) => void }) {
   return (
     <div className="ov-combined-devices">
       <div className="ov-combined-head">{usage.combined.reachableCount.toLocaleString('en-US')} {t('overview.combined.of')} {formatCount(usage.combined.deviceCount, 'device')}</div>
-      {usage.perDevice.map(device => (
-        <div className={device.error ? 'ov-combined-row err' : 'ov-combined-row'} key={device.id}>
-          <span className="ov-combined-name">{device.local ? `${device.name} · ${t('overview.combined.thisDevice')}` : device.name}</span>
-          <span className="ov-combined-val">{device.error ?? formatUsd(device.cost)}</span>
-        </div>
-      ))}
+      {usage.perDevice.map(device => {
+        const label = device.local ? `${device.name} · ${t('overview.combined.thisDevice')}` : device.name
+        const active = selectedDevices?.length === 1 && selectedDevices[0] === device.id
+        if (onToggleDevice && !device.error) {
+          return (
+            <button
+              type="button"
+              className={`ov-combined-row ov-combined-row-btn${active ? ' on' : ''}`}
+              key={device.id}
+              aria-pressed={active}
+              onClick={() => onToggleDevice(device.id)}
+            >
+              <span className="ov-combined-name">{label}</span>
+              <span className="ov-combined-val">{formatUsd(device.cost)}</span>
+            </button>
+          )
+        }
+        return (
+          <div className={device.error ? 'ov-combined-row err' : 'ov-combined-row'} key={device.id}>
+            <span className="ov-combined-name">{label}</span>
+            <span className="ov-combined-val">{device.error ?? formatUsd(device.cost)}</span>
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -1015,6 +1075,10 @@ export function OverviewContent({
   configSource = null,
   refreshToken = 0,
   headlineSnapshot = null,
+  snapshotDaily,
+  deviceAccountScope,
+  onToggleDevice,
+  transitioning = false,
 }: {
   period: Period
   provider?: string
@@ -1031,18 +1095,27 @@ export function OverviewContent({
   /** Bumped by the shell's manual refresh: forces the slow and daily tiers. */
   refreshToken?: number
   headlineSnapshot?: OverviewHeadlineSnapshot | null
+  snapshotDaily?: DailyHistoryEntry[]
+  deviceAccountScope?: DeviceAccountScope
+  onToggleDevice?: (deviceId: string) => void
+  transitioning?: boolean
 }) {
   const { data, error, lastSuccessAt } = overview
-  const heroSelectionKey = `${period}|${provider}|${range?.from ?? ''}|${range?.to ?? ''}|${scope}`
-  // Suppress only the single persisted-headline -> live-data handoff. A stored
-  // headline remains available after that handoff, so testing the snapshot prop
-  // directly would disable every later user-triggered period/provider animation.
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
+  const heroSelectionKey = `${period}|${provider}|${range?.from ?? ''}|${range?.to ?? ''}|${scope}|${daKey}`
+  const heroRangeKey = `${period}|${range?.from ?? ''}|${range?.to ?? ''}`
+  const heroSelection = useRef({ key: heroSelectionKey, range: heroRangeKey, suppress: false })
+  if (heroSelection.current.key !== heroSelectionKey) {
+    heroSelection.current = { key: heroSelectionKey, range: heroRangeKey, suppress: heroSelection.current.range !== heroRangeKey }
+  }
+  // Keep the snapshot handoff suppressed through secondary-data rerenders for
+  // this selection. A later period/provider selection gets its own animation.
   const pendingSnapshotHandoffRef = useRef<string | null>(null)
-  const suppressHeroReplay = pendingSnapshotHandoffRef.current === heroSelectionKey
+  const suppressHeroReplay = heroSelection.current.suppress || pendingSnapshotHandoffRef.current === heroSelectionKey
   useLayoutEffect(() => {
     if (!data && headlineSnapshot) {
       pendingSnapshotHandoffRef.current = heroSelectionKey
-    } else if (data && pendingSnapshotHandoffRef.current === heroSelectionKey) {
+    } else if (data && pendingSnapshotHandoffRef.current !== heroSelectionKey) {
       pendingSnapshotHandoffRef.current = null
     }
   }, [data, headlineSnapshot, heroSelectionKey])
@@ -1059,21 +1132,43 @@ export function OverviewContent({
     if (overview.error?.kind === 'timeout') setTimeoutBlocked(true)
     else if (overview.data != null) setTimeoutBlocked(false)
   }, [overview.data, overview.error?.kind])
+  // During rapid period changes the auxiliary scans would start a new CLI
+  // and contend for the session refresh lock before the next click.
+  const detailKey = JSON.stringify([heroSelectionKey, configSource])
+  const [settledKey, setSettledKey] = useState<string | null>(null)
+  const complete = !!data && !data.stale && data.hydration?.complete !== false
+  useEffect(() => {
+    if (!codeburn.onDataChanged) return
+    setSettledKey(null)
+    if (!complete) return
+    const timer = setTimeout(() => setSettledKey(detailKey), 350)
+    return () => clearTimeout(timer)
+  }, [complete, detailKey])
   const detailsReady = ready && !timeoutBlocked && overview.error?.kind !== 'timeout'
+    && complete && !transitioning && (!codeburn.onDataChanged || settledKey === detailKey)
   const actReport = usePolled<ActReportJson>(() => codeburn.getActReport(), [refreshToken], { enabled: detailsReady, memoKey: 'overview-act', cadence: { slowMs: ACT_SLOW_MS } })
-  const yieldReport = usePolled<YieldJsonReport>(() => codeburn.getYield(period, provider), [period, provider, refreshToken], { enabled: detailsReady, memoKey: reportMemoKey('yield', period, provider), cadence: { slowMs: YIELD_SLOW_MS } })
+  const yieldReport = usePolled<YieldJsonReport>(
+    () => deviceAccountScope
+      ? codeburn.getYield(period, provider, range ?? undefined, undefined, deviceAccountScope)
+      : range ? codeburn.getYield(period, provider, range) : codeburn.getYield(period, provider),
+    [period, provider, range?.from, range?.to, refreshToken, daKey],
+    { enabled: detailsReady, memoKey: reportMemoKey('yield', period, provider, range, '', undefined, deviceAccountScope), cadence: { slowMs: YIELD_SLOW_MS } },
+  )
   // Daily tier: the live poll runs --no-optimize, so the coach figures below
   // come from the on-disk scan for this exact scope, with their age on screen.
   const optimizeSnapshot = useOptimizeSnapshot(
-    { period, provider, range, configSource, scope },
-    { enabled: detailsReady, refreshToken },
+    { period, provider, range, configSource, scope, deviceAccountScope },
+    { enabled: detailsReady, refreshToken, preserveOnDisabled: transitioning },
   )
   const optimizeBlock = optimizeSnapshot.data?.optimize ?? null
   const optimizeAge = asOfLabel(optimizeSnapshot.data?.computedAt ?? null)
   const modelIndex = useMemo(() => data ? buildModelIndex(data) : new Map<string, string>(), [data])
 
   if (!data) {
-    if (error) return <CliErrorPanel error={error} subject={t('common.subject.usage')} />
+    if (error) return <>
+      <CliErrorPanel error={error} subject={t('common.subject.usage')} />
+      <button type="button" onClick={overview.refresh}>{t('shell.action.refresh')}</button>
+    </>
     if (headlineSnapshot) {
       // The time THIS app received (and therefore verified) the payload, not
       // the payload's own `generated`: since the poll runs --no-optimize it
@@ -1091,15 +1186,19 @@ export function OverviewContent({
       return (
         <div className="ov-dashboard" aria-label={t('overview.snapshot.cachedAria')}>
           <div className="ov-card">
-            <div className="ov-panel-head"><Icon name="circle-dollar-sign" /><h3>{headlineSnapshot.label}</h3><span className="r"><span className="ov-streak">{t('overview.snapshot.exact', { label: capturedLabel })}</span></span></div>
+            <div className="ov-panel-head"><Icon name="circle-dollar-sign" /><h3>{headlineSnapshot.label}</h3><span className="r"><span className="ov-streak">{t(headlineSnapshot.provisional ? 'overview.snapshot.dailyPreview' : 'overview.snapshot.exact', { label: capturedLabel })}</span></span></div>
             <div className="ov-card-inner ov-hero-split snapshot-hero">
               <div className="ov-hero-main">
-                <div className="ov-hero-num" data-countup={headlineSnapshot.cost}>{headlineCost}</div>
+                <div className="ov-hero-num" data-countup={headlineSnapshot.cost}>
+                  {headlineSnapshot.pendingPricing && !headlineSnapshot.cost ? <PendingPrice /> : headlineCost}
+                </div>
+                {headlineSnapshot.pendingPricing && headlineSnapshot.cost > 0 && <PendingPrice />}
                 <div className="ov-hero-sub">{formatCount(headlineSnapshot.calls, 'call')} · {t('overview.snapshot.sessionsUpdating')}</div>
               </div>
             </div>
           </div>
-          <SectionSkeleton label={t('overview.snapshot.updatingDrillDowns')} rows={3} chart />
+          {snapshotDaily && <DailySpendPanel daily={snapshotDaily} period={period} range={null} animateKey={heroSelectionKey} />}
+          <SectionSkeleton label={t('overview.snapshot.updatingDrillDowns')} rows={3} chart={!snapshotDaily} />
         </div>
       )
     }
@@ -1116,8 +1215,8 @@ export function OverviewContent({
   // is emitted only for an unscoped, unfiltered request, so its presence on THIS
   // payload is the gate: under a provider, project or config filter the machine-
   // wide generation must never stand in for the filtered headline.
-  const unfiltered = !rangeActive && !combined && !!data.periodTotals
-  rememberGeneration(unfiltered ? data : null, lastSuccessAt, period)
+  const unfiltered = !rangeActive && !combined && !deviceAccountScope && !!data.periodTotals
+  const generation = rememberGeneration(unfiltered ? data : null, lastSuccessAt, period)
   const headline = unfiltered ? generationHeadline(period, lastSuccessAt) : null
   // The hero stands in with the generation only when the models table can stand in
   // with the same one; a generation from another period carries the wrong models,
@@ -1125,11 +1224,9 @@ export function OverviewContent({
   const genModels = unfiltered ? generationModels(period, lastSuccessAt) : null
   const useGeneration = headline != null && genModels != null
   const heroCost = combined ? combined.combined.cost : useGeneration ? headline.cost : data.current.cost
+  const pricing = useGeneration && generation?.pricing ? generation.pricing : data.current
+  const pendingPricing = !combined && (hasPending(pricing.speedBreakdown) || !!pricing.unpricedModels?.length)
   const heroCalls = combined ? combined.combined.calls : useGeneration ? headline.calls : data.current.calls
-  // The combined aggregate carries no estimated split, so it is never marked.
-  const heroEstimated = !combined && isEstimatedCost(heroCost, useGeneration
-    ? genModels.reduce((sum, model) => sum + (model.estimatedCostUSD ?? 0), 0)
-    : estimatedPortion(data.current))
   const heroSessions = combined ? combined.combined.sessions : data.current.sessions
   const heroSessionLabel = combined
     ? formatCombinedSessionCount()
@@ -1147,28 +1244,12 @@ export function OverviewContent({
   const anchorIsToday = anchorKey === localDateKey(now)
   const stats = deriveStats(data, now, anchorKey)
   const periodDaily = sliceDailyToPeriod(data.history.daily, period, now)
-  // Daily chart: contiguous zero-filled calendar window. A custom range spans
-  // [from..to]; otherwise the trend covers at least the last 30 days, extended
-  // back to the earliest active day already in the period window.
-  const defaultChartStart = localDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29))
-  const chartDaily = rangeActive
-    ? contiguousDailyWindow(data.history.daily, range.from, range.to)
-    : contiguousDailyWindow(
-        data.history.daily,
-        periodDaily[0] && periodDaily[0].date < defaultChartStart ? periodDaily[0].date : defaultChartStart,
-        localDateKey(now),
-      )
-  // The chips read the same series the chart draws. Past the fit ceiling the
-  // chart folds days into weeks, and a Peak taken from the raw days then named a
-  // day the chart has no bar for, so the guide and the chip disagreed.
-  const chartBucketSize = barBucketDays(chartDaily.length)
-  const drawnDaily = bucketDays(chartDaily, chartBucketSize)
   // Models this period come from `current.topModels` — period/range/provider-
   // scoped by the CLI, and (on CLIs that emit per-model counts) carrying input/
   // output/cache-read counts for every model in the period, including days
   // whose per-day top-5 history list no longer names them. history.daily is
   // the fallback for payloads from older CLIs: its rows know input/output but
-  // not cache read, so the cache column shows "—" there. Provider-filtered
+  // with cache fields when available; older data shows "—". Provider-filtered
   // history.daily has empty topModels, so a provider filter always sources
   // from current.topModels.
   //
@@ -1213,8 +1294,8 @@ export function OverviewContent({
     // display name, so it matches the sessions-list rows exactly.
     const projectKey = session.projectKey ?? session.project
     onInvestigate({
-      filters: sessionFilters({ provider: session.provider, sessionId: session.sessionId }),
-      sessionId: `${session.provider}\u0000${projectKey}\u0000${session.sessionId}`,
+      filters: sessionFilters({ provider: session.provider, sessionId: session.sessionId, deviceId: session.device?.id }),
+      sessionId: `${session.provider}\u0000${projectKey}\u0000${session.sessionId}${session.device?.id ? `\u0000${session.device.id}` : ''}`,
     })
   }
   return (
@@ -1232,11 +1313,14 @@ export function OverviewContent({
               {/* A returning launch already showed a truthful persisted headline.
                   Replaying the live hero from $0 on handoff makes that exact value
                   appear to collapse and recover; snap to the revalidated total. */}
-              <CountUp value={heroCost} tokens={heroTokens} animateKey={animateKey} animate={!suppressHeroReplay} estimated={heroEstimated} />
+              {pendingPricing && !heroCost
+                ? <div className="ov-hero-num"><PendingPrice /></div>
+                : <CountUp value={heroCost} tokens={heroTokens} animateKey={animateKey} animate={!suppressHeroReplay} />}
+              {pendingPricing && heroCost > 0 && <PendingPrice />}
               <div className="ov-hero-sub" title={heroSessionHelp}>{formatCount(heroCalls, 'call')} · {heroSessionLabel}</div>
               {(provider === 'cursor' || provider === 'cursor-agent') && <CursorSyncLine status={data.cursorSync} />}
               {combined
-                ? <CombinedDevices usage={combined} />
+                ? <CombinedDevices usage={combined} selectedDevices={deviceAccountScope?.devices} onToggleDevice={onToggleDevice} />
                 : (
                   <>
                     {saved > 0 && (
@@ -1258,6 +1342,8 @@ export function OverviewContent({
           <EfficiencyScorecard current={data.current} bare />
         </div>
       </div>
+
+      {!combined && <FastSummary current={pricing} />}
 
       {!rangeActive && (
         <div className="ov-stats3">
@@ -1302,10 +1388,9 @@ export function OverviewContent({
         </div>
       )}
 
-      <div className="ov-card ov-panel ov-chart-widget">
-        <div className="ov-panel-head"><Icon name="chart-column" /><h3>{t('overview.chartWidget.dailySpend')}</h3>{data.history.daily.length ? <span className="r"><DailySummaries daily={drawnDaily} anchorIsToday={anchorIsToday} bucketed={chartBucketSize > 1} /></span> : null}</div>
-        <div className="ov-panel-body">{data.history.daily.length ? <DailyChart daily={drawnDaily} bucketed={chartBucketSize > 1} dataStart={dataStartKey(data.history.daily)} animateKey={animateKey} onSelectDay={date => onInvestigate?.({ filters: dayFilters(date) })} /> : <EmptyNote>{t('overview.chartWidget.noSpendYet')}</EmptyNote>}</div>
-      </div>
+      <DailySpendPanel daily={data.history.daily} period={period} range={range} animateKey={animateKey} onInvestigate={onInvestigate} />
+
+      {!combined && <AccountPanel rows={pricing.accountUsage} providers={data.current.providerDetails} />}
 
       <WorkflowCard current={data.current} />
 
@@ -1334,7 +1419,7 @@ export function OverviewContent({
         <div className="ov-main-column">
           <div className="ov-card ov-panel ov-models-widget">
             <div className="ov-panel-head"><Icon name="box" /><h3>{t('overview.models.periodTitle')}</h3><span className="r">{t('overview.common.sortedByCost')}</span></div>
-            <div className="ov-panel-body ov-model-panel"><ModelsTable models={models} onSelectModel={onInvestigate ? name => onInvestigate({ filters: modelFilters([name]) }) : undefined} /></div>
+            <div className="ov-panel-body ov-model-panel"><ModelsTable models={models} unpriced={pricing.unpricedModels} onSelectModel={onInvestigate ? name => onInvestigate({ filters: modelFilters([name]) }) : undefined} /></div>
           </div>
 
           <div className="ov-card ov-panel ov-sessions-widget">

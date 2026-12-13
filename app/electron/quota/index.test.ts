@@ -1,9 +1,10 @@
 import os from 'node:os'
 import path from 'node:path'
+import fs from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 
 import { claudeKeychainService } from './claude'
-import { getQuota, QuotaService, quotaService } from './index'
+import { dedupeQuotaProviders, getMergedQuota, getQuota, QuotaService, quotaService } from './index'
 import { forgetKeychainRefusals, readKeychainPassword } from './security'
 import type { ProviderName, QuotaProvider } from './types'
 
@@ -339,6 +340,78 @@ describe('QuotaService', () => {
     release()
     expect(await first).toEqual(await second)
     expect(fetchers.claude).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('dedupeQuotaProviders & getMergedQuota', () => {
+  it('applies the manual Antigravity fallback only to authorized unidentified devices', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codeburn-agy-quota-'))
+    const homedir = vi.spyOn(os, 'homedir').mockReturnValue(home)
+    try {
+      const dir = path.join(home, '.config', 'codeburn')
+      fs.mkdirSync(dir, { recursive: true })
+      const id = 'antigravity-manual-aaaaaaaaaaaa'
+      fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ hubs: [{ id: 'hub', url: 'https://example.test' }], antigravityFallbackAccount: { id, deviceIds: ['work', 'home'] } }))
+      fs.writeFileSync(path.join(dir, 'hub-auth.json'), JSON.stringify({ tokens: { hub: { url: 'https://example.test', deviceId: 'work' } } }))
+      const local = [{ ...quota('antigravity') }]
+      const remote = [
+        { ...quota('antigravity'), deviceId: 'home', accountId: 'antigravity-bbbbbbbbbbbb' },
+        { ...quota('antigravity'), deviceId: 'other', accountId: 'antigravity-unidentified-other' },
+      ]
+      const rows = await getMergedQuota({ localFetcher: async () => local, remoteSnapshots: remote })
+      expect(rows.find(r => r.deviceId === 'work')?.accountId).toBe(id)
+      expect(rows.find(r => r.deviceId === 'home')?.accountId).toBe('antigravity-bbbbbbbbbbbb')
+      expect(rows.find(r => r.deviceId === 'other')?.accountId).toBe('antigravity-unidentified-other')
+    } finally { homedir.mockRestore(); fs.rmSync(home, { recursive: true, force: true }) }
+  })
+  it('keeps newest connected row per (provider, accountId) and preserves distinct accounts', () => {
+    const rows: QuotaProvider[] = [
+      { provider: 'codex', connection: 'connected', accountId: 'acc-a', accountLabel: 'Work', deviceId: 'mbp', primary: { label: '5h', percent: 40, resetsAt: null }, details: [], planLabel: 'Plus', footerLines: [], updatedAt: '2026-07-15T10:00:00Z' },
+      { provider: 'codex', connection: 'connected', accountId: 'acc-a', accountLabel: 'Work', deviceId: 'home', primary: { label: '5h', percent: 55, resetsAt: null }, details: [], planLabel: 'Plus', footerLines: [], updatedAt: '2026-07-15T11:00:00Z' },
+      { provider: 'codex', connection: 'connected', accountId: 'acc-b', accountLabel: 'Personal', deviceId: 'home', primary: { label: '5h', percent: 15, resetsAt: null }, details: [], planLabel: 'Pro', footerLines: [], updatedAt: '2026-07-15T09:00:00Z' },
+    ]
+    const deduped = dedupeQuotaProviders(rows)
+    expect(deduped).toHaveLength(2)
+    expect(deduped.find(r => r.accountId === 'acc-a')?.primary?.percent).toBe(55)
+    expect(deduped.find(r => r.accountId === 'acc-a')?.deviceId).toBe('home')
+    expect(deduped.find(r => r.accountId === 'acc-a')?.deviceIds).toEqual(['home', 'mbp'])
+    expect(deduped.find(r => r.accountId === 'acc-b')?.primary?.percent).toBe(15)
+  })
+
+  it('retains local and remote participation even when the latest healthy row is remote', async () => {
+    const local = [{ ...quota('codex'), accountId: 'shared', updatedAt: '2026-07-15T10:00:00Z' }]
+    const remote = [{ ...quota('codex'), accountId: 'shared', deviceId: 'home', deviceIds: ['home', 'other'], updatedAt: '2026-07-15T12:00:00Z' }]
+    const merged = await getMergedQuota({ localFetcher: async () => local, remoteSnapshots: remote })
+    expect(merged[0]).toMatchObject({ deviceId: 'home', deviceIds: ['home', 'local', 'other'] })
+  })
+
+  it('keeps unidentified accounts on different devices separate', () => {
+    const rows = dedupeQuotaProviders([
+      { ...quota('codex'), updatedAt: '2026-07-15T10:00:00Z' },
+      { ...quota('codex'), deviceId: 'home', updatedAt: '2026-07-15T12:00:00Z' },
+    ])
+    expect(rows).toHaveLength(2)
+    expect(rows.map(row => row.deviceIds)).toEqual([['local'], ['home']])
+  })
+
+  it('returns local rows unchanged when no remote mirror snapshots exist', async () => {
+    const local = [quota('claude'), quota('codex')]
+    const merged = await getMergedQuota({ localFetcher: async () => local, remoteSnapshots: [] })
+    expect(merged).toEqual(local)
+  })
+
+  it('merges remote snapshots and deduplicates against local rows', async () => {
+    const local: QuotaProvider[] = [
+      { ...quota('codex'), accountId: 'acc-1', deviceId: 'mbp', primary: { label: '5h', percent: 30, resetsAt: null }, updatedAt: '2026-07-15T10:00:00Z' },
+    ]
+    const remote: QuotaProvider[] = [
+      { ...quota('codex'), accountId: 'acc-1', deviceId: 'home', primary: { label: '5h', percent: 60, resetsAt: null }, updatedAt: '2026-07-15T12:00:00Z' },
+      { ...quota('zcode'), accountId: 'z-1', deviceId: 'home', primary: { label: 'Weekly', percent: 20, resetsAt: null }, updatedAt: '2026-07-15T12:00:00Z' },
+    ]
+    const merged = await getMergedQuota({ localFetcher: async () => local, remoteSnapshots: remote })
+    expect(merged).toHaveLength(2)
+    expect(merged.find(r => r.provider === 'codex')?.primary?.percent).toBe(60)
+    expect(merged.find(r => r.provider === 'zcode')?.accountId).toBe('z-1')
   })
 })
 

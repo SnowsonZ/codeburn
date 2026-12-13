@@ -1271,7 +1271,7 @@ skipUnlessSqlite('hermes provider', () => {
     })
   })
 
-  it('flags estimated cost only when Hermes recorded none', async () => {
+  it('classifies token-priced costs as calculated and recorded costs as actual', async () => {
     const dbPath = createHermesDb(tmpDir)
     withTestDb(dbPath, (db) => {
       insertSession(db, {
@@ -1288,10 +1288,10 @@ skipUnlessSqlite('hermes provider', () => {
     })
 
     const noCost = await collectCalls(tmpDir, `${dbPath}#hermes-session=no-cost`)
-    expect(noCost[0]!.costIsEstimated).toBe(true)
+    expect(noCost[0]).toMatchObject({ costIsEstimated: false, hermesCostBasis: 'calculated' })
 
     const recorded = await collectCalls(tmpDir, `${dbPath}#hermes-session=recorded-cost`)
-    expect(recorded[0]).toMatchObject({ costUSD: 1.23, costIsEstimated: false })
+    expect(recorded[0]).toMatchObject({ costUSD: 1.23, costIsEstimated: false, hermesCostBasis: 'actual' })
   })
 
   it('counts tool-result messages by their tool_name', async () => {
@@ -1363,6 +1363,19 @@ skipUnlessSqlite('hermes provider', () => {
     expect(new Set(calls.map(call => call.deduplicationKey)).size).toBe(3)
     expect(calls.reduce((sum, call) => sum + call.inputTokens, 0)).toBe(1000 + 5000 + 40)
     expect(calls.reduce((sum, call) => sum + call.costUSD, 0)).toBeCloseTo(main + compression + title, 12)
+  })
+
+  it('exposes only exact allowlisted billing channels for main and helper calls', async () => {
+    const dbPath = createHermesDb(tmpDir)
+    withTestDb(dbPath, db => {
+      db.exec(`CREATE TABLE session_model_usage (session_id TEXT NOT NULL, model TEXT NOT NULL, billing_provider TEXT NOT NULL DEFAULT '', billing_base_url TEXT NOT NULL DEFAULT '', billing_mode TEXT NOT NULL DEFAULT '', task TEXT NOT NULL DEFAULT '', api_call_count INTEGER DEFAULT 0, input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0, reasoning_tokens INTEGER DEFAULT 0, estimated_cost_usd REAL DEFAULT 0, actual_cost_usd REAL DEFAULT 0, cost_status TEXT, cost_source TEXT, first_seen REAL, last_seen REAL)`)
+      insertSession(db, { id: 'channels', billingProvider: 'zai', inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, startedAt: 1779549200 })
+      insertSession(db, { id: 'unknown-channel', billingProvider: 'zai ', inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, startedAt: 1779549200 })
+      db.prepare('INSERT INTO session_model_usage (session_id, model, billing_provider, task, input_tokens, output_tokens, first_seen) VALUES (?, ?, ?, ?, ?, ?, ?)').run('channels', 'gpt-5.5', 'openai-codex', 'compression', 10, 3, 1779549300)
+    })
+    const calls = await collectCalls(tmpDir, `${dbPath}#hermes-session=channels`)
+    expect(calls.map(call => call.hermesBillingChannel)).toEqual(['zai', 'openai-codex'])
+    expect((await collectCalls(tmpDir, `${dbPath}#hermes-session=unknown-channel`))[0]!.hermesBillingChannel).toBeUndefined()
   })
 
   it('keeps a recorded actual $0 on a helper row instead of pricing its tokens', async () => {

@@ -12,6 +12,8 @@ import {
   CACHE_VERSION,
   cacheStubs,
   clearLoadCacheMemo,
+  shardMemoStats,
+  evictShardMemo,
   computeEnvFingerprint,
   loadCache,
   markCacheDirty,
@@ -78,6 +80,64 @@ async function pieceOf(day: string): Promise<{ name: string; text: string }> {
 }
 
 describe('bounded ranged load', () => {
+  it('never publishes the partial result of a cancelled range load', async () => {
+    await publish({ '/x': fileAt('20', 'x'), '/y': fileAt('02', 'y') })
+    const controller = new AbortController()
+    const read = loadCache({ ...day20, signal: controller.signal }, true)
+    controller.abort()
+    await expect(read).rejects.toMatchObject({ name: 'AbortError' })
+    const next = await loadCache(day20)
+    expect(next.providers.claude!.files['/x']).toEqual(fileAt('20', 'x'))
+    expect(cacheStubs(next, 'claude')?.has('/y')).toBe(true)
+  })
+
+  it('keeps dedup keys for a recently touched Codex file with old calls, without loading the transcript', async () => {
+    const old = fileAt('20', 'old')
+    old.fingerprint.mtimeMs = Date.parse('2026-12-05T00:00:00Z')
+    const cache: SessionCache = { version: CACHE_VERSION, complete: true, providers: {
+      codex: { envFingerprint: computeEnvFingerprint('codex'), files: { '/old': old } },
+    } }
+    markCacheDirty(cache, 'codex')
+    await saveCache(cache)
+    clearLoadCacheMemo()
+    const narrow = await loadCache(monthScopeForRange(new Date('2026-12-01'), new Date('2026-12-10')))
+    expect(narrow.providers.codex!.files).toEqual({})
+    expect(cacheStubs(narrow, 'codex')?.get('/old')?.keys).toEqual([['old-0']])
+    expect((await loadCache()).providers.codex!.files['/old']).toEqual(old)
+  })
+
+  it('keeps untouched providers on disk while a scoped refresh publishes its own changes', async () => {
+    await publish({ '/p/x.jsonl': fileAt('20', 'x') })
+    const piece = await pieceOf('20')
+    const scoped = await loadCache({ ...day20, provider: 'hermes' }, true)
+    expect(scoped.providers.claude!.files).toEqual({})
+    scoped.providers.hermes = { envFingerprint: computeEnvFingerprint('hermes'), files: { '/p/y': fileAt('20', 'y') } }
+    markCacheDirty(scoped, 'hermes')
+    expect(await saveCache(scoped)).toBe(true)
+    expect(await pieceOf('20')).toEqual(piece)
+    const full = await loadCache(day20)
+    expect(full.providers.claude!.files['/p/x.jsonl']).toEqual(fileAt('20', 'x'))
+    expect(full.providers.hermes!.files['/p/y']).toEqual(fileAt('20', 'y'))
+  })
+
+  it('reuses ranged members across scopes without sharing mutable objects', async () => {
+    await publish({ '/p/x.jsonl': fileAt('20', 'x') })
+    const first = await loadCache(day20)
+    expect(shardMemoStats().entries).toBeGreaterThan(0)
+    first.providers.claude!.files['/p/x.jsonl']!.turns[0]!.userMessage = 'changed'
+    const secondScope = monthScopeForRange(new Date('2026-04-19T00:00:00Z'), new Date('2026-05-21T23:59:59Z'))
+    const second = await loadCache(secondScope)
+    expect(second.providers.claude!.files['/p/x.jsonl']!.turns[0]!.userMessage).toBe('go')
+    expect(shardMemoStats().bytes).toBeGreaterThan(0)
+    const piece = await pieceOf('20')
+    await writeFile(join(sessionCacheDir(), piece.name), '{broken')
+    const thirdScope = monthScopeForRange(new Date('2026-03-19T00:00:00Z'), new Date('2026-05-21T23:59:59Z'))
+    const third = await loadCache(thirdScope)
+    expect(third.providers.claude!.files['/p/x.jsonl']).toBeUndefined()
+    evictShardMemo(Date.now(), 0)
+    expect(shardMemoStats()).toEqual({ entries: 0, bytes: 0 })
+  })
+
   it('rewrites only the pieces that changed, and keeps full-load order', async () => {
     await publish({ '/p/x.jsonl': fileAt('20', 'x'), '/p/y.jsonl': fileAt('02', 'y'), '/p/w.jsonl': fileAt('03', 'w') })
     const y = await pieceOf('02')

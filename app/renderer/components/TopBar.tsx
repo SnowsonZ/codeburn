@@ -83,6 +83,8 @@ export function TopBar({
   configSource,
   onConfigSelect,
   projectScope,
+  deviceScope,
+  accountScope,
 }: {
   title: ReactNode
   /** In-app Back/Forward history (drill-through restores filters, sort,
@@ -105,6 +107,10 @@ export function TopBar({
   onConfigSelect: (id: string) => void
   /** Host-supplied project scope control (the IDE's workspace switch). */
   projectScope?: ReactNode
+  /** Multi-device scope control. */
+  deviceScope?: ReactNode
+  /** Multi-account scope control. */
+  accountScope?: ReactNode
 }) {
   return (
     <div className="bar">
@@ -116,6 +122,8 @@ export function TopBar({
       <SegTabs options={periodOptions()} value={customRange ? '' : period} onChange={onPeriodChange} />
       <CalendarPop value={customRange} onSelect={onRangeSelect} />
       <ProviderPop value={provider} label={providerLabel} options={providerOptions} onSelect={onProviderSelect} />
+      {deviceScope}
+      {accountScope}
       {claudeConfigs && <ConfigPicker configs={claudeConfigs} value={configSource} onSelect={onConfigSelect} />}
     </div>
   )

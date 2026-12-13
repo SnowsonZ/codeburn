@@ -1,0 +1,1808 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodeBurn 全方位多设备架构设计</title>
+<style>
+  :root {
+    --bg: #f4f3ef;
+    --surface: #ffffff;
+    --well: #eceae3;
+    --well-hover: #e5e2d9;
+    --ink: #141416;
+    --ink-2: #47474d;
+    --muted: #71717a;
+    --line: rgba(20, 20, 22, 0.09);
+    --line-strong: rgba(20, 20, 22, 0.16);
+    --accent: #e8590c;
+    --accent-ink: #c2410c;
+    --accent-soft: rgba(232, 89, 12, 0.08);
+    --ok: #0f7455;
+    --ok-soft: rgba(15, 116, 85, 0.10);
+    --blue: #2a66c4;
+    --blue-soft: rgba(42, 102, 196, 0.10);
+    --amber: #a16207;
+    --amber-soft: rgba(161, 98, 7, 0.11);
+    --nav-bg: rgba(244, 243, 239, 0.84);
+    --code-inline: rgba(20, 20, 22, 0.055);
+    --code-block: #f7f6f2;
+    --syn-kw: #c2410c;
+    --syn-type: #2a66c4;
+    --syn-str: #0f7455;
+    --syn-cmt: #71717a;
+    --shadow-sm: 0 1px 2px rgba(20, 20, 22, 0.04);
+    --sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    --ease: cubic-bezier(0.2, 0, 0, 1);
+    color-scheme: light;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    html[data-theme="auto"] {
+      --bg: #0e0e10;
+      --surface: #161619;
+      --well: #1f1f24;
+      --well-hover: #27272d;
+      --ink: #f4f4f5;
+      --ink-2: #b4b4bc;
+      --muted: #82828d;
+      --line: rgba(255, 255, 255, 0.085);
+      --line-strong: rgba(255, 255, 255, 0.16);
+      --accent: #f2701c;
+      --accent-ink: #fb923c;
+      --accent-soft: rgba(242, 112, 28, 0.14);
+      --ok: #3ecf8e;
+      --ok-soft: rgba(62, 207, 142, 0.12);
+      --blue: #7aa8f8;
+      --blue-soft: rgba(122, 168, 248, 0.13);
+      --amber: #e8b93e;
+      --amber-soft: rgba(232, 185, 62, 0.13);
+      --nav-bg: rgba(14, 14, 16, 0.84);
+      --code-inline: rgba(255, 255, 255, 0.08);
+      --code-block: #111114;
+      --syn-kw: #fb923c;
+      --syn-type: #7aa8f8;
+      --syn-str: #3ecf8e;
+      --syn-cmt: #7e7e8a;
+      --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32);
+      color-scheme: dark;
+    }
+  }
+
+  html[data-theme="dark"] {
+    --bg: #0e0e10;
+    --surface: #161619;
+    --well: #1f1f24;
+    --well-hover: #27272d;
+    --ink: #f4f4f5;
+    --ink-2: #b4b4bc;
+    --muted: #82828d;
+    --line: rgba(255, 255, 255, 0.085);
+    --line-strong: rgba(255, 255, 255, 0.16);
+    --accent: #f2701c;
+    --accent-ink: #fb923c;
+    --accent-soft: rgba(242, 112, 28, 0.14);
+    --ok: #3ecf8e;
+    --ok-soft: rgba(62, 207, 142, 0.12);
+    --blue: #7aa8f8;
+    --blue-soft: rgba(122, 168, 248, 0.13);
+    --amber: #e8b93e;
+    --amber-soft: rgba(232, 185, 62, 0.13);
+    --nav-bg: rgba(14, 14, 16, 0.84);
+    --code-inline: rgba(255, 255, 255, 0.08);
+    --code-block: #111114;
+    --syn-kw: #fb923c;
+    --syn-type: #7aa8f8;
+    --syn-str: #3ecf8e;
+    --syn-cmt: #7e7e8a;
+    --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32);
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+    text-wrap: pretty;
+  }
+
+  /* Inline code: clean tint, NO heavy pill border */
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    background: var(--code-inline);
+    color: var(--ink);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+
+  /* Sticky Glass Topbar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    height: 56px;
+    background: var(--nav-bg);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .topbar-inner {
+    max-width: 1180px;
+    height: 100%;
+    margin: 0 auto;
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    text-decoration: none;
+    color: var(--ink);
+    font-weight: 600;
+    font-size: 14px;
+    letter-spacing: -0.01em;
+    flex-shrink: 0;
+  }
+
+  .brand img {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    display: block;
+  }
+
+  .brand-sep {
+    color: var(--muted);
+    font-weight: 400;
+  }
+
+  .brand-sub {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+
+  .topnav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0 auto;
+    overflow-x: auto;
+  }
+
+  .topnav a {
+    text-decoration: none;
+    color: var(--muted);
+    font-size: 12.5px;
+    padding: 5px 9px;
+    border-radius: 6px;
+    white-space: nowrap;
+    transition: color 140ms var(--ease), background 140ms var(--ease);
+  }
+
+  .topnav a:hover {
+    color: var(--ink);
+    background: var(--well);
+  }
+
+  .topnav a span {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent-ink);
+    margin-right: 4px;
+  }
+
+  .theme-seg {
+    display: inline-flex;
+    background: var(--well);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 2px;
+    flex-shrink: 0;
+  }
+
+  .theme-seg button {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: color 140ms var(--ease), background 140ms var(--ease);
+  }
+
+  .theme-seg button:hover { color: var(--ink); }
+
+  .theme-seg button[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  /* Main Container */
+  .wrap {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 44px 24px 88px;
+  }
+
+  /* Editorial Hero */
+  .hero {
+    padding-bottom: 32px;
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 14px;
+  }
+
+  .eyebrow-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .hero h1 {
+    margin: 0 0 14px;
+    font-size: clamp(32px, 3.8vw, 44px);
+    line-height: 1.15;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    color: var(--ink);
+  }
+
+  .hero-lead {
+    margin: 0;
+    max-width: 760px;
+    font-size: 16px;
+    line-height: 1.7;
+    color: var(--ink-2);
+  }
+
+  /* 4-column Pillars Bento */
+  .pillars {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin: 28px 0 48px;
+  }
+
+  .pillar {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .pillar-k {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--accent-ink);
+    margin-bottom: 6px;
+  }
+
+  .pillar-v {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+    margin-bottom: 4px;
+  }
+
+  .pillar-d {
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+
+  /* Sections */
+  section {
+    padding-top: 44px;
+    border-top: 1px solid var(--line);
+    margin-top: 44px;
+    scroll-margin-top: 72px;
+  }
+
+  section:first-of-type {
+    margin-top: 0;
+  }
+
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+
+  .sec-num {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent-ink);
+    background: var(--accent-soft);
+    padding: 2px 8px;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+
+  .sec-head h2 {
+    margin: 0;
+    font-size: 23px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+  }
+
+  .subhead {
+    margin: 28px 0 12px;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    scroll-margin-top: 72px;
+  }
+
+  .subhead-tag {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+
+  .intro-p {
+    margin: 0 0 16px;
+    color: var(--ink-2);
+    max-width: 820px;
+  }
+
+  /* Grids & Cards */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .card-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .card h4 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.35;
+  }
+
+  .card p {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.65;
+    color: var(--ink-2);
+  }
+
+  .card-foot {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+
+  /* Goal / Constraint Cards */
+  .goal-num {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-ink);
+    letter-spacing: 0.04em;
+  }
+
+  /* Badges */
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .badge-ok { background: var(--ok-soft); color: var(--ok); }
+  .badge-blue { background: var(--blue-soft); color: var(--blue); }
+  .badge-amber { background: var(--amber-soft); color: var(--amber); }
+  .badge-accent { background: var(--accent-soft); color: var(--accent-ink); }
+  .badge-muted { background: var(--well); color: var(--muted); }
+
+  /* Full-width Architecture Diagram Stage */
+  .diagram-stage {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+    margin: 14px 0 24px;
+  }
+
+  .diagram-viewport {
+    padding: 12px;
+    overflow-x: auto;
+    background: #f8fafc;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    html[data-theme="auto"] .diagram-viewport { background: #0f172a; }
+  }
+  html[data-theme="dark"] .diagram-viewport { background: #0f172a; }
+
+  /* Topology Comparison Cards */
+  .cmp-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .cmp-card.recommended {
+    border-top: 2px solid var(--accent);
+  }
+
+  .cmp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .cmp-head h4 {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 600;
+  }
+
+  .cmp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .cmp-row {
+    display: grid;
+    grid-template-columns: 118px minmax(0, 1fr);
+    gap: 10px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    align-items: baseline;
+  }
+
+  .cmp-row dt {
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .cmp-row dd {
+    margin: 0;
+    color: var(--ink-2);
+  }
+
+  /* Code Window */
+  .code-win {
+    background: var(--code-block);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .code-bar {
+    padding: 9px 14px;
+    background: var(--well);
+    border-bottom: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .code-win pre {
+    margin: 0;
+    padding: 16px 18px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink);
+  }
+
+  .kw { color: var(--syn-kw); font-weight: 600; }
+  .tp { color: var(--syn-type); }
+  .st { color: var(--syn-str); }
+  .cm { color: var(--syn-cmt); }
+
+  /* Data Model Split */
+  .model-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* AccountResolver Pipeline */
+  .pipe-step {
+    position: relative;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 16px 16px;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pipe-k {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-ink);
+  }
+
+  .pipe-step h4 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 600;
+  }
+
+  .pipe-step p, .pipe-step li {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--ink-2);
+  }
+
+  .pipe-list {
+    margin: 4px 0 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: auto;
+    padding-top: 6px;
+  }
+
+  .chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--well);
+    color: var(--ink-2);
+  }
+
+  /* Clean Tables */
+  .table-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow-x: auto;
+    box-shadow: var(--shadow-sm);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    line-height: 1.6;
+  }
+
+  th, td {
+    padding: 11px 16px;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--line);
+  }
+
+  tr:last-child td { border-bottom: 0; }
+
+  th {
+    background: var(--well);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  td { color: var(--ink-2); }
+
+  /* Info Strip */
+  .info-strip {
+    margin-top: 12px;
+    padding: 12px 16px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 20px;
+    align-items: center;
+    font-size: 13.5px;
+    color: var(--ink-2);
+  }
+
+  /* API Catalog Rows */
+  .api-list {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .api-row {
+    display: grid;
+    grid-template-columns: 62px minmax(280px, 38%) minmax(0, 1fr);
+    gap: 14px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    align-items: baseline;
+    font-size: 13.5px;
+  }
+
+  .api-row:last-child { border-bottom: 0; }
+
+  .method {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-align: center;
+    padding: 2px 6px;
+    border-radius: 5px;
+  }
+
+  .method-get { background: var(--ok-soft); color: var(--ok); }
+  .method-post { background: var(--blue-soft); color: var(--blue); }
+
+  .api-path {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--ink);
+    word-break: break-all;
+  }
+
+  .api-desc { color: var(--ink-2); line-height: 1.55; }
+
+  /* Engine Flow Banner */
+  .engine-banner {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow-sm);
+    margin-bottom: 16px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .engine-col h4 {
+    margin: 0 0 6px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .engine-col p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--ink-2);
+  }
+
+  /* Boundary Callout Cards */
+  .boundary-strip {
+    margin-top: 16px;
+    padding: 16px 18px;
+    border-radius: 10px;
+    background: var(--well);
+    border: 1px solid var(--line);
+  }
+
+  .boundary-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--amber);
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Widget Schema Bar */
+  .schema-bar {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .schema-item {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .schema-item > code {
+    display: inline-block;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--accent-ink);
+    background: var(--accent-soft);
+    margin-bottom: 6px;
+  }
+
+  .schema-item p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-2);
+  }
+
+  .bullet-list {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13.5px;
+    color: var(--ink-2);
+  }
+
+  /* Milestones */
+  .milestone {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .milestone-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .milestone-head h4 {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 600;
+  }
+
+  .milestone-block-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+
+  .milestone p {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.6;
+    color: var(--ink-2);
+  }
+
+  .decision-card {
+    margin-top: 16px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-top: 2px solid var(--accent);
+    border-radius: 10px;
+    padding: 18px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .decision-card h4 {
+    margin: 0 0 4px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .decision-card p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--ink-2);
+  }
+
+  /* Responsive */
+  @media (max-width: 1024px) {
+    .topnav { display: none; }
+    .pillars, .grid-4, .schema-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .model-split, .engine-banner, .grid-3 { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  @media (max-width: 720px) {
+    .wrap { padding: 28px 16px 56px; }
+    .pillars, .grid-2, .grid-4, .schema-bar { grid-template-columns: minmax(0, 1fr); }
+    .api-row { grid-template-columns: 58px minmax(0, 1fr); }
+    .api-desc { grid-column: 1 / -1; }
+    .cmp-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  }
+
+  @media print {
+    body { background: #ffffff; color: #141416; }
+    .topbar { display: none; }
+    .wrap { padding: 0; max-width: none; }
+    .card, .pillar, .diagram-stage, .cmp-card, .milestone, .table-card, .api-list {
+      box-shadow: none;
+      break-inside: avoid;
+    }
+  }
+</style>
+<style>
+figure#cb-arch-doc{--htd-canvas:#f8fafc;--htd-grid:#e2e8f0;--htd-text:#0f172a;--htd-secondary:#617188;--htd-border:#dce4ee;--htd-edge:#697b91;--htd-blue:#315faf;--htd-green:#22815f;--htd-violet:#7955b5;--htd-amber:#a87624;--htd-tint:0.065;--htd-zone:0.024;--htd-grid-opacity:0.64;color-scheme:light;margin:0;width:100%;background:var(--htd-canvas)}
+figure#cb-arch-doc>svg{display:block;width:100%;height:auto}
+@media(prefers-color-scheme:dark){figure#cb-arch-doc[data-theme="auto"]{--htd-canvas:#0f172a;--htd-grid:#1e293b;--htd-text:#e2e8f0;--htd-secondary:#9aaac0;--htd-border:#2b3850;--htd-edge:#8b9bb2;--htd-blue:#81aaf0;--htd-green:#6bcba6;--htd-violet:#bca2eb;--htd-amber:#e0b979;--htd-tint:0.095;--htd-zone:0.035;--htd-grid-opacity:0.8;color-scheme:dark}}
+figure#cb-arch-doc[data-theme="dark"]{--htd-canvas:#0f172a;--htd-grid:#1e293b;--htd-text:#e2e8f0;--htd-secondary:#9aaac0;--htd-border:#2b3850;--htd-edge:#8b9bb2;--htd-blue:#81aaf0;--htd-green:#6bcba6;--htd-violet:#bca2eb;--htd-amber:#e0b979;--htd-tint:0.095;--htd-zone:0.035;--htd-grid-opacity:0.8;color-scheme:dark}
+</style>
+<script>
+(function(){
+  try {
+    var params = new URLSearchParams(window.location.search);
+    var t = params.get('theme');
+    if (t === 'light' || t === 'dark' || t === 'auto') {
+      document.documentElement.setAttribute('data-theme', t);
+    }
+  } catch (e) {}
+})();
+</script>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#top">
+      <img src="data:image/png;base64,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" alt="CodeBurn">
+      <span>CodeBurn</span>
+      <span class="brand-sep">/</span>
+      <span class="brand-sub">Multi-Device Spec</span>
+    </a>
+    <nav class="topnav" aria-label="章节导航">
+      <a href="#sec-1"><span>01</span>概述</a>
+      <a href="#sec-2"><span>02</span>架构</a>
+      <a href="#sec-3"><span>03</span>模型</a>
+      <a href="#sec-4"><span>04</span>Hub</a>
+      <a href="#sec-5"><span>05</span>全页面</a>
+      <a href="#sec-6"><span>06</span>小组件</a>
+      <a href="#sec-7"><span>07</span>里程碑</a>
+    </nav>
+    <div class="theme-seg" role="group" aria-label="主题切换">
+      <button type="button" data-set-theme="auto" aria-pressed="true">自动</button>
+      <button type="button" data-set-theme="light" aria-pressed="false">浅色</button>
+      <button type="button" data-set-theme="dark" aria-pressed="false">深色</button>
+    </div>
+  </div>
+</header>
+
+<div class="wrap" id="top">
+  <header class="hero">
+    <div class="eyebrow"><span class="eyebrow-dot"></span>ARCHITECTURE SPECIFICATION · HOME HUB-AND-SPOKE</div>
+    <h1>CodeBurn 全方位多设备架构设计</h1>
+    <p class="hero-lead">基于 24 小时在线的 <code>home</code> 主聚合点与各端本地持久化镜像，将 CodeBurn 从单机统计 + 局域网总额对比，升级为覆盖全 10 页面、CLI、菜单栏及 Mac / iPhone 小组件的全量多设备遥测与正交筛选体系。</p>
+
+    <div class="pillars">
+      <div class="pillar">
+        <div class="pillar-k">Topology</div>
+        <div class="pillar-v">24h Home Hub</div>
+        <div class="pillar-d">Tailscale 私网统一聚合，解决笔记本关机、合盖错峰在线与 iPhone 常连</div>
+      </div>
+      <div class="pillar">
+        <div class="pillar-k">Read Path</div>
+        <div class="pillar-v">Local-First 镜像</div>
+        <div class="pillar-d">全设备增量事实落盘本地，10 个页面与 Mac 小组件零跨网、离线可用</div>
+      </div>
+      <div class="pillar">
+        <div class="pillar-k">Dimensions</div>
+        <div class="pillar-v">Device × Account</div>
+        <div class="pillar-d">统一 <code>AccountResolver</code> 与跨设备去重，与周期、Provider、项目正交筛选</div>
+      </div>
+      <div class="pillar">
+        <div class="pillar-k">Widgets</div>
+        <div class="pillar-v">Mac + iPhone v2</div>
+        <div class="pillar-d">256KB 快照 + <code>AppIntent</code> 与 Scriptable 参数筛选，去重多账号额度</div>
+      </div>
+    </div>
+  </header>
+
+  <section id="sec-1">
+    <div class="sec-head">
+      <span class="sec-num">01</span>
+      <h2>概述与目标</h2>
+    </div>
+
+    <h3 class="subhead" id="sec-1-1">1.1 背景与现状诊断 <span class="subhead-tag">AS-IS AUDIT</span></h3>
+    <p class="intro-p">当前多设备能力基于 <code>src/sharing/</code> 的局域网 P2P 实时拉取模式构建，仅能满足“同一时刻在线设备之间的总额对比”，存在 4 个结构性缺口：</p>
+    <div class="grid-2">
+      <article class="card">
+        <div class="card-title-row">
+          <h4>桌面端展示高度受限</h4>
+          <span class="badge badge-amber">仅 Overview Hero</span>
+        </div>
+        <p>开启 <code>Combined</code> 后，仅 Overview 顶部 Hero 显示合并总额、Calls、未去重 Sessions、Token 分解和分设备金额；同页其余模块（昨日/7 日均值、热力图、效率评分、MTD、每日图表、Workflow、Coach、Signals、Yield、RoutingWhatIf、模型表、最贵会话、活动分布、IdentitySplit）、侧栏底栏、每日预算横幅及其余 9 个页面全部仍只读本机数据。</p>
+        <div class="card-foot">app/renderer/sections/Overview.tsx · App.tsx</div>
+      </article>
+
+      <article class="card">
+        <div class="card-title-row">
+          <h4>macOS / iPhone 小组件仅限本机</h4>
+          <span class="badge badge-amber">单机隔离</span>
+        </div>
+        <p>后台串行拉取本机 CLI 与 <code>QuotaService</code> 写入 32KB <code>snapshot.json</code>；macOS 小组件与 iPhone 桥接服务均不感知远端设备，且 iPhone 依赖单台工作 Mac 保持唤醒才能更新。</p>
+        <div class="card-foot">app/electron/widget-snapshot.ts · mac/Widgets · ios/scriptable</div>
+      </article>
+
+      <article class="card">
+        <div class="card-title-row">
+          <h4>传输与强脱敏边界限制</h4>
+          <span class="badge badge-muted">实时拉取无缓存</span>
+        </div>
+        <p>仅暴露 <code>/api/usage</code> 且默认空闲 10 分钟停服；双端调用 <code>sanitizeForSharing()</code> 剥离了 <code>topProjects</code>、<code>topSessions</code>、<code>byBranch</code>、<code>pullRequests</code>、<code>identities</code>、<code>liveSessions</code> 与时间线会话明细；CLI 与桌面端强制禁止合并模式与 Provider/项目筛选共存。</p>
+        <div class="card-foot">src/sharing/share-server.ts · sanitize.ts · src/main.ts</div>
+      </article>
+
+      <article class="card">
+        <div class="card-title-row">
+          <h4>账号归因覆盖不全</h4>
+          <span class="badge badge-muted">仅 Claude</span>
+        </div>
+        <p>目前仅 Claude 具备会话级账号归因；Codex、ZCode/BigModel、Antigravity 等其他 Provider 在会话缓存中无账号字段，<code>QuotaService</code> 也按 Provider 单例返回当前登录态额度。</p>
+        <div class="card-foot">src/claude-identity.ts · app/electron/quota/index.ts</div>
+      </article>
+    </div>
+
+    <h3 class="subhead" id="sec-1-2">1.2 设计目标与约束 <span class="subhead-tag">TARGET &amp; GUARDRAILS</span></h3>
+    <div class="grid-3">
+      <div class="card">
+        <span class="goal-num">GOAL 01</span>
+        <h4>全功能保留与全设备覆盖</h4>
+        <p>保留现有全部 10 个页面及下钻能力、CLI 全报告、macOS 菜单栏、Mac 桌面小组件与 iPhone 小组件，全面升级为多设备数据视角。</p>
+      </div>
+      <div class="card">
+        <span class="goal-num">GOAL 02</span>
+        <h4>正交多维筛选</h4>
+        <p>全站与小组件均支持按 <strong>设备（Device）</strong> 与 <strong>账号（Account）</strong> 筛选，并与时间窗口、Provider、项目过滤正交组合。</p>
+      </div>
+      <div class="card">
+        <span class="goal-num">GOAL 03</span>
+        <h4>自用可信隐私边界</h4>
+        <p>多设备均为本人自用可信设备，允许同步项目名、分支、PR 链接与会话统计元数据；<strong>仍严格禁止</strong>同步 prompt 正文、代码 diff、敏感命令与明文凭据。</p>
+      </div>
+      <div class="card">
+        <span class="goal-num">GOAL 04</span>
+        <h4>Tailscale 私网与错峰在线</h4>
+        <p>所有设备接入同一 Tailscale 私网，以 24 小时常在线的 <code>home</code> 节点为主聚合点，解决笔记本合盖错峰与手机 24h 可用问题。</p>
+      </div>
+      <div class="card">
+        <span class="goal-num">GOAL 05</span>
+        <h4>账号体系前瞻扩展</h4>
+        <p>优先覆盖 Claude、Codex、ZCode/BigModel、Antigravity，并支持规则映射以平滑扩展 <code>opencode</code>、<code>pi</code> 等；历史无法反推者归为 <code>unattributed</code> 或设备默认账号。</p>
+      </div>
+      <div class="card">
+        <span class="goal-num">GOAL 06</span>
+        <h4>小组件聚焦与增强</h4>
+        <p>Mac 与 iPhone 小组件继续聚焦 Codex、ZCode、Antigravity 的今日用量、7 天趋势与套餐额度，升级为多设备合并、去重多账号额度与独立筛选。</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-2">
+    <div class="sec-head">
+      <span class="sec-num">02</span>
+      <h2>总体架构与拓扑选型</h2>
+    </div>
+
+    <h3 class="subhead" id="sec-2-1">2.1 总体架构与数据流图 <span class="subhead-tag">SYSTEM ARCHITECTURE</span></h3>
+    <div class="diagram-stage">
+      <div class="diagram-viewport">
+        <figure class="htd" id="cb-arch-doc" data-theme="auto">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1168 680" width="1168" height="680" role="img" aria-labelledby="cb-arch-doc--title cb-arch-doc--desc" font-family="&quot;PingFang SC&quot;,&quot;Hiragino Sans GB&quot;,&quot;Microsoft YaHei&quot;,sans-serif">
+  <title id="cb-arch-doc--title">CodeBurn 多设备总体架构与数据流</title>
+  <desc id="cb-arch-doc--desc">工作设备在本地完成日志解析、账号归因与镜像缓存，通过增量同步器与 24 小时在线的 home 主聚合点互通；桌面端、CLI、菜单栏及 macOS 小组件读取本地持久化镜像，iPhone 小组件通过 Tailscale HTTPS 直连 home 获取多设备与去重额度。</desc>
+  <defs>
+    <marker id="cb-arch-doc--arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1 7 4 1 7Z" fill="var(--htd-edge)" />
+    </marker>
+    <marker id="cb-arch-doc--arrow-blue" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1 7 4 1 7Z" fill="var(--htd-blue)" />
+    </marker>
+    <marker id="cb-arch-doc--async" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="m1 1 6 3-6 3" fill="none" stroke="var(--htd-amber)" stroke-width="1.2" />
+    </marker>
+    <pattern id="cb-arch-doc--grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="var(--htd-grid)" stroke-width="0.6" />
+    </pattern>
+  </defs>
+
+  <rect width="1168" height="680" fill="var(--htd-canvas)" />
+  <rect width="1168" height="680" fill="url(#cb-arch-doc--grid)" opacity="var(--htd-grid-opacity)" data-htd-grid="true" display="none" />
+
+
+  <text x="24" y="34" fill="var(--htd-text)" font-size="16" font-weight="600">CodeBurn 多设备总体架构与数据流</text>
+  <text x="1144" y="34" fill="var(--htd-secondary)" text-anchor="end" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="0.8">HOME HUB-AND-SPOKE · LOCAL MIRROR · TAILSCALE</text>
+
+
+  <rect x="24" y="56" width="440" height="572" rx="10" fill="var(--htd-secondary)" fill-opacity="var(--htd-zone)" stroke="var(--htd-border)" stroke-width="1" />
+  <text x="40" y="80" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="0.9">01 · WORK DEVICES (SPOKES)</text>
+  <text x="448" y="80" fill="var(--htd-secondary)" text-anchor="end" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="0.9">LOCAL-FIRST</text>
+
+
+  <rect x="544" y="56" width="344" height="572" rx="10" fill="var(--htd-secondary)" fill-opacity="var(--htd-zone)" stroke="var(--htd-border)" stroke-width="1" />
+  <text x="560" y="80" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="0.9">02 · HOME HUB (24H)</text>
+  <text x="872" y="80" fill="var(--htd-secondary)" text-anchor="end" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="0.9">TAILSCALE SERVE</text>
+
+
+  <rect x="956" y="56" width="188" height="572" rx="10" fill="var(--htd-secondary)" fill-opacity="var(--htd-zone)" stroke="var(--htd-border)" stroke-width="1" />
+  <text x="972" y="80" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="0.9">03 · MOBILE</text>
+  <text x="1128" y="80" fill="var(--htd-secondary)" text-anchor="end" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="0.9">24H</text>
+
+
+  <path d="M256 148H216" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="236" y="138" fill="var(--htd-secondary)" text-anchor="middle" font-size="10.5">归因</text>
+
+  <path d="M129 192V248" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="139" y="224" fill="var(--htd-secondary)" font-size="11">写入事实</text>
+
+  <path d="M367 192V248" marker-end="url(#cb-arch-doc--async)" fill="none" stroke="var(--htd-amber)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 4" />
+  <text x="377" y="224" fill="var(--htd-secondary)" font-size="11">Quota 快照</text>
+
+  <path d="M256 290H288" marker-end="url(#cb-arch-doc--async)" fill="none" stroke="var(--htd-amber)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 4" />
+  <text x="272" y="282" fill="var(--htd-secondary)" text-anchor="middle" font-size="10">Push</text>
+
+  <path d="M288 332H256" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="272" y="348" fill="var(--htd-secondary)" text-anchor="middle" font-size="10">Pull</text>
+
+  <path d="M149 372V424" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="160" y="402" fill="var(--htd-secondary)" font-size="11">本地读取（零跨网）</text>
+
+  <path d="M139 496V536" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <path d="M349 496V536" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+
+
+  <path d="M446 288H494V134H562" marker-end="url(#cb-arch-doc--async)" fill="none" stroke="var(--htd-amber)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 4" />
+  <text x="504" y="124" fill="var(--htd-secondary)" text-anchor="middle" font-size="11">增量 Push</text>
+
+  <path d="M562 164H514V332H446" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="504" y="350" fill="var(--htd-secondary)" text-anchor="middle" font-size="11">增量 Pull</text>
+
+
+  <path d="M620 192V248" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <path d="M652 248V192" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="662" y="224" fill="var(--htd-secondary)" font-size="11">幂等读写</text>
+
+  <path d="M796 192V248" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="806" y="224" fill="var(--htd-secondary)" font-size="11">上报快照</text>
+
+  <path d="M636 396V468" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="646" y="436" fill="var(--htd-secondary)" font-size="11">全设备用量</text>
+
+  <path d="M796 396V468" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="806" y="436" fill="var(--htd-secondary)" font-size="11">去重额度</text>
+
+
+  <path d="M870 522H972" marker-end="url(#cb-arch-doc--arrow-blue)" fill="none" stroke="var(--htd-blue)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="921" y="512" fill="var(--htd-secondary)" text-anchor="middle" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">HTTPS</text>
+  <text x="921" y="538" fill="var(--htd-secondary)" text-anchor="middle" font-size="11">筛选查询</text>
+
+  <path d="M1036 468V388" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <path d="M1064 388V468" marker-end="url(#cb-arch-doc--arrow)" fill="none" stroke="var(--htd-edge)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+  <text x="1074" y="432" fill="var(--htd-secondary)" font-size="11">缓存</text>
+
+
+
+  <g transform="translate(42 104)">
+    <rect width="174" height="88" rx="8" fill="var(--htd-green)" fill-opacity="var(--htd-tint)" stroke="var(--htd-green)" stroke-width="1.35" />
+    <text x="12" y="28" fill="var(--htd-text)" font-size="15" font-weight="600">本地日志解析</text>
+    <text x="12" y="50" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10">providers → session/daily</text>
+    <text x="12" y="70" fill="var(--htd-secondary)" font-size="10.5">Yield 归因 · Optimize 扫描</text>
+  </g>
+
+
+  <g transform="translate(256 104)">
+    <rect width="190" height="88" rx="8" fill="var(--htd-amber)" fill-opacity="var(--htd-tint)" stroke="var(--htd-amber)" stroke-width="1.35" />
+    <text x="13" y="28" fill="var(--htd-text)" font-size="15" font-weight="600">账号与额度采集</text>
+    <text x="13" y="50" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">AccountResolver</text>
+    <text x="13" y="70" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10">Claude · Codex · ZCode · AGY</text>
+  </g>
+
+
+  <g transform="translate(42 248)">
+    <rect width="214" height="124" rx="8" fill="var(--htd-violet)" fill-opacity="var(--htd-tint)" stroke="var(--htd-violet)" stroke-width="1.35" />
+    <text x="14" y="30" fill="var(--htd-text)" font-size="15" font-weight="600">本地镜像与缓存</text>
+    <text x="14" y="56" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="11">session / daily-cache</text>
+    <text x="14" y="78" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="11">mirrors/&lt;deviceId&gt;/</text>
+    <text x="14" y="102" fill="var(--htd-secondary)" font-size="11">本机实时 + 他机持久化镜像</text>
+  </g>
+
+
+  <g transform="translate(288 248)">
+    <rect width="158" height="124" rx="8" fill="var(--htd-amber)" fill-opacity="var(--htd-tint)" stroke="var(--htd-amber)" stroke-width="1.35" />
+    <text x="14" y="30" fill="var(--htd-text)" font-size="15" font-weight="600">增量同步器</text>
+    <text x="14" y="56" fill="var(--htd-secondary)" font-size="11">1–3 min · 幂等单写</text>
+    <text x="14" y="78" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="11">suspend / resume</text>
+    <text x="14" y="100" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="11">will-quit flush</text>
+  </g>
+
+
+  <g transform="translate(42 424)">
+    <rect width="404" height="72" rx="8" fill="var(--htd-green)" fill-opacity="var(--htd-tint)" stroke="var(--htd-green)" stroke-width="1.35" />
+    <text x="16" y="27" fill="var(--htd-text)" font-size="15" font-weight="600">统一汇聚分析引擎</text>
+    <text x="16" y="46" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">parseAllSessions · buildDurablePeriod · 跨设备去重</text>
+    <text x="16" y="62" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10">--device × --account × --provider × --project 正交筛选</text>
+  </g>
+
+
+  <g transform="translate(42 536)">
+    <rect width="194" height="76" rx="8" fill="var(--htd-blue)" fill-opacity="var(--htd-tint)" stroke="var(--htd-blue)" stroke-width="1.35" />
+    <text x="14" y="28" fill="var(--htd-text)" font-size="15" font-weight="600">桌面端 / CLI / 菜单栏</text>
+    <text x="14" y="49" fill="var(--htd-secondary)" font-size="11">全 10 页面 · 全局筛选</text>
+    <text x="14" y="65" fill="var(--htd-secondary)" font-size="11">零跨网 · 离线完整可用</text>
+  </g>
+
+
+  <g transform="translate(252 536)">
+    <rect width="194" height="76" rx="8" fill="var(--htd-blue)" fill-opacity="var(--htd-tint)" stroke="var(--htd-blue)" stroke-width="1.35" />
+    <text x="14" y="28" fill="var(--htd-text)" font-size="15" font-weight="600">macOS 桌面小组件</text>
+    <text x="14" y="49" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">snapshot v2 (≤256KB)</text>
+    <text x="14" y="65" fill="var(--htd-secondary)" font-size="11">AppIntent 设备/账号筛选</text>
+  </g>
+
+
+
+  <g transform="translate(562 104)">
+    <rect width="308" height="88" rx="8" fill="var(--htd-blue)" fill-opacity="var(--htd-tint)" stroke="var(--htd-blue)" stroke-width="1.35" />
+    <text x="16" y="29" fill="var(--htd-text)" font-size="15" font-weight="600">codeburn hub 同步网关</text>
+    <text x="16" y="52" fill="var(--htd-secondary)" font-size="11">Tailscale HTTPS · Bearer / 指纹鉴权</text>
+    <text x="16" y="71" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">hubs[] 配置预留多节点扩展</text>
+  </g>
+
+
+  <g transform="translate(562 248)">
+    <rect width="148" height="148" rx="8" fill="var(--htd-violet)" fill-opacity="var(--htd-tint)" stroke="var(--htd-violet)" stroke-width="1.35" />
+    <text x="14" y="30" fill="var(--htd-text)" font-size="15" font-weight="600">分区镜像库</text>
+    <text x="14" y="58" fill="var(--htd-secondary)" font-size="11">按 deviceId 分区</text>
+    <text x="14" y="80" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">sessions / daily</text>
+    <text x="14" y="100" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">yield / optimize</text>
+    <text x="14" y="124" fill="var(--htd-secondary)" font-size="11">合盖/离线历史常驻</text>
+  </g>
+
+
+  <g transform="translate(722 248)">
+    <rect width="148" height="148" rx="8" fill="var(--htd-green)" fill-opacity="var(--htd-tint)" stroke="var(--htd-green)" stroke-width="1.35" />
+    <text x="14" y="30" fill="var(--htd-text)" font-size="15" font-weight="600">Quota 去重聚合</text>
+    <text x="14" y="58" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">provider × account</text>
+    <text x="14" y="82" fill="var(--htd-secondary)" font-size="11">跨设备取最新健康值</text>
+    <text x="14" y="106" fill="var(--htd-secondary)" font-size="11">支持 home 直连刷新</text>
+  </g>
+
+
+  <g transform="translate(562 468)">
+    <rect width="308" height="108" rx="8" fill="var(--htd-blue)" fill-opacity="var(--htd-tint)" stroke="var(--htd-blue)" stroke-width="1.35" />
+    <text x="16" y="30" fill="var(--htd-text)" font-size="15" font-weight="600">小组件与按需诊断接口</text>
+    <text x="16" y="54" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">/codeburn-snapshot?device&amp;account</text>
+    <text x="16" y="73" fill="var(--htd-secondary)" font-family="ui-monospace,&quot;SFMono-Regular&quot;,Menlo,Consolas,monospace" font-size="10.5">/codeburn-usage · /codeburn-quota</text>
+    <text x="16" y="94" fill="var(--htd-secondary)" font-size="11">在线设备 session-why 透明代理</text>
+  </g>
+
+
+
+  <g transform="translate(972 276)">
+    <rect width="156" height="112" rx="8" fill="var(--htd-violet)" fill-opacity="var(--htd-tint)" stroke="var(--htd-violet)" stroke-width="1.35" />
+    <text x="14" y="30" fill="var(--htd-text)" font-size="15" font-weight="600">手机本地缓存</text>
+    <text x="14" y="58" fill="var(--htd-secondary)" font-size="11">断网/休眠降级展示</text>
+    <text x="14" y="82" fill="var(--htd-secondary)" font-size="11">保留上次同步时间</text>
+  </g>
+
+
+  <g transform="translate(972 468)">
+    <rect width="156" height="108" rx="8" fill="var(--htd-blue)" fill-opacity="var(--htd-tint)" stroke="var(--htd-blue)" stroke-width="1.35" />
+    <text x="14" y="30" fill="var(--htd-text)" font-size="15" font-weight="600">iPhone 小组件</text>
+    <text x="14" y="54" fill="var(--htd-secondary)" font-size="11">Scriptable 三卡片</text>
+    <text x="14" y="74" fill="var(--htd-secondary)" font-size="11">Parameter 设备/账号</text>
+    <text x="14" y="94" fill="var(--htd-secondary)" font-size="11">24h 直连 home</text>
+  </g>
+
+
+  <g transform="translate(24 646)">
+    <rect x="0" y="2" width="12" height="12" rx="3" fill="var(--htd-blue)" fill-opacity="var(--htd-tint)" stroke="var(--htd-blue)" stroke-width="1.35" />
+    <text x="18" y="12" fill="var(--htd-secondary)" font-size="11">入口 / 接口 / 终端</text>
+
+    <rect x="132" y="2" width="12" height="12" rx="3" fill="var(--htd-green)" fill-opacity="var(--htd-tint)" stroke="var(--htd-green)" stroke-width="1.35" />
+    <text x="150" y="12" fill="var(--htd-secondary)" font-size="11">解析 / 计算 / 聚合</text>
+
+    <rect x="268" y="2" width="12" height="12" rx="3" fill="var(--htd-violet)" fill-opacity="var(--htd-tint)" stroke="var(--htd-violet)" stroke-width="1.35" />
+    <text x="286" y="12" fill="var(--htd-secondary)" font-size="11">持久化镜像 / 缓存</text>
+
+    <rect x="406" y="2" width="12" height="12" rx="3" fill="var(--htd-amber)" fill-opacity="var(--htd-tint)" stroke="var(--htd-amber)" stroke-width="1.35" />
+    <text x="424" y="12" fill="var(--htd-secondary)" font-size="11">采集 / 异步增量同步</text>
+
+    <line x1="564" y1="8" x2="594" y2="8" stroke="var(--htd-edge)" stroke-width="1.5" marker-end="url(#cb-arch-doc--arrow)" />
+    <text x="602" y="12" fill="var(--htd-secondary)" font-size="11">同步 / 本地读写</text>
+
+    <line x1="704" y1="8" x2="734" y2="8" stroke="var(--htd-amber)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#cb-arch-doc--async)" />
+    <text x="742" y="12" fill="var(--htd-secondary)" font-size="11">异步增量推送</text>
+  </g>
+</svg>
+</figure>
+      </div>
+    </div>
+
+    <h3 class="subhead" id="sec-2-2">2.2 拓扑选型：以 <code>home</code> 为主聚合点的 Hub-and-Spoke <span class="subhead-tag">TOPOLOGY DECISION</span></h3>
+    <p class="intro-p">对比纯 P2P Full Mesh，选择 <strong>24h 在线 <code>home</code> Hub + 各端本地持久化镜像</strong>，并在配置层通过 <code>hubs[]</code> 数组预留未来主备多 Hub 扩展能力：</p>
+    <div class="grid-2">
+      <div class="cmp-card recommended">
+        <div class="cmp-head">
+          <h4><code>home</code> 主聚合点 + 本地镜像</h4>
+          <span class="badge badge-accent">推荐方案</span>
+        </div>
+        <dl class="cmp-list">
+          <div class="cmp-row"><dt>关机/合盖同步</dt><dd>A 机合盖前 Push 到 <code>home</code>，B 机随时开机 Pull，完整补齐</dd></div>
+          <div class="cmp-row"><dt>iPhone 24h 可用</dt><dd><code>home</code> 直接托管小组件网关，不受工作笔记本合盖影响</dd></div>
+          <div class="cmp-row"><dt>读路径与离线</dt><dd>全部页面与 Mac 小组件只读本机镜像，零跨网延迟、断网可用</dd></div>
+          <div class="cmp-row"><dt>一致性与冲突</dt><dd>每台设备单写自身 <code>deviceId</code> 分区，幂等 upsert，天然无冲突</dd></div>
+          <div class="cmp-row"><dt>运维复杂度</dt><dd>新设备仅配对 <code>home</code> 一次；<code>hubs[]</code> 预留备节点平滑扩展</dd></div>
+        </dl>
+      </div>
+
+      <div class="cmp-card">
+        <div class="cmp-head">
+          <h4>纯 P2P Full Mesh</h4>
+          <span class="badge badge-muted">不推荐</span>
+        </div>
+        <dl class="cmp-list">
+          <div class="cmp-row"><dt>关机/合盖同步</dt><dd>双方不同时在线则永远无法同步</dd></div>
+          <div class="cmp-row"><dt>iPhone 24h 可用</dt><dd>手机端轮询多机易超时且需在端上重算聚合</dd></div>
+          <div class="cmp-row"><dt>读路径与离线</dt><dd>每次查询实时拉取，离线立即缺失数据</dd></div>
+          <div class="cmp-row"><dt>一致性与冲突</dt><dd>需处理多跳转发、循环同步与版本矢量</dd></div>
+          <div class="cmp-row"><dt>运维复杂度</dt><dd>设备间配对复杂度为 O(N²)</dd></div>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-3">
+    <div class="sec-head">
+      <span class="sec-num">03</span>
+      <h2>核心数据模型与账号归因</h2>
+    </div>
+
+    <h3 class="subhead" id="sec-3-1">3.1 会话与日汇总模型扩展 <span class="subhead-tag">DATA SCHEMA</span></h3>
+    <div class="model-split">
+      <div class="code-win">
+        <div class="code-bar">
+          <span>src/types.ts · src/daily-cache.ts</span>
+          <span>SessionSummary / DailyCache</span>
+        </div>
+<pre><code><span class="cm">// 设备一等维度（本机填自身指纹，远端填源设备）</span>
+device?: {
+  id: <span class="tp">string</span>     <span class="cm">// 稳定设备指纹（SHA-256 前 12 位或证书指纹）</span>
+  name: <span class="tp">string</span>   <span class="cm">// 设备展示名（默认 hostname，可配置别名）</span>
+}
+
+<span class="cm">// 泛化账号维度（兼容并取代仅限 Claude 的 identity）</span>
+account?: {
+  id: <span class="tp">string</span>       <span class="cm">// 脱敏账号 key（不可逆 hash 或规则绑定 id）</span>
+  provider: <span class="tp">string</span> <span class="cm">// 所属 provider</span>
+  label: <span class="tp">string</span>    <span class="cm">// 展示别名（支持自定义覆盖）</span>
+  plan?: <span class="tp">string</span>    <span class="cm">// 套餐等级（Pro / Max / Coding Plan）</span>
+}</code></pre>
+      </div>
+
+      <div class="stack">
+        <div class="card">
+          <div class="card-title-row">
+            <h4>跨设备唯一主键 &amp; 旧缓存兼容</h4>
+            <span class="badge badge-ok">精确会话数</span>
+          </div>
+          <p>全域会话唯一键升级为 <code>(deviceId, provider, sessionId)</code>，彻底替代原 <code>Combined</code> 只能粗暴相加、无法标出精确唯一会话数的问题。读取旧缓存中的 Claude <code>identity</code> 字段时自动映射至 <code>account</code>。</p>
+        </div>
+        <div class="card">
+          <div class="card-title-row">
+            <h4>共享盘重复副本去重</h4>
+            <span class="badge badge-blue">内容指纹</span>
+          </div>
+          <p>若同一 <code>(provider, sessionId)</code> 因同步盘或目录复制出现在多台设备，按 <code>(firstTimestamp, lastTimestamp, totalInputTokens, totalOutputTokens)</code> 内容指纹判定为同一会话副本并只保留最新一份。</p>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="subhead" id="sec-3-2">3.2 可插拔 <code>AccountResolver</code> <span class="subhead-tag">4-STAGE RESOLUTION PIPELINE</span></h3>
+    <p class="intro-p">将原仅服务 Claude 的 <code>src/claude-identity.ts</code> 抽离为 4 级优先级管道，既即时覆盖核心工具，又为未来扩展留足接口：</p>
+    <div class="grid-4">
+      <div class="pipe-step">
+        <span class="pipe-k">PRIORITY 01</span>
+        <h4>会话原生标识</h4>
+        <p>直接读取 Provider 会话日志自带的账号或组织标识字段（若存在）。</p>
+      </div>
+      <div class="pipe-step">
+        <span class="pipe-k">PRIORITY 02</span>
+        <h4>凭据观察日志</h4>
+        <ul class="pipe-list">
+          <li><strong>Claude</strong>：沿用 <code>.claude.json</code> 的 <code>oauthAccount</code></li>
+          <li><strong>Codex</strong>：<code>~/.codex/auth.json</code> 的 <code>account_id</code> 摘要</li>
+          <li><strong>ZCode</strong>：BigModel API Key 短指纹 + 别名</li>
+          <li><strong>AGY</strong>：<code>antigravity-cli</code> 当前账号标识</li>
+        </ul>
+        <div class="chip-row">
+          <span class="chip">account-log.v1.json</span>
+          <span class="chip">不存明文</span>
+        </div>
+      </div>
+      <div class="pipe-step">
+        <span class="pipe-k">PRIORITY 03</span>
+        <h4>显式规则映射</h4>
+        <p>在 <code>config.json</code> 配置 <code>accountRules</code>，按 <code>deviceId + provider / configDir / modelPrefix</code> 绑定账号，后续接入 <code>opencode</code>、<code>pi</code> 等无需改核心模型。</p>
+      </div>
+      <div class="pipe-step">
+        <span class="pipe-k">PRIORITY 04</span>
+        <h4>兜底归类</h4>
+        <p>无法反推账号的存量历史会话标为 <code>unattributed</code>，并支持用户为特定 <code>(deviceId, provider)</code> 配置默认兜底账号。</p>
+      </div>
+    </div>
+
+    <h3 class="subhead" id="sec-3-3">3.3 同步事实包与本地镜像存储 <span class="subhead-tag">5 SYNC DOMAINS</span></h3>
+    <div class="table-card">
+      <table>
+        <thead>
+          <tr>
+            <th>数据域</th>
+            <th>存储粒度与核心内容</th>
+            <th>同步策略</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Sessions 事实</strong></td>
+            <td>按 <code>(deviceId, month)</code> 分片的 <code>CachedSession</code> 规范化记录（含 <code>device</code>、<code>account</code>、turns 分类/模型/工具/分支/PR 元数据）</td>
+            <td>按 <code>sessionId + updatedAt</code> 增量 Push / Pull</td>
+          </tr>
+          <tr>
+            <td><strong>Daily 汇总</strong></td>
+            <td>按 <code>(deviceId, day)</code> 归档的 <code>DailyCache</code> 切片（支撑 90 天会话老化后的长周期 durable 历史）</td>
+            <td>按自然日增量 upsert</td>
+          </tr>
+          <tr>
+            <td><strong>Yield 归因</strong></td>
+            <td>由源设备本地完成 Git 提交/回滚关联后的 <code>(sessionId → commits/reverted/abandoned)</code> 轻结果</td>
+            <td>随会话增量附带</td>
+          </tr>
+          <tr>
+            <td><strong>Optimize Findings</strong></td>
+            <td>源设备本地扫描产出的优化建议列表（带 <code>deviceId</code>、<code>computedAt</code>）</td>
+            <td>每日或手动刷新后上报</td>
+          </tr>
+          <tr>
+            <td><strong>Quota 快照</strong></td>
+            <td><code>&#123; provider, accountId, accountLabel, deviceId, windows[], connection, planLabel, updatedAt &#125;</code></td>
+            <td>每次 Quota 刷新后上报</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="info-strip">
+      <span><strong>本地镜像路径：</strong><code>~/.cache/codeburn/mirrors/&lt;deviceId&gt;/</code>（目录 <code>0700</code> · 文件 <code>0600</code>）</span>
+      <span><strong>隐私红线：</strong>严禁传输 prompt 正文、源码 diff、bash 敏感参数与明文凭据</span>
+    </div>
+  </section>
+
+  <section id="sec-4">
+    <div class="sec-head">
+      <span class="sec-num">04</span>
+      <h2><code>home</code> 聚合服务与同步协议</h2>
+    </div>
+
+    <div class="grid-3" style="margin-bottom: 20px;">
+      <div class="card">
+        <div class="card-title-row">
+          <h4><code>codeburn hub</code> 守护进程</h4>
+          <span class="badge badge-ok">24h 常驻</span>
+        </div>
+        <p>轻量无头命令行 <code>codeburn hub [--port 37461] [--data-dir ...]</code>，仅依赖 Node 运行时常驻 <code>home</code>。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row">
+          <h4>Tailscale HTTPS 网关</h4>
+          <span class="badge badge-blue">一机双职</span>
+        </div>
+        <p>配合 <code>tailscale serve --bg --https=443 http://127.0.0.1:37461</code> 暴露私网 HTTPS，合并原 <code>quota-bridge.mjs</code> 成为统一 iPhone 网关。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row">
+          <h4>双向认证与密钥</h4>
+          <span class="badge badge-muted">Zero Trust</span>
+        </div>
+        <p>节点间沿用 <code>src/sharing/identity.ts</code> 自签证书指纹 + Bearer Token；iPhone 小组件保持 64 位十六进制专用访问密钥。</p>
+      </div>
+    </div>
+
+    <h3 class="subhead" id="sec-4-2">4.2 核心 HTTP 接口契约 <span class="subhead-tag">API CONTRACT</span></h3>
+    <div class="api-list">
+      <div class="api-row">
+        <span class="method method-post">POST</span>
+        <span class="api-path">/api/v1/devices/register</span>
+        <span class="api-desc">新设备向 <code>home</code> 注册身份与证书指纹，获取同步凭证</span>
+      </div>
+      <div class="api-row">
+        <span class="method method-get">GET</span>
+        <span class="api-path">/api/v1/devices</span>
+        <span class="api-desc">返回所有设备状态（<code>id</code>、<code>name</code>、<code>online</code>、<code>lastSyncAt</code>、已同步窗口）及可用账号列表</span>
+      </div>
+      <div class="api-row">
+        <span class="method method-post">POST</span>
+        <span class="api-path">/api/v1/sync/push</span>
+        <span class="api-desc">Spoke 提交自上次 watermark 之后变更的 Sessions / Daily / Yield / Optimize / Quota 切片，服务端按 <code>deviceId</code> 分区幂等落盘</span>
+      </div>
+      <div class="api-row">
+        <span class="method method-get">GET</span>
+        <span class="api-path">/api/v1/sync/pull?exclude=&lt;selfId&gt;&amp;cursors=&lt;json&gt;</span>
+        <span class="api-desc">Spoke 拉取其他设备的增量变更并写入本机 <code>mirrors/&lt;deviceId&gt;/</code></span>
+      </div>
+      <div class="api-row">
+        <span class="method method-get">GET</span>
+        <span class="api-path">/api/v1/quota?device=&amp;account=</span>
+        <span class="api-desc">返回按 <code>(provider, accountId)</code> 跨设备去重后的多账号 Quota（同账号取 <code>updatedAt</code> 最新健康快照；支持在 <code>home</code> 配置独立只读凭据直连刷新）</span>
+      </div>
+      <div class="api-row">
+        <span class="method method-get">GET</span>
+        <span class="api-path">/api/v1/devices/:id/session-why?sessionId=</span>
+        <span class="api-desc">按需透明代理向在线源设备请求 <code>sessions --id &lt;id&gt; --why</code> 诊断；源设备离线时返回结构化 <code>device_offline</code></span>
+      </div>
+      <div class="api-row">
+        <span class="method method-get">GET</span>
+        <span class="api-path">/codeburn-snapshot · /codeburn-usage · /codeburn-quota</span>
+        <span class="api-desc">向后兼容现有小组件路径，新增 <code>?device=all|&lt;id&gt;&amp;account=all|&lt;id&gt;</code> 实时切片筛选参数</span>
+      </div>
+    </div>
+
+    <h3 class="subhead" id="sec-4-3">4.3 Spoke 同步时机与离线降级 <span class="subhead-tag">SYNC LIFECYCLE</span></h3>
+    <div class="grid-3">
+      <div class="card">
+        <h4>定时增量</h4>
+        <p>桌面 App 与可选后台任务每 <strong>2 分钟</strong>执行一次轻增量 Push + Pull，日常网络开销极低。</p>
+      </div>
+      <div class="card">
+        <h4>电源与退出钩子</h4>
+        <p>Electron 主进程监听 <code>powerMonitor.on('suspend')</code> 与 <code>app.on('will-quit')</code> 触发 3 秒超时快速 flush；<code>resume</code> 时立即执行 Pull + Push，压缩合盖尾差。</p>
+      </div>
+      <div class="card">
+        <h4>离线无感降级</h4>
+        <p><code>home</code> 短暂不可达或外出断网时，本机桌面端与 Mac 小组件照常读取本地实时数据与磁盘历史镜像，联网后按 watermark 自动追平。</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-5">
+    <div class="sec-head">
+      <span class="sec-num">05</span>
+      <h2>核心汇聚引擎与全页面改造</h2>
+    </div>
+
+    <h3 class="subhead" id="sec-5-1">5.1 单一汇聚切入点与正交参数 <span class="subhead-tag">UNIFIED ENGINE</span></h3>
+    <div class="engine-banner">
+      <div class="engine-col">
+        <h4>核心镜像合流</h4>
+        <p><code>src/parser.ts</code>（<code>parseAllSessions</code>）与 <code>src/usage-aggregator.ts</code>（<code>buildDurablePeriod</code>）按 <code>--device</code> 透明合并本机与 <code>mirrors/</code>，并统一完成指纹去重与 <code>account</code> 标准化。</p>
+      </div>
+      <div class="engine-col">
+        <h4>CLI 正交参数 &amp; 解除互斥</h4>
+        <p>全部查询命令新增 <code>--device &lt;all|local|ids&gt;</code> 与 <code>--account &lt;all|ids&gt;</code>；移除 <code>src/main.ts</code> 中“合并模式禁止与 provider / project / claude-config 共存”的旧限制。</p>
+      </div>
+      <div class="engine-col">
+        <h4>IPC 桥接与缓存键</h4>
+        <p><code>app/electron/bridge-handlers.ts</code> 将全局选中的 <code>devices</code> 与 <code>accounts</code> 透传至全部数据通道，并写入 <code>overviewMemoKey</code> / <code>reportMemoKey</code>。</p>
+      </div>
+    </div>
+
+    <h3 class="subhead" id="sec-5-2">5.2 全页面适配矩阵 <span class="subhead-tag">11 SURFACES</span></h3>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title-row"><h4>TopBar 全局控制栏</h4><span class="badge badge-accent">全局筛选入口</span></div>
+        <p>新增全局 <strong>Device</strong> 与 <strong>Account</strong> 选择器（替代藏在 Settings 中的 <code>local/combined</code> 开关），与周期、自定义日期、Provider、项目范围完全正交。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Shell 侧栏与每日预算横幅</h4><span class="badge badge-ok">全量汇聚</span></div>
+        <p>跟随全局 Device / Account 筛选口径重算，不再写死本机 <code>current.cost</code> 与本机 <code>history.daily</code>。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Overview 概览页</h4><span class="badge badge-ok">全量汇聚</span></div>
+        <p>全部卡片（Hero、昨日/7 日均值、热力图、效率评分、MTD 与月末预测、每日柱状图、Workflow、Coach、Signals、Yield、RoutingWhatIf、模型表、最贵会话、活动分布、账号拆分）统一走汇聚数据集；分设备列表支持点击切换筛选。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Sessions 会话页</h4><span class="badge badge-amber">含单机边界</span></div>
+        <p>展示跨设备完整会话列表并标注设备角标与账号标签，支持多维筛选、排序与下钻；<code>Why</code> 诊断本机直读、在线远端经 <code>home</code> 代理、离线远端明确提示离线。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Pull Requests</h4><span class="badge badge-ok">全量汇聚</span></div>
+        <p>跨设备聚合同一 PR URL 的全部关联会话与费用。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Spend（Flow / By Branch / Punchcard）</h4><span class="badge badge-ok">全量汇聚</span></div>
+        <p>桑基图、按分支花费与时间热力矩阵均基于合流后的完整会话与时间线渲染。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Models（含 By Task &amp; Audit）</h4><span class="badge badge-ok">全量汇聚</span></div>
+        <p>跨设备合并模型费用、Token、缓存命中率、任务分类与模型定价审计。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Compare（Cohort）&amp; Period Compare</h4><span class="badge badge-ok">全量汇聚</span></div>
+        <p>跨设备模型对比、Cohort 队列分析、时间段对比与下钻至 Sessions 全量可用。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Optimize 优化页</h4><span class="badge badge-amber">含单机边界</span></div>
+        <p>聚合展示各设备 Waste / Reverts / Abandoned / Fixes 并标注所属设备；<code>Act</code> 一键改配置仅对本机 findings 开放，远端条目提示需在目标设备执行。</p>
+      </div>
+      <div class="card">
+        <div class="card-title-row"><h4>Plans 套餐与额度页</h4><span class="badge badge-blue">多账号去重</span></div>
+        <p>套餐消耗按当前筛选口径聚合；Quota 面板升级为多账号卡片列表，同账号跨设备去重取最新，不同账号并列展示并标注来源设备与更新时间。</p>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="card-title-row"><h4>Settings 设置页</h4><span class="badge badge-muted">Hub 与账号管理</span></div>
+      <p>原 Devices 面板升级为 <code>home</code> Hub 连接配置、在线/离线设备及最后同步时间管理；新增账号别名与 <code>accountRules</code> 映射规则配置。</p>
+    </div>
+
+    <div class="boundary-strip">
+      <div class="boundary-title">三项固有单机边界处理原则</div>
+      <div class="grid-3">
+        <div><strong>1. Sessions → Why</strong><br><span style="font-size:13px; color:var(--ink-2)">依赖原始对话日志，源机离线时降级提示不强行复制原始日志。</span></div>
+        <div><strong>2. Yield Git 归因</strong><br><span style="font-size:13px; color:var(--ink-2)">依赖源机本地 Git 仓库，由源机算完后随同步包上传。</span></div>
+        <div><strong>3. Optimize → Act</strong><br><span style="font-size:13px; color:var(--ink-2)">涉及修改本机配置文件，仅允许操作当前所在机器。</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-6">
+    <div class="sec-head">
+      <span class="sec-num">06</span>
+      <h2>macOS 与 iPhone 小组件 v2 方案</h2>
+    </div>
+    <p class="intro-p">保持现有三大卡片（<strong>今日用量 / 7 天趋势 / 套餐额度</strong>）及黑胶唱盘/卡带视觉风格不变，升级 <code>snapshot.json</code> v2（上限由 32KB 放宽至 256KB，继续原子写 + <code>0600</code> + 时间戳栅栏校验）与参数化筛选能力：</p>
+
+    <div class="schema-bar">
+      <div class="schema-item">
+        <code>devices[]</code>
+        <p><code>&#123; id, name, online, lastSyncAt &#125;</code> 在线与同步元数据</p>
+      </div>
+      <div class="schema-item">
+        <code>accounts[]</code>
+        <p><code>&#123; id, provider, label &#125;</code> 跨设备去重后的可选账号清单</p>
+      </div>
+      <div class="schema-item">
+        <code>usage.records</code>
+        <p>过去 7 天按 <code>(day, deviceId, accountId, agent)</code> 分组的 <code>[tokens, input, cached]</code>，端上即时求和与重算缓存命中率</p>
+      </div>
+      <div class="schema-item">
+        <code>quota.entries</code>
+        <p>跨设备去重多账号列表 <code>&#123; agent, accountId, accountLabel, deviceId, updatedAt, stale?, windows[] &#125;</code></p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title-row">
+          <h4>macOS 桌面小组件</h4>
+          <span class="badge badge-blue">AppIntentConfiguration</span>
+        </div>
+        <ul class="bullet-list">
+          <li>在 <code>mac/Widgets/CodeBurnWidgets.swift</code> 利用 macOS 14+ 原生 <code>AppIntents</code> 升级，定义 <code>CodeBurnWidgetIntent</code>（<code>device: DeviceEntity</code> 与 <code>account: AccountEntity</code> 默认全部）。</li>
+          <li><code>EntityQuery</code> 从 <code>snapshot.json</code> v2 动态读取设备与账号选项，桌面可同时摆放多张卡片绑定不同设备或账号。</li>
+          <li>非全选时在卡片副标题展示紧凑筛选角标；套餐额度在中/大号按账号分组对齐，小号优先展示剩余比例最低的活跃窗口。</li>
+        </ul>
+        <div class="card-foot">mac/Widgets/CodeBurnWidgets.swift · app/electron/widget-snapshot.ts</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title-row">
+          <h4>iPhone Scriptable 小组件</h4>
+          <span class="badge badge-ok">24h 直连 home</span>
+        </div>
+        <ul class="bullet-list">
+          <li><code>ios/scriptable/install-mac.mjs</code> 改为绑定 <code>home</code> 的 Tailscale HTTPS 域名（如 <code>https://home.&lt;tailnet&gt;.ts.net</code>），彻底脱离工作笔记本依赖。</li>
+          <li>完全向后兼容旧版 <code>args.widgetParameter</code>（<code>light</code> / <code>dark</code> / <code>walnut</code>），并支持键值语法：<code>finish=dark;device=all;account=all</code>（可缺省任意键，如单写 <code>device=mbp</code>）。</li>
+          <li>请求 <code>home</code> 附带筛选参数（或本地过滤 v2 快照），延续断网缓存展示与“上次同步时间”脚注。</li>
+        </ul>
+        <div class="card-foot">ios/scriptable/quota-widget.js · ios/scriptable/install-mac.mjs</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-7">
+    <div class="sec-head">
+      <span class="sec-num">07</span>
+      <h2>分阶段实施里程碑与验收标准</h2>
+    </div>
+
+    <div class="grid-2">
+      <div class="milestone">
+        <div class="milestone-head">
+          <h4>M1 · 同步底座与账号归因</h4>
+          <span class="badge badge-accent">基础层</span>
+        </div>
+        <div>
+          <div class="milestone-block-label">核心交付</div>
+          <p><code>AccountResolver</code>（Claude / Codex / ZCode / Antigravity + 规则映射）；<code>codeburn hub</code> 服务与增量 Push/Pull 协议；本地镜像存储与 Electron <code>suspend</code> / <code>resume</code> / <code>will-quit</code> 钩子。</p>
+        </div>
+        <div>
+          <div class="milestone-block-label">关键验收标准</div>
+          <p>A 机消费后合盖，B 机开机 5 秒内同步到完整历史；<code>home</code> 断网时 A/B 均正常离线启动无报错；同账号跨设备 Quota 正确去重。</p>
+        </div>
+      </div>
+
+      <div class="milestone">
+        <div class="milestone-head">
+          <h4>M2 · 核心汇聚与 CLI 全命令</h4>
+          <span class="badge badge-blue">引擎层</span>
+        </div>
+        <div>
+          <div class="milestone-block-label">核心交付</div>
+          <p><code>parseAllSessions</code> 与 <code>buildDurablePeriod</code> 透明合并本地与镜像数据；全 CLI 子命令支持 <code>--device</code> × <code>--account</code> 正交筛选；<code>session-why</code> 代理。</p>
+        </div>
+        <div>
+          <div class="milestone-block-label">关键验收标准</div>
+          <p><code>status</code> / <code>sessions</code> / <code>models</code> / <code>spend</code> / <code>compare</code> / <code>compare-periods</code> / <code>yield</code> / <code>optimize</code> 在多维组合筛选下口径一致且单测通过。</p>
+        </div>
+      </div>
+
+      <div class="milestone">
+        <div class="milestone-head">
+          <h4>M3 · 桌面端全页面改造</h4>
+          <span class="badge badge-ok">应用层</span>
+        </div>
+        <div>
+          <div class="milestone-block-label">核心交付</div>
+          <p>TopBar 全局 Device/Account 选择器；全 10 页面、侧栏底栏与预算横幅接入；Plans 多账号 Quota 卡片；Settings Hub 与账号规则管理。</p>
+        </div>
+        <div>
+          <div class="milestone-block-label">关键验收标准</div>
+          <p>切换任意设备/账号后 10 个页面、下钻跳转、导航历史与离线状态表现一致。</p>
+        </div>
+      </div>
+
+      <div class="milestone">
+        <div class="milestone-head">
+          <h4>M4 · Mac + iPhone 小组件 v2 与菜单栏</h4>
+          <span class="badge badge-muted">终端层</span>
+        </div>
+        <div>
+          <div class="milestone-block-label">核心交付</div>
+          <p><code>snapshot.json</code> v2；macOS <code>AppIntentConfiguration</code> 筛选；iPhone 对接 <code>home</code> 与参数化筛选；macOS 菜单栏同步升级。</p>
+        </div>
+        <div>
+          <div class="milestone-block-label">关键验收标准</div>
+          <p>笔记本合盖后 iPhone 仍可从 <code>home</code> 正常刷新多设备数据；Mac/iPhone 小组件均支持独立按设备/账号筛选并保持原有外观与缓存降级体验。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="decision-card">
+      <div>
+        <h4>已确认部署环境 · <code>home</code> 节点（Intel macOS / x86_64）</h4>
+        <p><code>home</code> 节点为 <strong>Intel macOS（<code>x86_64</code>）</strong>，24 小时开机运行。<code>codeburn hub</code> 仅依赖纯 Node.js（Node ≥ 22.15.0），默认通过 macOS 用户级 <code>LaunchAgent</code>（<code>local.codeburn.hub</code>）配合 <code>tailscale serve --bg --https=443 http://127.0.0.1:37461</code> 托管。脚本与服务路径统一使用 <code>process.execPath</code> 并同时兼容 <code>/usr/local/bin</code>、<code>/opt/homebrew/bin</code> 与 Tailscale.app，不硬编码 Apple Silicon 路径。</p>
+      </div>
+      <span class="badge badge-accent">READY FOR M1</span>
+    </div>
+  </section>
+</div>
+
+<script>
+(function(){
+  var root = document.documentElement;
+  var fig = document.getElementById('cb-arch-doc');
+  var buttons = document.querySelectorAll('[data-set-theme]');
+  function apply(theme) {
+    root.setAttribute('data-theme', theme);
+    if (fig) fig.setAttribute('data-theme', theme);
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      btn.setAttribute('aria-pressed', btn.getAttribute('data-set-theme') === theme ? 'true' : 'false');
+    }
+  }
+  apply(root.getAttribute('data-theme') || 'auto');
+  for (var i = 0; i < buttons.length; i++) {
+    buttons[i].addEventListener('click', function() {
+      apply(this.getAttribute('data-set-theme'));
+    });
+  }
+})();
+</script>
+</body>
+</html>

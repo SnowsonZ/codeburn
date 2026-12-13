@@ -41,10 +41,17 @@ const CHANNELS = [
   'codeburn:powerStatus',
   'codeburn:getTimeline',
   'codeburn:getQuota',
+  'codeburn:getMergedQuota',
+  'codeburn:hubStatus',
+  'codeburn:hubSyncNow',
+  'codeburn:hubRegister',
+  'codeburn:getAccountConfig',
+  'codeburn:saveAccountConfig',
   'codeburn:getPlans',
   'codeburn:getActReport',
   'codeburn:getModels',
   'codeburn:getSessions',
+  'codeburn:getSessionsWithStatus',
   'codeburn:getSessionsContributions',
   'codeburn:getSessionWhy',
   'codeburn:getCompareModels',
@@ -115,6 +122,7 @@ const CHANNELS = [
   'codeburn:pluginAdd',
   'codeburn:pluginRemove',
   'codeburn:pluginVerify',
+  'codeburn:setActivePage',
   'codeburn:syncAutoStatus',
   'codeburn:syncAutoEnable',
   'codeburn:syncAutoDisable',
@@ -198,6 +206,14 @@ const ARGV_CASES: Array<{ channel: string; args: unknown[]; argv: string[] }> = 
   { channel: 'codeburn:syncAutoEnable', args: ['daily', false, true], argv: ['sync', 'auto', 'enable', '--cadence', 'daily', '--accept'] },
   { channel: 'codeburn:syncAutoEnable', args: ['hourly', true, true], argv: ['sync', 'auto', 'enable', '--cadence', 'hourly', '--attribution', '--accept'] },
   { channel: 'codeburn:syncAutoDisable', args: [], argv: ['sync', 'auto', 'disable'] },
+  // Multi-device & account scope forwarding
+  { channel: 'codeburn:hubStatus', args: [], argv: ['hub', 'status', '--format', 'json'] },
+  { channel: 'codeburn:hubSyncNow', args: [true], argv: ['hub', 'sync', '--force', '--format', 'json'] },
+  { channel: 'codeburn:hubRegister', args: ['https://hub.example.test', 'mbp'], argv: ['hub', 'register', 'https://hub.example.test', '--device-name', 'mbp'] },
+  { channel: 'codeburn:getOverview', args: ['30days', 'claude', undefined, null, false, 'local', { devices: ['mbp', 'home'], accounts: ['acc-1'] }], argv: ['status', '--format', 'menubar-json', '--period', '30days', '--no-timeline', '--no-optimize', '--provider', 'claude', '--device', 'mbp,home', '--account', 'acc-1'] },
+  { channel: 'codeburn:getSessions', args: ['week', 'all', undefined, false, { devices: ['home'] }], argv: ['sessions', '--format', 'json', '--period', 'week', '--device', 'home'] },
+  { channel: 'codeburn:getPlans', args: ['month', false, { accounts: ['acc-work'] }], argv: ['status', '--format', 'json', '--period', 'month', '--account', 'acc-work'] },
+  { channel: 'codeburn:exportData', args: ['json', 'all', '/tmp/out', { devices: ['all'], accounts: ['acc-1'] }], argv: ['export', '-f', 'json', '-o', '/tmp/out', '--provider', 'all', '--device', 'all', '--account', 'acc-1'] },
 ]
 
 function flattenMenuItems(items: any[]): any[] {
@@ -244,6 +260,24 @@ describe('createBridgeHandlers (channel → argv for all channels)', () => {
     const res = await handlers['codeburn:getSessionsContributions']!('all', 'all')
     expect(res).toMatchObject({ ok: false })
     expect(spawnCli).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects an explicitly incomplete contribution slice and never returns the assembled partial report', async () => {
+    const spawnCli = vi.fn(async (args: string[], opts?: { reportStatus?: boolean }) => {
+      expect(opts?.reportStatus).toBe(true)
+      return args.includes('1/8') ? { rows: [], reportComplete: false } : { rows: [{ index: 0, row: { sessionId: 'a' } }], reportComplete: true }
+    })
+    const handlers = createBridgeHandlers(deps({ spawnCli }))
+    const res = await handlers['codeburn:getSessionsContributions']!('all', 'all')
+    expect(res).toEqual({ ok: false, error: { kind: 'nonzero', message: 'Session contributions are incomplete; retry when indexing finishes.' } })
+    expect(spawnCli).toHaveBeenCalledTimes(2)
+  })
+
+  it('accepts contribution envelopes with unknown status for older one-shot CLIs', async () => {
+    const spawnCli = vi.fn(async (args: string[]) => ({ rows: args.includes('0/8') ? [{ index: 0, row: { sessionId: 'a' } }] : [] }))
+    const handlers = createBridgeHandlers(deps({ spawnCli }))
+    expect(await handlers['codeburn:getSessionsContributions']!('week', 'all')).toEqual({ ok: true, value: [{ sessionId: 'a' }] })
+    expect(spawnCli).toHaveBeenCalledTimes(8)
   })
 
   it('codeburn:cliStatus resolves from resolveCodeburnPath without spawning', async () => {
@@ -481,6 +515,25 @@ describe('createBeforeQuitHandler', () => {
     await vi.waitFor(() => expect(quit).toHaveBeenCalledOnce())
   })
 
+  it('still shuts down CLI children within the quit budget if the pre-shutdown flush never settles', async () => {
+    vi.useFakeTimers()
+    try {
+      const killAll = vi.fn(async () => {})
+      const quit = vi.fn()
+      const handler = createBeforeQuitHandler({
+        getTelemetry: () => null,
+        beforeKillAll: () => new Promise<void>(() => {}),
+        killAll,
+        quit,
+      })
+      handler({ preventDefault: vi.fn() })
+      await vi.advanceTimersByTimeAsync(3500)
+      expect(killAll).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(quit).toHaveBeenCalledOnce()
+    } finally { vi.useRealTimers() }
+  })
+
   it('still flushes and quits when trackClose throws synchronously', async () => {
     const trackClose = vi.fn(() => { throw new Error('track close failed') })
     const flush = vi.fn(async () => true)
@@ -659,6 +712,194 @@ describe('createBridgeHandlers (cold-start warmup)', () => {
     expect(opts[0]?.priority).toBeUndefined()
     expect(opts[1]?.priority).toBeUndefined()
     expect(opts[2]?.priority).toBe('background')
+  })
+
+  it.each(['sessions', 'models'])('cancels an older %s period without relying on overview', async page => {
+    const signals: AbortSignal[] = []
+    const spawnCli = vi.fn((_args: string[], opts?: { signal?: AbortSignal }) => {
+      signals.push(opts!.signal!)
+      return new Promise((_resolve, reject) => opts!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:setActivePage']!(page)
+    const fetch = (period: string, background = false) => page === 'sessions'
+      ? handlers['codeburn:getSessions']!(period, 'all', undefined, background)
+      : handlers['codeburn:getModels']!(period, 'all', false, undefined, background)
+    const old = fetch('month')
+    const prefetched = fetch('week', true)
+    const current = fetch('week')
+    expect(signals.map(signal => signal.aborted)).toEqual([true, false, false])
+    await handlers['codeburn:setActivePage']!('spend')
+    await Promise.all([old, prefetched, current])
+  })
+
+  it('cancels only the PR-only lifetime probe on leaving pull requests', async () => {
+    const signals: AbortSignal[] = []
+    const spawnCli = vi.fn((_args: string[], opts?: { signal?: AbortSignal }) => {
+      signals.push(opts!.signal!)
+      return new Promise((_resolve, reject) => opts!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:setActivePage']!('pullRequests')
+    const selected = handlers['codeburn:getOverview']!('week', 'all')
+    const probe = handlers['codeburn:getOverview']!('lifetime', 'all', undefined, undefined, undefined, undefined, undefined, 'pr-probe')
+    await handlers['codeburn:setActivePage']!('overview')
+    expect(signals.map(signal => signal.aborted)).toEqual([false, true])
+    await handlers['codeburn:setActivePage']!('sessions')
+    await Promise.all([selected, probe])
+  })
+
+  it('retains a probe promoted to the active lifetime overview', async () => {
+    const signals: AbortSignal[] = []
+    const spawnCli = vi.fn((_args: string[], opts?: { signal?: AbortSignal }) => {
+      signals.push(opts!.signal!)
+      return new Promise((_resolve, reject) => opts!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:setActivePage']!('pullRequests')
+    const probe = handlers['codeburn:getOverview']!('lifetime', 'all', undefined, undefined, undefined, undefined, undefined, 'pr-probe')
+    const main = handlers['codeburn:getOverview']!('lifetime', 'all')
+    await handlers['codeburn:setActivePage']!('overview')
+    expect(signals.every(signal => !signal.aborted)).toBe(true)
+    await handlers['codeburn:setActivePage']!('sessions')
+    await Promise.all([probe, main])
+  })
+
+  it('keeps the selected and lifetime pull request overviews alive together', async () => {
+    const signals: AbortSignal[] = []
+    const spawnCli = vi.fn((_args: string[], opts?: { signal?: AbortSignal }) => {
+      signals.push(opts!.signal!)
+      return new Promise((_resolve, reject) => opts!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:setActivePage']!('pullRequests')
+    const selected = handlers['codeburn:getOverview']!('week', 'all')
+    const lifetime = handlers['codeburn:getOverview']!('lifetime', 'all')
+    expect(signals.map(signal => signal.aborted)).toEqual([false, false])
+    await handlers['codeburn:setActivePage']!('sessions')
+    await Promise.all([selected, lifetime])
+  })
+
+  it('cancels old overview and snapshot when navigating to sessions', async () => {
+    const requests: Array<{ argv: string[]; signal?: AbortSignal; cancellableServe?: boolean }> = []
+    const spawnCli = vi.fn((argv: string[], opts?: { signal?: AbortSignal; cancellableServe?: boolean }) => {
+      requests.push({ argv, ...opts })
+      if (argv[0] === 'sessions') return Promise.resolve([])
+      return new Promise((_resolve, reject) => opts!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:setActivePage']!('overview')
+    const overview = handlers['codeburn:getOverview']!('week', 'all')
+    const snapshot = handlers['codeburn:getOptimizeSnapshot']!('week', 'all')
+    await handlers['codeburn:setActivePage']!('sessions')
+    expect(requests.slice(0, 2).every(request => request.signal?.aborted)).toBe(true)
+    expect(requests[0]!.cancellableServe).toBe(true)
+    expect(requests[1]!.cancellableServe).toBeUndefined()
+    expect(await handlers['codeburn:getSessions']!('week', 'all')).toEqual({ ok: true, value: [] })
+    expect(requests[2]!.cancellableServe).toBe(true)
+    await Promise.all([overview, snapshot])
+  })
+
+  it('does not cancel a new-period detail that arrives before its overview', async () => {
+    const requests: Array<{ argv: string[]; signal?: AbortSignal }> = []
+    const spawnCli = vi.fn((argv: string[], opts?: { signal?: AbortSignal }) => {
+      requests.push({ argv, ...opts })
+      if (argv[0] === 'status') return Promise.resolve({ current: { cost: 1 } })
+      return new Promise((_resolve, reject) => opts!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:setActivePage']!('sessions')
+    await handlers['codeburn:getOverview']!('month', 'all')
+    const old = handlers['codeburn:getSessions']!('month', 'all')
+    const current = handlers['codeburn:getSessions']!('week', 'all')
+    await handlers['codeburn:getOverview']!('week', 'all')
+    expect(requests[1]!.signal?.aborted).toBe(true)
+    expect(requests[2]!.signal?.aborted).toBe(false)
+    await handlers['codeburn:setActivePage']!('models')
+    await Promise.all([old, current])
+  })
+
+  it('keeps shared yield work when navigating between overview and optimize', async () => {
+    let signal: AbortSignal | undefined
+    const spawnCli = vi.fn((_args: string[], opts?: { signal?: AbortSignal }) => {
+      signal = opts?.signal
+      return new Promise((_resolve, reject) => signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:setActivePage']!('overview')
+    const shared = handlers['codeburn:getYield']!('30days', 'all', undefined, true)
+    await handlers['codeburn:setActivePage']!('optimize')
+    expect(signal?.aborted).toBe(false)
+    await handlers['codeburn:setActivePage']!('models')
+    expect(signal?.aborted).toBe(true)
+    await shared
+  })
+
+  it('cancels departed spend queries while retaining the destination prefetch', async () => {
+    const signals: AbortSignal[] = []
+    const spawnCli = vi.fn((_args: string[], opts?: { signal?: AbortSignal }) => {
+      signals.push(opts!.signal!)
+      return new Promise((_resolve, reject) => opts!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:setActivePage']!('spend')
+    const reads = [handlers['codeburn:getTimeline']!('30days', 'all'),
+      handlers['codeburn:getSpendFlow']!('30days', 'all'), handlers['codeburn:getBranchSpend']!('30days', 'all')]
+    const destination = handlers['codeburn:getSessions']!('30days', 'all', undefined, true)
+    await handlers['codeburn:setActivePage']!('sessions')
+    expect(signals.map(signal => signal.aborted)).toEqual([true, true, true, false])
+    await Promise.all(reads)
+    await handlers['codeburn:setActivePage']!('models')
+    await destination
+    expect(signals[3]!.aborted).toBe(true)
+  })
+
+  it('isolates speculative reports and cancels them on the next foreground scope', async () => {
+    const speculative: Array<{ signal: AbortSignal; cancellableServe?: boolean }> = []
+    const spawnCli = vi.fn((_args: string[], opts?: { signal?: AbortSignal; priority?: string; cancellableServe?: boolean }) => {
+      if (opts?.priority === 'background') {
+        speculative.push({ signal: opts.signal!, cancellableServe: opts.cancellableServe })
+        return new Promise((_resolve, reject) => opts.signal!.addEventListener('abort', () => reject(opts.signal!.reason), { once: true }))
+      }
+      return Promise.resolve({ current: { cost: 1 } })
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:getOverview']!('month', 'all')
+    const sessions = handlers['codeburn:getSessions']!('month', 'all', undefined, true)
+    const prefetch = handlers['codeburn:getOverview']!('all', 'claude', undefined, undefined, true)
+    expect(speculative).toHaveLength(2)
+    expect(speculative.every(item => item.signal && !item.cancellableServe)).toBe(true)
+    await handlers['codeburn:getOverview']!('all', 'all')
+    expect(speculative.every(item => item.signal.aborted)).toBe(true)
+    await Promise.all([sessions, prefetch])
+  })
+
+  it('cancels obsolete detail scans on an interactive scope change, but not on prefetch or same-scope refresh', async () => {
+    const signals: AbortSignal[] = []
+    const spawnCli = vi.fn((args: string[], opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal && !args.includes('--no-optimize')) {
+        signals.push(opts.signal)
+        return new Promise((_resolve, reject) => opts.signal!.addEventListener('abort', () => reject(opts.signal!.reason), { once: true }))
+      }
+      return Promise.resolve({ current: { cost: 1 } })
+    })
+    const handlers = createBridgeHandlers(base({ spawnCli }))
+    await handlers['codeburn:getOverview']!('month', 'all')
+    const oldYield = handlers['codeburn:getYield']!('month', 'all', undefined, true)
+    const oldOptimize = handlers['codeburn:getOptimizeSnapshot']!('month', 'all')
+    expect(signals).toHaveLength(2)
+    await handlers['codeburn:getOverview']!('all', 'all', undefined, undefined, true)
+    await handlers['codeburn:getOverview']!('month', 'all')
+    expect(signals.every(signal => !signal.aborted)).toBe(true)
+    await handlers['codeburn:getOverview']!('all', 'all')
+    expect(signals.every(signal => signal.aborted)).toBe(true)
+    await Promise.all([oldYield, oldOptimize])
+    const current = handlers['codeburn:getYield']!('all', 'all')
+    await handlers['codeburn:getOverview']!('all', 'all')
+    expect(signals[2]!.aborted).toBe(false)
+    await handlers['codeburn:getOverview']!('week', 'all')
+    await current
+    expect(signals[2]!.aborted).toBe(true)
   })
 
   it('classifies every first-click report warm as background without leaking the scheduler flag into argv', async () => {

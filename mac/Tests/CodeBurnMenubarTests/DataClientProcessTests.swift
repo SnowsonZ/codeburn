@@ -87,6 +87,23 @@ struct DataClientProcessTests {
         #expect(value(after: "--period", in: args) == "month")
     }
 
+    @Test("status argv with explicit device and account preserves provider filter")
+    func statusSubcommandWithDeviceAndAccountPreservesProvider() {
+        let args = DataClient.statusSubcommand(
+            period: .sevenDays,
+            provider: .codex,
+            includeOptimize: false,
+            scope: .combined,
+            selectedDevice: "dev-mbp",
+            selectedAccount: "acc-work"
+        )
+
+        #expect(value(after: "--provider", in: args) == "codex")
+        #expect(value(after: "--device", in: args) == "dev-mbp")
+        #expect(value(after: "--account", in: args) == "acc-work")
+        #expect(!args.contains("--scope"))
+    }
+
     /// Concurrency + timeout smoke test: launch more hung subprocesses than
     /// there are cooperative threads, all at once, with a short timeout, and
     /// assert every call returns because the timeout killed its sleep.

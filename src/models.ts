@@ -1,8 +1,9 @@
-import { readFile, writeFile, mkdir } from 'fs/promises'
+import { readFile, writeFile, mkdir, rename, unlink } from 'fs/promises'
 import { join } from 'path'
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 
 import { getCodeburnCacheDir } from './cache-dir.js'
+import { acquireCacheRefreshLock } from './cache-refresh-lock.js'
 import snapshotData from './data/litellm-snapshot.json' with { type: 'json' }
 import fallbackData from './data/pricing-fallback.json' with { type: 'json' }
 import { fetchWithTimeout } from './fetch-utils.js'
@@ -116,6 +117,26 @@ export const CACHE_SCHEMA_VERSION = 9
 const WEB_SEARCH_COST = 0.01
 const ONE_HOUR_CACHE_WRITE_MULTIPLIER_FROM_FIVE_MINUTE_RATE = 1.6
 
+// USD/token equivalents, not subscription charges. Keep the raw model IDs for
+// reporting. Order: fresh input, output (including thinking), cache write, read.
+// https://discuss.ai.google.dev/t/202301 — the Neon launch paired Neon with
+// Hydrogen. These internal IDs are estimates, not separately published SKUs.
+// https://ai.google.dev/gemini-api/docs/pricing (standard, not batch)
+// https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b
+// https://www.alibabacloud.com/help/en/model-studio/qwen3-8-27b
+// Local adapters use Singapore list prices and implicit hits (no explicit cache).
+const MODEL_RATES: Record<string, SnapshotEntry> = {
+  'gemini-pro-orchestrator-neon': [3e-6, 15e-6, 3e-6, 0.15e-6],
+  'gemini-flash-worker-agy': [1.5e-6, 7.5e-6, 1.5e-6, 0.075e-6],
+  'qwen4-35b-a3b-uncensored': [0.06e-6, 0.36e-6, 0.075e-6, 0.003e-6],
+  'qwen3.8-opencode': [0.5e-6, 3e-6, 0.625e-6, 0.1e-6],
+}
+
+export function hasReferencePrice(model: string): boolean {
+  return Object.hasOwn(MODEL_RATES, model.toLowerCase()) ||
+    model === 'MODEL_CLAUDE_4_5_SONNET' || model === 'MODEL_CLAUDE_4_5_SONNET_THINKING'
+}
+
 // Explicit USD/token prices that must override LiteLLM/cache data. Cursor
 // publishes house-model rates in the models table at cursor.com/docs/models
 // (provider "Cursor", USD per 1M tokens): composer-2/2.5: $0.50 input, $2.50
@@ -130,6 +151,10 @@ const ONE_HOUR_CACHE_WRITE_MULTIPLIER_FROM_FIVE_MINUTE_RATE = 1.6
 // self-serve until 15 Oct 2026, 75% off for enterprise until 31 Dec 2026) are
 // left out, as they depend on the plan.
 const BUILTIN_PRICE_OVERRIDES: Record<string, SnapshotEntry> = {
+  ...MODEL_RATES,
+  // https://www.anthropic.com/news/claude-sonnet-4-5 and Claude prompt caching.
+  'MODEL_CLAUDE_4_5_SONNET': [3e-6, 15e-6, 3.75e-6, 0.3e-6],
+  'MODEL_CLAUDE_4_5_SONNET_THINKING': [3e-6, 15e-6, 3.75e-6, 0.3e-6],
   'deepseek-v3.2': [0.28e-6, 0.42e-6, null, 0.028e-6],
   'swe-2': [3e-6, 15e-6, null, 0.3e-6],
   'composer-2.5': [0.5e-6, 2.5e-6, 0.5e-6, 0.2e-6],
@@ -263,15 +288,7 @@ const fallbackCosts: Map<string, ModelCosts> = (() => {
 })()
 
 let pricingCache: Map<string, ModelCosts> = applyBuiltinPriceOverrides(loadSnapshot())
-let sortedPricingKeys: string[] | null = null
 let lowercasePricingIndex: Map<string, ModelCosts> | null = null
-
-function getSortedPricingKeys(): string[] {
-  if (sortedPricingKeys === null) {
-    sortedPricingKeys = Array.from(pricingCache.keys()).sort((a, b) => b.length - a.length)
-  }
-  return sortedPricingKeys
-}
 
 // Case-insensitive index, built lazily. Lets a session model like `MiniMax-M3`
 // resolve to a gap-filled OpenRouter key like `minimax-m3` (lowercase slug).
@@ -300,7 +317,7 @@ function getLowercasePricingIndex(): Map<string, ModelCosts> {
   return lowercasePricingIndex
 }
 
-function getCachePath(): string {
+export function pricingCachePath(): string {
   return join(getCodeburnCacheDir(), 'litellm-pricing.json')
 }
 
@@ -468,12 +485,12 @@ const MAKER_PREFIXES: ReadonlySet<string> = new Set([
 const isMakerRow = (name: string) => name.split('/').length === 2 && MAKER_PREFIXES.has(name.split('/')[0]!)
 const isFreeRow = (c: ModelCosts) => c.inputCostPerToken === 0 && c.outputCostPerToken === 0
 
-async function fetchAndCachePricing(): Promise<Map<string, ModelCosts>> {
+async function fetchAndCachePricing(timeoutMs?: number, existing?: ReadonlyMap<string, ModelCosts>): Promise<Map<string, ModelCosts>> {
   // Bounded: runs on every CLI invocation (the menubar shells out and blocks on
   // it). Without a timeout a half-open network after wake-from-sleep makes
   // fetch() hang forever, wedging the menubar's loading spinner. On timeout the
   // caller's catch falls back to the bundled price snapshot.
-  const response = await fetchWithTimeout(LITELLM_URL)
+  const response = await fetchWithTimeout(LITELLM_URL, {}, timeoutMs)
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
   const data = await response.json() as Record<string, LiteLLMEntry>
   const pricing = new Map<string, ModelCosts>()
@@ -503,13 +520,22 @@ async function fetchAndCachePricing(): Promise<Map<string, ModelCosts>> {
     if (stripped !== name && !pricing.has(stripped)) pricing.set(stripped, bareClaims.get(stripped)!)
   }
 
+  if (!pricing.size) throw new Error('Empty pricing catalog')
+  // A miss-triggered refresh can return a partial catalog. Keep fresh disk
+  // entries it omitted without persisting bundled fallbacks or user overrides.
+  if (existing) for (const [name, costs] of existing) {
+    if (!pricing.has(name)) pricing.set(name, costs)
+  }
   const timestamp = Date.now()
   await mkdir(getCodeburnCacheDir(), { recursive: true })
-  await writeFile(getCachePath(), JSON.stringify({
-    version: CACHE_SCHEMA_VERSION,
-    timestamp,
-    data: Object.fromEntries(pricing),
-  }))
+  const file = pricingCachePath()
+  const tmp = file + '.' + randomUUID() + '.tmp'
+  try {
+    await writeFile(tmp, JSON.stringify({
+      version: CACHE_SCHEMA_VERSION, timestamp, data: Object.fromEntries(pricing),
+    }), { mode: 0o600 })
+    await rename(tmp, file)
+  } finally { await unlink(tmp).catch(() => {}) }
   livePricingTimestamp = timestamp
 
   return pricing
@@ -517,7 +543,7 @@ async function fetchAndCachePricing(): Promise<Map<string, ModelCosts>> {
 
 async function loadCachedPricing(): Promise<Map<string, ModelCosts> | null> {
   try {
-    const raw = await readFile(getCachePath(), 'utf-8')
+    const raw = await readFile(pricingCachePath(), 'utf-8')
     const cached = JSON.parse(raw) as { version?: number; timestamp: number; data: Record<string, ModelCosts> }
     if (cached.version !== CACHE_SCHEMA_VERSION) return null
     if (Date.now() - cached.timestamp > CACHE_TTL_MS) return null
@@ -537,23 +563,78 @@ function mergeSnapshotFallbacks(pricing: Map<string, ModelCosts>): Map<string, M
 
 function setPricingCache(pricing: Map<string, ModelCosts>): void {
   pricingCache = pricing
-  sortedPricingKeys = null
   lowercasePricingIndex = null
   knownNamespaces = null
   shortNameMemo.clear()
 }
 
-export async function loadPricing(): Promise<void> {
+let mayRefreshMissing = false
+let checkingPrices: Promise<void> | undefined
+
+/** Refresh the public catalog on a genuine price miss, including a miss
+ * inside the normal 24-hour cache window. No request includes a model ID. */
+export async function refreshMissingPrices(models: Iterable<string>): Promise<void> {
+  if (!mayRefreshMissing || process.env['CODEBURN_PRICING_SNAPSHOT_ONLY']) return
+  const missing = [...new Set(models)].filter(model => {
+    const costs = getModelCosts(model)
+    return !isExpectedFreeModel(model) && (!costs || !hasBillableRate(costs))
+  })
+  if (!missing.length) return
+  if (checkingPrices) return checkingPrices
+  checkingPrices = (async () => {
+    const lock = await acquireCacheRefreshLock({ lockFile: 'pricing-misses.lock', waitMs: 200, pollMs: 20 })
+    if (lock.outcome !== 'acquired') {
+      const refreshed = await loadCachedPricing()
+      if (refreshed) setPricingCache(mergeSnapshotFallbacks(refreshed))
+      return
+    }
+    try {
+      const previous = livePricingTimestamp
+      const existing = await loadCachedPricing()
+      if (existing && livePricingTimestamp !== previous) {
+        setPricingCache(mergeSnapshotFallbacks(new Map(existing)))
+        if (missing.every(model => {
+          const costs = getModelCosts(model)
+          return costs && hasBillableRate(costs)
+        })) return
+      }
+      // A permanently unknown model must not cause network I/O on each poll
+      // or from each of the desktop's independent report processes.
+      const marker = join(getCodeburnCacheDir(), 'pricing-misses.json')
+      const now = Date.now()
+      const ids = missing.map(model => createHash('sha256').update(model).digest('hex'))
+      const attempts: Record<string, number> = {}
+      try {
+        const seen = JSON.parse(await readFile(marker, 'utf8'))
+        for (const [id, at] of Object.entries(seen)) {
+          if (typeof at === 'number' && now >= at && now - at < 15 * 60_000 && /^[a-f0-9]{64}$/.test(id)) attempts[id] = at
+        }
+      } catch { /* first lookup */ }
+      if (ids.every(id => attempts[id])) return
+      for (const id of ids) attempts[id] = now
+      await writeFile(marker, JSON.stringify(Object.fromEntries(Object.entries(attempts).slice(-512))), { mode: 0o600 })
+      setPricingCache(mergeSnapshotFallbacks(await fetchAndCachePricing(2500, existing ?? undefined)))
+    } finally {
+      await lock.handle.release()
+    }
+  })().catch(() => { /* retain the current catalog and report pending usage */ })
+    .finally(() => { checkingPrices = undefined })
+  return checkingPrices
+}
+
+export async function loadPricing(opts?: { allowNetwork?: boolean }): Promise<void> {
+  mayRefreshMissing = opts?.allowNetwork !== false && !process.env['CODEBURN_PRICING_SNAPSHOT_ONLY']
   const cached = await loadCachedPricing()
   if (cached) {
     setPricingCache(mergeSnapshotFallbacks(cached))
     return
   }
 
-  // Test-only escape hatch, set for the whole suite in
-  // tests/setup/env-isolation.ts: skip the live LiteLLM fetch and price purely
-  // off the bundled snapshot, so an upstream reprice can't turn tests red.
-  if (process.env['CODEBURN_PRICING_SNAPSHOT_ONLY']) {
+  // A normal cold load already requests the current catalog once.
+  mayRefreshMissing = false
+  // Bounded consumers and the test-only snapshot escape hatch skip the live
+  // fetch and fall back to the bundled snapshot when no fresh cache exists.
+  if (opts?.allowNetwork === false || process.env['CODEBURN_PRICING_SNAPSHOT_ONLY']) {
     livePricingTimestamp = null
     setPricingCache(mergeSnapshotFallbacks(new Map()))
     return
@@ -579,6 +660,7 @@ function getBundledPricingDigest(): string {
     bundledPricingDigest = createHash('sha256')
       .update(JSON.stringify(snapshotData))
       .update(JSON.stringify(fallbackData))
+      .update(JSON.stringify(BUILTIN_PRICE_OVERRIDES))
       .digest('hex')
   }
   return bundledPricingDigest
@@ -782,7 +864,6 @@ const BUILTIN_ALIASES: Record<string, string> = {
 let userAliases: Record<string, string> = {}
 let userPriceOverrides: Map<string, ModelCosts> = new Map()
 let userPriceOverridesConfig: Record<string, PriceOverrideRates> = {}
-let sortedPriceOverrideKeys: string[] | null = null
 let lowercasePriceOverrideIndex: Map<string, ModelCosts> | null = null
 
 // Called once during CLI startup after config is loaded.
@@ -818,15 +899,7 @@ export function setPriceOverrides(overrides: Record<string, PriceOverrideRates>)
   }
   userPriceOverrides = next
   userPriceOverridesConfig = nextConfig
-  sortedPriceOverrideKeys = null
   lowercasePriceOverrideIndex = null
-}
-
-function getSortedPriceOverrideKeys(): string[] {
-  if (sortedPriceOverrideKeys === null) {
-    sortedPriceOverrideKeys = Array.from(userPriceOverrides.keys()).sort((a, b) => b.length - a.length)
-  }
-  return sortedPriceOverrideKeys
 }
 
 function getLowercasePriceOverrideIndex(): Map<string, ModelCosts> {
@@ -848,21 +921,20 @@ function getPriceOverrideExact(...keys: string[]): ModelCosts | null {
   return null
 }
 
-// Keys run longest first. A 1-2 digit segment after the longest dash prefix is
-// a minor version (claude-opus-4-9 is not claude-opus-4), the boundary
-// modelKeyMatches applies to display names; every shorter key crosses it too.
-function longestPricingPrefix(canonical: string, keys: string[]): string | null {
-  for (const key of keys) {
-    if (canonical === key) return key
-    if (canonical.startsWith(key + '-')) {
-      return /^\d{1,2}(?:$|[-.])/.test(canonical.slice(key.length + 1)) ? null : key
-    }
+// Only dash boundaries can match. Walk those from the right instead of
+// scanning the entire pricing catalog on every miss. A minor version blocks
+// the longest match and every shorter one, just as in modelKeyMatches.
+function longestPricingPrefix(canonical: string, prices: ReadonlyMap<string, ModelCosts>): string | null {
+  if (prices.has(canonical)) return canonical
+  for (let i = canonical.lastIndexOf('-'); i > 0; i = canonical.lastIndexOf('-', i - 1)) {
+    const key = canonical.slice(0, i)
+    if (prices.has(key)) return /^\d{1,2}(?:$|[-.])/.test(canonical.slice(i + 1)) ? null : key
   }
   return null
 }
 
 function getPriceOverridePrefix(canonical: string): ModelCosts | null {
-  const key = longestPricingPrefix(canonical, getSortedPriceOverrideKeys())
+  const key = longestPricingPrefix(canonical, userPriceOverrides)
   return key === null ? null : userPriceOverrides.get(key)!
 }
 
@@ -1378,7 +1450,7 @@ export function getModelCosts(model: string): ModelCosts | null {
   // Iterate keys longest-first so a model id like `gpt-5-mini` matches the
   // `gpt-5-mini` entry rather than collapsing to the shorter `gpt-5` entry
   // due to dictionary insertion order.
-  const prefixKey = longestPricingPrefix(canonical, getSortedPricingKeys())
+  const prefixKey = longestPricingPrefix(canonical, pricingCache)
   if (prefixKey !== null) {
     const hit = pricingCache.get(prefixKey)!
     // A $0 sibling (`chat` from a free gateway row) must not price an id that
@@ -1569,6 +1641,30 @@ export function cacheWriteCostPerToken(model: string, costs: ModelCosts): number
   return costs.inputCostPerToken
 }
 
+// Preserve the metered write bucket while the model is unpriced. Once a
+// catalog is available, only a published write rate warrants a separate
+// bucket: the other writes go back into plain input.
+export function codexCacheWrites(model: string, writes: number): number {
+  if (!(writes > 0)) return 0
+  const costs = getModelCosts(model)
+  return !costs || !hasBillableRate(costs) || costs.cacheWriteCostIsExplicit ? writes : 0
+}
+
+export type CostComponents = {
+  input: number
+  output: number
+  cacheWrite: number
+  cacheRead: number
+  webSearch: number
+  /** Difference from the standard quote. The other components exclude this amount. */
+  fastPremium: number
+  recomputedTotalUSD: number
+}
+
+export function emptyCostComponents(): CostComponents {
+  return { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, webSearch: 0, fastPremium: 0, recomputedTotalUSD: 0 }
+}
+
 export function calculateCost(
   model: string,
   inputTokens: number,
@@ -1582,6 +1678,7 @@ export function calculateCost(
   applyDiscount = false,
   // A slice of a call (one token class) is priced at the whole call's tier.
   tierPromptTokens?: number,
+  components?: CostComponents,
 ): number {
   const costs = getModelCosts(model)
   if (!costs) {
@@ -1613,14 +1710,27 @@ export function calculateCost(
   // arithmetic below short-circuits to 0 when any operand is non-finite.
   const cacheWriteRate = cacheWriteCostPerToken(model, tieredCosts)
   const d = applyDiscount && hasPriceDiscounts() ? discountFactors(model, provider) : NO_DISCOUNT
-  return multiplier * (
-    safe(inputTokens) * tieredCosts.inputCostPerToken * d.input +
-    safe(outputTokens) * tieredCosts.outputCostPerToken * d.output +
-    safeFiveMinuteCacheCreation * cacheWriteRate * d.cacheWrite +
-    safeOneHourCacheCreation * cacheWriteRate * ONE_HOUR_CACHE_WRITE_MULTIPLIER_FROM_FIVE_MINUTE_RATE * d.cacheWrite +
-    safe(cacheReadTokens) * tieredCosts.cacheReadCostPerToken * d.cacheRead +
-    safe(webSearchRequests) * tieredCosts.webSearchCostPerRequest * d.other
-  )
+  const input = safe(inputTokens) * tieredCosts.inputCostPerToken * d.input
+  const output = safe(outputTokens) * tieredCosts.outputCostPerToken * d.output
+  const fiveMinute = safeFiveMinuteCacheCreation * cacheWriteRate * d.cacheWrite
+  const oneHour = safeOneHourCacheCreation * cacheWriteRate * ONE_HOUR_CACHE_WRITE_MULTIPLIER_FROM_FIVE_MINUTE_RATE * d.cacheWrite
+  const cacheRead = safe(cacheReadTokens) * tieredCosts.cacheReadCostPerToken * d.cacheRead
+  const search = safe(webSearchRequests) * tieredCosts.webSearchCostPerRequest * d.other
+  const base = input + output + fiveMinute + oneHour + cacheRead + search
+  const total = multiplier * base
+  if (components) {
+    // Fast is the only surcharge reported separately. Flex and Ultrafast
+    // stay in their own components at the rates actually applied.
+    const factor = speed === 'fast' ? 1 : multiplier
+    components.input += input * factor
+    components.output += output * factor
+    components.cacheWrite += (fiveMinute + oneHour) * factor
+    components.cacheRead += cacheRead * factor
+    components.webSearch += search * factor
+    if (speed === 'fast') components.fastPremium += total - base
+    components.recomputedTotalUSD += total
+  }
+  return total
 }
 
 export function ownValue<T>(map: Readonly<Record<string, T>>, key: string): T | undefined {
@@ -2069,6 +2179,8 @@ function shortModelName(model: string, seen: Set<string>): string {
 // cold pricing cache, N network fetches). Ship the resolved state across
 // instead, so every thread prices a call exactly as the main thread would.
 export type PricingSnapshot = {
+  mayRefreshMissing?: boolean
+  livePricingTimestamp?: number | null
   pricing: Map<string, ModelCosts>
   aliases: Record<string, string>
   priceOverrides: Record<string, PriceOverrideRates>
@@ -2081,6 +2193,7 @@ export type PricingSnapshot = {
 export function snapshotPricingState(): PricingSnapshot {
   return {
     pricing: pricingCache,
+    mayRefreshMissing, livePricingTimestamp,
     aliases: userAliases,
     priceOverrides: userPriceOverridesConfig,
     localModelSavings: userLocalModelSavings,
@@ -2091,10 +2204,9 @@ export function snapshotPricingState(): PricingSnapshot {
 }
 
 export function restorePricingState(snapshot: PricingSnapshot): void {
-  pricingCache = snapshot.pricing
-  sortedPricingKeys = null
-  lowercasePricingIndex = null
-  knownNamespaces = null
+  setPricingCache(snapshot.pricing)
+  livePricingTimestamp = snapshot.livePricingTimestamp ?? null
+  mayRefreshMissing = snapshot.mayRefreshMissing ?? false
   setModelAliases(snapshot.aliases)
   setPriceOverrides(snapshot.priceOverrides)
   setLocalModelSavings(snapshot.localModelSavings)

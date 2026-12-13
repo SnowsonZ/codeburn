@@ -170,12 +170,150 @@ private struct ScopeSegmentedControl: View {
             )
             .frame(maxWidth: .infinity)
 
+            if store.shouldShowDeviceSelector {
+                DeviceFilterPicker()
+            }
+
+            if store.shouldShowAccountSelector {
+                AccountFilterPicker()
+            }
+
             if store.shouldShowClaudeConfigSelector {
                 ClaudeConfigPicker()
             }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
+    }
+}
+
+private struct DeviceFilterPicker: View {
+    @Environment(AppStore.self) private var store
+
+    private var selectedLabel: String {
+        guard let selected = store.selectedDeviceId,
+              let option = store.availableDevices.first(where: { $0.id == selected }) else {
+            return L("All")
+        }
+        return option.name
+    }
+
+    var body: some View {
+        Menu {
+            Button {
+                store.switchTo(deviceId: nil)
+            } label: {
+                HStack {
+                    if store.selectedDeviceId == nil {
+                        Image(systemName: "checkmark")
+                    }
+                    Text(L("All"))
+                }
+            }
+
+            Divider()
+
+            ForEach(store.availableDevices) { option in
+                Button {
+                    store.switchTo(deviceId: option.id)
+                } label: {
+                    HStack {
+                        if store.selectedDeviceId == option.id {
+                            Image(systemName: "checkmark")
+                        }
+                        Text(option.name)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(selectedLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .frame(maxWidth: 96, minHeight: 26, maxHeight: 26)
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color.secondary.opacity(0.08))
+            )
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct AccountFilterPicker: View {
+    @Environment(AppStore.self) private var store
+
+    private var selectedLabel: String {
+        guard let selected = store.selectedAccountId,
+              let option = store.availableAccounts.first(where: { $0.id == selected }) else {
+            return L("All")
+        }
+        return option.label
+    }
+
+    var body: some View {
+        Menu {
+            Button {
+                store.switchTo(accountId: nil)
+            } label: {
+                HStack {
+                    if store.selectedAccountId == nil {
+                        Image(systemName: "checkmark")
+                    }
+                    Text(L("All"))
+                }
+            }
+
+            Divider()
+
+            ForEach(store.availableAccounts) { option in
+                Button {
+                    store.switchTo(accountId: option.id)
+                } label: {
+                    HStack {
+                        if store.selectedAccountId == option.id {
+                            Image(systemName: "checkmark")
+                        }
+                        Text("\(option.label) · \(option.provider)")
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "person.2")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(selectedLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .frame(maxWidth: 96, minHeight: 26, maxHeight: 26)
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color.secondary.opacity(0.08))
+            )
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 

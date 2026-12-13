@@ -26,7 +26,9 @@ private func historyEntry(
     cost: Double,
     calls: Int = 1,
     inputTokens: Int = 100,
-    outputTokens: Int = 20
+    outputTokens: Int = 20,
+    cacheReadTokens: Int = 0,
+    cacheWriteTokens: Int = 0
 ) -> DailyHistoryEntry {
     DailyHistoryEntry(
         date: date,
@@ -35,8 +37,8 @@ private func historyEntry(
         calls: calls,
         inputTokens: inputTokens,
         outputTokens: outputTokens,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
+        cacheReadTokens: cacheReadTokens,
+        cacheWriteTokens: cacheWriteTokens,
         topModels: []
     )
 }
@@ -58,6 +60,15 @@ struct ContributionHeatmapTests {
         #expect(weeks[1].days[0].date == "2026-06-01")
         #expect(weeks[1].days[2].date == "2026-06-03")
         #expect(weeks[1].days[2].isToday)
+    }
+
+    @Test("counts cache reads and writes in daily totals")
+    func includesCacheInDailyTotal() {
+        let weeks = buildContributionWeeks(
+            from: [historyEntry("2026-06-03", cost: 10, inputTokens: 100, outputTokens: 20, cacheReadTokens: 300, cacheWriteTokens: 40)],
+            weekCount: 1, now: heatmapNow, calendar: heatmapCalendar, formatter: heatmapFormatter
+        )
+        #expect(weeks[0].days[2].totalTokens == 460)
     }
 
     @Test("marks future cells after today")
@@ -112,6 +123,10 @@ struct ContributionHeatmapTests {
         #expect(stats.activeDays == 2)
         #expect(stats.avgActive == 6)
         #expect(stats.currentStreak == 1)
-        #expect(stats.peakLabel.contains("Jun 3"))
+        let expectedDate = DateFormatter()
+        expectedDate.setLocalizedDateFormatFromTemplate("MMM d")
+        expectedDate.timeZone = .current
+        let peakDate = heatmapFormatter.date(from: "2026-06-03")!
+        #expect(stats.peakLabel.contains(expectedDate.string(from: peakDate)))
     }
 }

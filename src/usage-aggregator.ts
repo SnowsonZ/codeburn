@@ -1,20 +1,34 @@
-import { homedir } from 'node:os'
-import { CATEGORY_LABELS, type ProjectSummary, type SessionSummary, type TaskCategory, type DateRange } from './types.js'
+import { groupModelDay } from './model-family.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { homedir, hostname } from 'node:os'
+import { CATEGORY_LABELS, type AccountRef, type DeviceRef, type ParsedApiCall, type ProjectSummary, type SessionSummary, type TaskCategory, type DateRange } from './types.js'
+import { MirrorStore, dedupeCrossDeviceSessions } from './hub/mirror-store.js'
+import { accountCatalog, accountUsageByTool, billingId, reportBillingLinks, linkBillingDays, type BillingLinks, type AccountChoice, type AccountUsage } from './billing-links.js'
+import { ACCOUNT_UNATTRIBUTED, antigravityFallbackId, applyAccounts, hasHermesBillingMappings, readAccountLog } from './account-resolver.js'
+import { loadSingleAccountPolicy, SingleAccountPolicy } from './single-account-policy.js'
+import { gatewayIncludedInTotals, readConfig, type CodeburnConfig } from './config.js'
+import { readHubAuth } from './hub/auth-store.js'
+import { certFingerprint } from './sharing/pairing.js'
+import { X509Certificate } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { getSharingDir } from './sharing/store.js'
 import { behavioralCallWeight } from './behavioral-weight.js'
 import { type PeriodData, type ProviderCost, type BreakdownArrays, type MenubarPayload, type ClaudeConfigSelector, type HydrationState, buildMenubarPayload } from './menubar-json.js'
 import { type SessionCountBasis } from './session-count-label.js'
-import { parseAllSessions, filterProjectsByName, mergeProjectSplits, filterProjectsByDays, filterProjectsByClaudeConfigSource, filterProjectsByIdentity, filterProjectsByDateRange, isSessionHydrationComplete, makeProjectFilter, type ProjectFilterTarget, sessionHydrationSnapshot } from './parser.js'
-type ProjectFilter = (entry: ProjectFilterTarget) => boolean
-
-import { findUnpricedModels, getFlatRateModelsConfigHash, getLocalModelSavingsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getShortModelName, isExpectedFreeModel, billableOutputTokens, modelRowKey, ownValue } from './models.js'
+import { parseAllSessions, filterProjectsByAccount, resolveParserLocalDevice, filterProjectsByName, mergeProjectSplits, filterProjectsByDays, filterProjectsByClaudeConfigSource, filterProjectsByIdentity, filterProjectsByDateRange, isSessionHydrationComplete, makeProjectFilter, type ProjectFilterTarget, sessionHydrationSnapshot } from './parser.js'
+import { hasReferencePrice, findUnpricedModels, getFlatRateModelsConfigHash, getLocalModelSavingsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getShortModelName, isExpectedFreeModel, billableOutputTokens, modelRowKey, ownValue } from './models.js'
 import { getAllProviders, safeDiscoverSessions } from './providers/index.js'
 import { loadPlugins, pluginPayloadSections } from './plugins/loader.js'
 import { collectLiveSessions } from './live-sessions.js'
 import { claude, getClaudeConfigDirs, getDesktopSessionsDirs } from './providers/claude.js'
 import { stat } from 'node:fs/promises'
-import { aggregateProjectsIntoDays, buildPeriodDataFromDays, dateKeyInTz } from './day-aggregator.js'
+import { aggregateProjectsIntoDays, priceSplit, buildPeriodDataFromDays, dateKeyInTz } from './day-aggregator.js'
 import { aggregateModelEfficiency, buildRetryTax } from './model-efficiency.js'
-import { aggregateModels } from './models-report.js'
+import { combinedSpeedUsage, isPendingPrice } from './speed-usage.js'
+import { aggregateModels, renderJson as renderModelsJson } from './models-report.js'
+import { aggregateSpendFlow } from './spend-flow.js'
+import type { SessionRow } from './sessions-report.js'
 import { aggregateModelTaskTurns, sessionDurationMinutes } from './telemetry-snapshot.js'
 import { scanUserCorrections, medianTimeToFirstEditMs, aggregateFileChurn, computePricingCoverage } from './workflow-insights.js'
 import { buildPrAttribution, aggregateByBranch, foldedSessionRows } from './sessions-report.js'
@@ -22,12 +36,21 @@ import { scanAndDetect } from './optimize.js'
 import { callBillableOutputTokens, costBasisShares, sessionBillableOutput, sessionBillableOutputTokens, inferSessionProvider } from './session-output.js'
 import { getDateRange } from './cli-date.js'
 import { activityStreak } from './streak.js'
-import { getDaysInRange, ensureCacheHydrated, loadDailyCache, cachedProjectIdentities, projectDayIdentity, emptyCache, mergeDayEntries, BACKFILL_DAYS, toDateString, type DailyCache, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
+import { assignAntigravityFallbackDay, assignUnattributedDayProvider, applyDailyAccountRules, applyDailyAccountRulesByDate, reconcileProviderAccountDays, getDaysInRange, ensureCacheHydrated, loadDailyCache, currentTzKey, cachedProjectIdentities, projectDayIdentity, emptyCache, mergeDayEntries, replaceDayProvider, BACKFILL_DAYS, toDateString, type CategoryDayStats, type DailyCache, type DailyEntry, type DayStatsSlice, type ModelDayStats, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import { buildGranularHistory } from './granular-history.js'
 import { applyClaudeIdentities, identitySplit } from './claude-identity.js'
 import { spendProjectIdentity } from './spend-flow.js'
 import { folderNameOriginKey, isTemporaryProjectPath, linkedOriginKey, originRepoName, projectOriginKey, TEMPORARY_PROJECTS } from './git-origin.js'
 import { AGGREGATE_ONLY_PROVIDER, excludeAggregateOnlyProjects, excludesAggregateOnlyProviders } from './parser.js'
+import { projectHermesAccountDays } from './hermes-account-days.js'
+import { harnessAccount, projectHarnessDays } from './harness-accounts.js'
+
+type ProjectFilter = (entry: ProjectFilterTarget) => boolean
+
+function scopeIncludesLocal(devices: string[] | undefined, local: DeviceRef | undefined): boolean {
+  const selected = devices?.map(d => d.trim()).filter(Boolean) ?? []
+  return !selected.length || selected.some(d => d.toLowerCase() === 'all' || d === 'local' || d === local?.id || d === local?.name)
+}
 
 // Row caps for the by-PR / by-branch payload aggregations, ranked by cost.
 const TOP_BRANCHES = 15
@@ -136,6 +159,21 @@ export function buildPeriodData(label: string, projects: ProjectSummary[]): Peri
   }> = Object.create(null)
   let inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0
 
+  // Use line items when available. A nonzero invoice for a model can coexist
+  // with missing prices on other calls of that very same model.
+  const pricedEvidence = new Map<string, number>()
+  const pending = new Map<string, { model: string; calls: number; tokens: number }>()
+  const observePricing = (model: string, call: ParsedApiCall, output: number) => {
+    if (!call.costBasis) return
+    const calls = behavioralCallWeight(call)
+    pricedEvidence.set(model, (pricedEvidence.get(model) ?? 0) + calls)
+    if (!isPendingPrice(call)) return
+    const row = pending.get(model) ?? { model, calls: 0, tokens: 0 }
+    const u = call.usage
+    row.calls += calls
+    row.tokens += u.inputTokens + output + Math.max(u.cacheReadInputTokens ?? 0, u.cachedInputTokens ?? 0) + u.cacheCreationInputTokens
+    pending.set(model, row)
+  }
   for (const sess of sessions) {
     inputTokens += sess.totalInputTokens
     // Per-model output uses the same billable-output rule as the headline:
@@ -147,7 +185,7 @@ export function buildPeriodData(label: string, projects: ProjectSummary[]): Peri
     //
     // One walk yields both: the headline total and the per-model split come
     // out of the same pass over this session's assistant calls.
-    const { total: sessionOut, byModel: sessionModelOut } = sessionBillableOutput(sess)
+    const { total: sessionOut, byModel: sessionModelOut } = sessionBillableOutput(sess, observePricing)
     outputTokens += sessionOut
     cacheReadTokens += sess.totalCacheReadTokens
     cacheWriteTokens += sess.totalCacheWriteTokens
@@ -174,8 +212,11 @@ export function buildPeriodData(label: string, projects: ProjectSummary[]): Peri
     }
   }
 
-  const unpricedModels = findUnpricedModels(Object.entries(modelTotals)
+  const legacy = findUnpricedModels(Object.entries(modelTotals)
+    .filter(([model, d]) => !pending.has(model) && pricedEvidence.get(model) !== d.calls)
     .map(([model, d]) => ({ model, calls: d.calls, cost: d.cost, tokens: d.tokens })))
+  const unpricedModels = [...pending.values(), ...legacy].filter(row => row.calls || row.tokens)
+    .sort((a, b) => b.tokens - a.tokens || b.calls - a.calls || a.model.localeCompare(b.model))
   const costBearingCalls = Object.entries(modelTotals)
     .reduce((s, [model, d]) => s + (model === '<synthetic>' || isExpectedFreeModel(model) ? 0 : d.calls), 0)
   const unpricedCalls = unpricedModels.reduce((s, m) => s + m.calls, 0)
@@ -225,13 +266,33 @@ export function getDailyCacheConfigHash(): string {
   return `localModelSavings=${savingsHash}\u0002priceOverrides=${overridesHash}\u0002flatRateModels=${flatRateHash}\u0002modelAliases=${getModelAliasesConfigHash()}`
 }
 
+async function localAttributionContext(): Promise<{ config: CodeburnConfig; deviceId: string }> {
+  const config: CodeburnConfig = await readConfig().catch(() => ({}))
+  const auth = await readHubAuth()
+  const paired = (config.hubs ?? []).map(h => auth.tokens[h.id]).find(t => t && (config.hubs ?? []).some(h => h.id === t.hubId && h.url.replace(/\/+$/, '') === t.url.replace(/\/+$/, '')))
+  const cert = await readFile(join(getSharingDir(), 'device-cert.pem'), 'utf8').catch(() => null)
+  let fingerprint: string | undefined
+  try { if (cert) fingerprint = certFingerprint(new X509Certificate(cert).raw).slice(0, 12) } catch { /* no usable identity */ }
+  return { config, deviceId: paired?.deviceId ?? fingerprint ?? 'local' }
+}
+
+async function attributeLocalProjects(projects: ProjectSummary[]): Promise<ProjectSummary[]> {
+  const { config, deviceId } = await localAttributionContext()
+  // The daily cache is a durable raw baseline. Opt-in assumptions are applied
+  // when reading/syncing it, so disabling them never leaves synthetic labels
+  // sealed into historical usage.
+  const { hermesBillingAccounts: _hermes, antigravityFallbackAccount: _antigravity, ...durableConfig } = config
+  if (durableConfig.accountBackfillRules) durableConfig.accountBackfillRules = durableConfig.accountBackfillRules.filter(rule => !rule.dailyDate)
+  return applyAccounts(projects, { deviceId, deviceName: config.deviceName?.trim() || hostname(), config: durableConfig })
+}
+
 async function hydrateCache(): Promise<DailyCache> {
   try {
     return await ensureCacheHydrated(
       // The cache writer seals whole days, gateway slice included: a past
       // day's aggregate row can never be fetched again, so the opt-in has to
       // work retroactively off what was stored.
-      (range) => parseAllSessions(range, 'all', { includeAggregateOnly: true }),
+      (range) => parseAllSessions(range, 'all', { includeAggregateOnly: true }).then(attributeLocalProjects),
       aggregateProjectsIntoDays,
       getDailyCacheConfigHash(),
       // Never finalize the daily history off a partial (interrupted) session
@@ -261,8 +322,9 @@ async function hydrateCache(): Promise<DailyCache> {
  * no source discovery, transcript read, or session-cache parse is repeated.
  */
 export async function hydrateDailyCacheFromNormalizedProjects(projects: ProjectSummary[], complete = true): Promise<DailyCache> {
+  const attributed = await attributeLocalProjects(projects)
   return ensureCacheHydrated(
-    (range) => Promise.resolve(filterProjectsByDateRange(projects, range)),
+    (range) => Promise.resolve(filterProjectsByDateRange(attributed, range)),
     aggregateProjectsIntoDays,
     getDailyCacheConfigHash(),
     () => complete,
@@ -293,6 +355,8 @@ function hydrationStateFor(hydration: ReturnType<typeof sessionHydrationSnapshot
 
 export type PeriodInfo = { range: DateRange; label: string }
 export type AggregateOpts = {
+  /** Only the opted-in desktop serve status request may request these fields. */
+  desktopReports?: boolean
   provider?: string
   project?: string[]
   exclude?: string[]
@@ -306,6 +370,14 @@ export type AggregateOpts = {
   /// true. The desktop app never renders it, so it passes `--no-timeline` to
   /// skip the buildGranularHistory pass on every menubar poll.
   timeline?: boolean
+  /// Multi-device scope (`['all']`, `['local']`, or specific device IDs/names).
+  devices?: string[]
+  /// Account filter (`['all']` or specific account IDs/labels).
+  accounts?: string[]
+  /// Optional MirrorStore override (primarily for tests).
+  mirrorStore?: MirrorStore
+  /// Optional local device ref override (primarily for tests).
+  localDevice?: DeviceRef
 }
 
 type ConfigOption = { id: string; label: string; path: string }
@@ -369,18 +441,22 @@ export function mergeDayModelsByDisplayName(models: DailyEntry['models']): Array
   calls: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
   rawModels: string[]
 }> {
-  const merged = new Map<string, { cost: number; savingsUSD: number; calls: number; inputTokens: number; outputTokens: number; rawModels: string[] }>()
+  const merged = new Map<string, { cost: number; savingsUSD: number; calls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; rawModels: string[] }>()
   for (const [raw, m] of Object.entries(models)) {
     if (raw === '<synthetic>') continue
     const name = modelRowKey(raw)
-    const acc = merged.get(name) ?? { cost: 0, savingsUSD: 0, calls: 0, inputTokens: 0, outputTokens: 0, rawModels: [] }
+    const acc = merged.get(name) ?? { cost: 0, savingsUSD: 0, calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, rawModels: [] }
     acc.cost += m.cost
     acc.savingsUSD += m.savingsUSD ?? 0
     acc.calls += m.calls
     acc.inputTokens += m.inputTokens
     acc.outputTokens += m.outputTokens
+    acc.cacheReadTokens += m.cacheReadTokens ?? 0
+    acc.cacheWriteTokens += m.cacheWriteTokens ?? 0
     if (!acc.rawModels.includes(raw)) acc.rawModels.push(raw)
     merged.set(name, acc)
   }
@@ -399,6 +475,8 @@ function dailyEntriesToHistory(days: ReturnType<typeof aggregateProjectsIntoDays
         calls: m.calls,
         inputTokens: m.inputTokens,
         outputTokens: m.outputTokens,
+        cacheReadTokens: m.cacheReadTokens,
+        cacheWriteTokens: m.cacheWriteTokens,
         ...(m.rawModels.length > 1 ? { rawModels: m.rawModels } : {}),
       }))
     return {
@@ -687,6 +765,122 @@ function sliceDayToProject(day: DailyEntry, matches: ProjectFilter): DailyEntry 
 /// `sliceHistorical` narrows the cache-sourced days only. Today's days come from
 /// a parse the caller already name-filtered, so re-slicing them would be a no-op
 /// at best and could only lose data the filter meant to keep.
+/** Replace a historical provider only when the full live and duplicate evidence explains it. */
+export function reconcileDuplicateDaySlices(cacheDays: DailyEntry[], liveDays: DailyEntry[], duplicateDays: DailyEntry[]): DailyEntry[] {
+  const liveByDate = new Map(liveDays.map(day => [day.date, day]))
+  const duplicateByDate = new Map(duplicateDays.map(day => [day.date, day]))
+  const fields = ['calls', 'cost', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const
+  return cacheDays.map(day => {
+    const live = liveByDate.get(day.date), duplicate = duplicateByDate.get(day.date)
+    if (!live || !duplicate) return day
+    let result = day
+    for (const [provider, repeated] of Object.entries(duplicate.providers)) {
+      const saved = result.providers[provider], fresh = live.providers[provider]
+      if (!saved || !fresh || !day.byAccount || !live.byAccount || !duplicate.byAccount) continue
+      // Opaque accounts can stay untouched only when explicit provider slices
+      // fully explain the provider total in each of the three source days.
+      if (![day, live, duplicate].every(d => fields.every(field => {
+        const total = d.providers[provider]?.[field]
+        const parts = Object.values(d.byAccount!).flatMap(account => account.providers?.[provider] ? [account.providers[provider]![field]] : [])
+        return typeof total === 'number' && Number.isFinite(total) && parts.every(part => typeof part === 'number' && Number.isFinite(part))
+          && Math.abs(total - parts.reduce<number>((sum, part) => sum + (part as number), 0)) <= (field === 'cost' ? 1e-8 : 0)
+      }))) continue
+      if (!fields.every(field => {
+        const a = saved[field], b = fresh[field], c = repeated[field]
+        return typeof a === 'number' && Number.isFinite(a) && typeof b === 'number' && Number.isFinite(b) && typeof c === 'number' && Number.isFinite(c)
+          && Math.abs(a - b - c) <= (field === 'cost' ? 1e-8 : 0)
+      })) continue
+      // Every account must independently reconcile; otherwise a duplicate with a
+      // different attribution could silently move usage between account filters.
+      const ids = new Set([...Object.keys(day.byAccount), ...Object.keys(live.byAccount), ...Object.keys(duplicate.byAccount)])
+      if (![...ids].every(id => fields.every(field => {
+        const value = (entry: DailyEntry) => {
+          const slice = entry.byAccount?.[id]?.providers?.[provider]
+          return slice ? slice[field] : 0
+        }
+        const a = value(day), b = value(live), c = value(duplicate)
+        return typeof a === 'number' && Number.isFinite(a) && typeof b === 'number' && Number.isFinite(b) && typeof c === 'number' && Number.isFinite(c) && Math.abs(a - b - c) <= (field === 'cost' ? 1e-8 : 0)
+      }))) continue
+      result = replaceDayProvider(result, live, provider)
+    }
+    return result
+  })
+}
+
+// A sealed day may predate the price of a new model. Only replace a
+// provider when the same calls and token counts match down to the model.
+// Codex writes with no distinct rate return to plain input. That transfer
+// must conserve every prompt token. No existing charge is re-rated.
+function reconcileMissingPrices(days: DailyEntry[], liveDays: DailyEntry[]): DailyEntry[] {
+  const fresh = new Map(liveDays.map(day => [day.date, day]))
+  const sameUsage = (a: ProviderDaySlice, b: ProviderDaySlice, provider: string) => {
+    if (!(['calls', 'outputTokens', 'cacheReadTokens'] as const).every(k => Number.isFinite(a[k]) && a[k] === b[k])) return false
+    if (a.inputTokens == null || b.inputTokens == null || a.cacheWriteTokens == null || b.cacheWriteTokens == null) return false
+    if (a.inputTokens === b.inputTokens && a.cacheWriteTokens === b.cacheWriteTokens) return true
+    return provider === 'codex' && b.cost > a.cost && a.cacheWriteTokens > b.cacheWriteTokens
+      && b.inputTokens - a.inputTokens === a.cacheWriteTokens - b.cacheWriteTokens
+  }
+  return days.map(day => {
+    const live = fresh.get(day.date)
+    if (!live) return day
+    let next = day
+    for (const [provider, incoming] of Object.entries(live.providers)) {
+      const saved = day.providers[provider]
+      if (!saved?.models || !incoming.models) continue
+      if (!sameUsage(saved, incoming, provider)) {
+        // Recover only fully evidenced zero-cost models on an incomplete day.
+        // Never replace the surviving ledger with a smaller session export.
+        if (provider !== 'antigravity' || saved.calls <= incoming.calls) continue
+        for (const [key, model] of Object.entries(incoming.models)) {
+          const old = ownValue(saved.models, key)
+          const split = priceSplit(model)
+          if (!old || old.cost !== 0 || !(model.cost > 0) || !sameUsage(old, model, provider) || !split || !ownValue(day.models, key)) continue
+          if (next === day) next = structuredClone(day)
+          const targets: DayStatsSlice[] = [next, next.providers[provider]!]
+          for (const account of Object.values(next.byAccount ?? {})) {
+            const tool = account.providers?.[provider]
+            const part = tool?.models && ownValue(tool.models, key)
+            if (tool && part && !part.cost && sameUsage(old, part, provider)) targets.push(account, tool)
+          }
+          for (const target of targets) {
+            target.cost += model.cost
+            const bucket = target.models && ownValue(target.models, key)
+            if (bucket) bucket.cost += model.cost
+            for (const [name, cost] of split.projects) {
+              const project = target.projects && ownValue(target.projects, name)
+              if (project) project.cost += cost
+            }
+            for (const [name, cost] of split.categories) {
+              const category = target.categories && ownValue(target.categories, name)
+              if (category) category.cost += cost
+            }
+          }
+        }
+        continue
+      }
+      if (Math.abs(incoming.cost - saved.cost) <= 1e-10) continue
+      const models = Object.entries(incoming.models)
+      if (models.length !== Object.keys(saved.models).length) continue
+      let delta = 0
+      const explained = models.every(([key, model]) => {
+        const old = ownValue(saved.models!, key)
+        if (!old || !sameUsage(old, model, provider)) return false
+        const diff = model.cost - old.cost
+        if (Math.abs(diff) <= 1e-10) return true
+        if (diff < 0) {
+          if (provider !== 'opencode' || !model.freeEstimateUSD || Math.abs(diff + model.freeEstimateUSD) > 1e-8) return false
+        } else if (old.cost !== 0 && Math.abs(diff - (model.recoveredCostUSD ?? 0)) > 1e-8) return false
+        delta += diff
+        return true
+      })
+      if (explained && Math.abs(delta) > 1e-10 && Math.abs(incoming.cost - saved.cost - delta) <= 1e-8) {
+        next = replaceDayProvider(next, live, provider)
+      }
+    }
+    return next
+  })
+}
+
 function unionDaysForPeriod(
   cache: DailyCache,
   todayAllDays: DailyEntry[],
@@ -849,6 +1043,8 @@ export function buildDurableOverviewFromNormalizedIndex(
 /// models, workflow intelligence, per-session drill-down) are enriched from a
 /// fresh parse of the surviving sessions.
 export type DurablePeriod = {
+  accountUsage?: AccountUsage[]
+  accountChoices?: AccountChoice[]
   /// Durable headline totals for the period.
   data: PeriodData
   /// The exact provider-sliced, day-filtered day set behind `data`. Daily rows
@@ -879,6 +1075,8 @@ export type DurablePeriod = {
   /// Fresh per-period parse (provider + name filtered) for detail views that
   /// still need surviving session files.
   liveProjects: ProjectSummary[]
+  /** False when unresolved local Claude days were removed from the live scan. */
+  scanMatchesUnfiltered: boolean
   /// Shared durable cache. All-provider requests hydrate it; provider-scoped
   /// requests load it without triggering unrelated provider scans.
   cache: DailyCache
@@ -899,12 +1097,648 @@ export const HEADLINE_PERIODS = ['today', 'week', '30days', 'month', 'all', 'lif
 export type HeadlinePeriod = typeof HEADLINE_PERIODS[number]
 export type PeriodTotals = Partial<Record<HeadlinePeriod, { cost: number; calls: number; inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number }>>
 
-export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: AggregateOpts = {}): Promise<DurablePeriod> {
+function mergeModelMaps(
+  a: Record<string, ModelDayStats> | undefined,
+  b: Record<string, ModelDayStats> | undefined,
+): Record<string, ModelDayStats> {
+  const out: Record<string, ModelDayStats> = {}
+  for (const src of [a, b]) {
+    if (!src) continue
+    for (const [m, stats] of Object.entries(src)) {
+      const prev = Object.hasOwn(out, m) ? out[m] : undefined
+      out[m] = prev
+        ? {
+            cost: prev.cost + stats.cost,
+            calls: prev.calls + stats.calls,
+            inputTokens: prev.inputTokens + stats.inputTokens,
+            outputTokens: prev.outputTokens + stats.outputTokens,
+            cacheReadTokens: prev.cacheReadTokens + stats.cacheReadTokens,
+            cacheWriteTokens: prev.cacheWriteTokens + stats.cacheWriteTokens,
+            savingsUSD: (prev.savingsUSD ?? 0) + (stats.savingsUSD ?? 0),
+          }
+        : { ...stats }
+    }
+  }
+  return out
+}
+
+function mergeCategoryMaps(
+  a: Record<string, CategoryDayStats> | undefined,
+  b: Record<string, CategoryDayStats> | undefined,
+): Record<string, CategoryDayStats> {
+  const out: Record<string, CategoryDayStats> = {}
+  for (const src of [a, b]) {
+    if (!src) continue
+    for (const [c, stats] of Object.entries(src)) {
+      const prev = Object.hasOwn(out, c) ? out[c] : undefined
+      out[c] = prev
+        ? {
+            cost: prev.cost + stats.cost,
+            turns: prev.turns + stats.turns,
+            editTurns: prev.editTurns + stats.editTurns,
+            oneShotTurns: prev.oneShotTurns + stats.oneShotTurns,
+            savingsUSD: (prev.savingsUSD ?? 0) + (stats.savingsUSD ?? 0),
+          }
+        : { ...stats }
+    }
+  }
+  return out
+}
+
+function mergeProjectMaps(
+  a: Record<string, ProjectDayStats> | undefined,
+  b: Record<string, ProjectDayStats> | undefined,
+): Record<string, ProjectDayStats> | undefined {
+  if (!a && !b) return undefined
+  const out: Record<string, ProjectDayStats> = {}
+  for (const src of [a, b]) {
+    if (!src) continue
+    for (const [key, stats] of Object.entries(src)) {
+      const prev = Object.hasOwn(out, key) ? out[key] : undefined
+      const next: ProjectDayStats = prev
+        ? {
+            cost: prev.cost + stats.cost,
+            calls: prev.calls + stats.calls,
+            savingsUSD: (prev.savingsUSD ?? 0) + (stats.savingsUSD ?? 0),
+            sessions: (prev.sessions ?? 0) + (stats.sessions ?? 0),
+            ...(prev.path || stats.path ? { path: prev.path ?? stats.path } : {}),
+            ...(prev.originKey || stats.originKey ? { originKey: prev.originKey ?? stats.originKey } : {}),
+          }
+        : { ...stats }
+      Object.defineProperty(out, key, { value: next, enumerable: true, writable: true, configurable: true })
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function mergeDayStatsSlice(a: DayStatsSlice | undefined, b: DayStatsSlice, includeProviders = false): DayStatsSlice {
+  if (!a) {
+    const clone: DayStatsSlice = {
+      ...b,
+      ...(b.models ? { models: mergeModelMaps(undefined, b.models) } : {}),
+      ...(b.categories ? { categories: mergeCategoryMaps(undefined, b.categories) } : {}),
+      ...(b.projects ? { projects: mergeProjectMaps(undefined, b.projects) } : {}),
+      ...(includeProviders && b.providers ? { providers: mergeSliceRecord(undefined, b.providers, false) } : {}),
+    }
+    return clone
+  }
+  const models = a.models || b.models ? mergeModelMaps(a.models, b.models) : undefined
+  const categories = a.categories || b.categories ? mergeCategoryMaps(a.categories, b.categories) : undefined
+  const projects = mergeProjectMaps(a.projects, b.projects)
+  const providers = includeProviders && (a.providers || b.providers)
+    ? mergeSliceRecord(a.providers, b.providers, false)
+    : undefined
+  return {
+    cost: a.cost + b.cost,
+    calls: a.calls + b.calls,
+    savingsUSD: (a.savingsUSD ?? 0) + (b.savingsUSD ?? 0),
+    ...(a.sessions !== undefined || b.sessions !== undefined ? { sessions: (a.sessions ?? 0) + (b.sessions ?? 0) } : {}),
+    ...(a.inputTokens !== undefined || b.inputTokens !== undefined ? { inputTokens: (a.inputTokens ?? 0) + (b.inputTokens ?? 0) } : {}),
+    ...(a.outputTokens !== undefined || b.outputTokens !== undefined ? { outputTokens: (a.outputTokens ?? 0) + (b.outputTokens ?? 0) } : {}),
+    ...(a.cacheReadTokens !== undefined || b.cacheReadTokens !== undefined ? { cacheReadTokens: (a.cacheReadTokens ?? 0) + (b.cacheReadTokens ?? 0) } : {}),
+    ...(a.cacheWriteTokens !== undefined || b.cacheWriteTokens !== undefined ? { cacheWriteTokens: (a.cacheWriteTokens ?? 0) + (b.cacheWriteTokens ?? 0) } : {}),
+    ...(a.editTurns !== undefined || b.editTurns !== undefined ? { editTurns: (a.editTurns ?? 0) + (b.editTurns ?? 0) } : {}),
+    ...(a.oneShotTurns !== undefined || b.oneShotTurns !== undefined ? { oneShotTurns: (a.oneShotTurns ?? 0) + (b.oneShotTurns ?? 0) } : {}),
+    ...(models && Object.keys(models).length > 0 ? { models } : {}),
+    ...(categories && Object.keys(categories).length > 0 ? { categories } : {}),
+    ...(projects ? { projects } : {}),
+    ...(providers && Object.keys(providers).length > 0 ? { providers } : {}),
+  }
+}
+
+function mergeSliceRecord(
+  a: Record<string, DayStatsSlice> | undefined,
+  b: Record<string, DayStatsSlice> | undefined,
+  includeProviders = false,
+): Record<string, DayStatsSlice> {
+  const out: Record<string, DayStatsSlice> = {}
+  for (const src of [a, b]) {
+    if (!src) continue
+    for (const [key, slice] of Object.entries(src)) {
+      const prev = Object.hasOwn(out, key) ? out[key] : undefined
+      const merged = mergeDayStatsSlice(prev, slice, includeProviders)
+      Object.defineProperty(out, key, { value: merged, enumerable: true, writable: true, configurable: true })
+    }
+  }
+  return out
+}
+
+function sumDailyEntries(a: DailyEntry, b: DailyEntry): DailyEntry {
+  const providers = mergeSliceRecord(a.providers, b.providers, false)
+  const models = mergeModelMaps(a.models, b.models)
+  const categories = mergeCategoryMaps(a.categories, b.categories)
+  const projects = mergeProjectMaps(a.projects, b.projects)
+  const byAccount = a.byAccount || b.byAccount ? mergeSliceRecord(a.byAccount, b.byAccount, true) : undefined
+  return {
+    date: a.date,
+    cost: a.cost + b.cost,
+    savingsUSD: (a.savingsUSD ?? 0) + (b.savingsUSD ?? 0),
+    calls: a.calls + b.calls,
+    sessions: a.sessions + b.sessions,
+    editTurns: (a.editTurns ?? 0) + (b.editTurns ?? 0),
+    oneShotTurns: (a.oneShotTurns ?? 0) + (b.oneShotTurns ?? 0),
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+    cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+    providers,
+    models,
+    categories,
+    ...(projects ? { projects } : {}),
+    ...(byAccount ? { byAccount } : {}),
+  }
+}
+
+// A complete provider/day reconstruction may improve unknown attribution, but
+// never erase a named account already established by the durable day.
+function reconcileKnownAccountEvidence(days: DailyEntry[], fresh: DailyEntry[], provider: string): DailyEntry[] {
+  const incoming = new Map(fresh.map(day => [day.date, day]))
+  const projected = reconcileProviderAccountDays(days, fresh, provider)
+  return projected.map((day, index) => {
+    const baseline = days[index]!
+    const current = incoming.get(day.date)
+    if (day === baseline) {
+      const oldSlice = baseline.providers[provider], newSlice = current?.providers[provider]
+      const oldAccounts = baseline.byAccount, newAccounts = current?.byAccount
+      if (!oldSlice || !newSlice || !oldAccounts || !newAccounts || !oldAccounts.unattributed?.providers?.[provider]) return baseline
+      if (Object.values(oldAccounts).some(slice => !slice.providers) || Object.values(newAccounts).some(slice => !slice.providers)) return baseline
+      const named = Object.entries(newAccounts).filter(([id, slice]) => id !== 'unattributed' && (slice.providers?.[provider]?.calls ?? 0) > 0)
+      if (named.length !== 1 || (newAccounts.unattributed?.providers?.[provider]?.calls ?? 0) > 0) return baseline
+      const id = named[0]![0]
+      if (Object.entries(oldAccounts).some(([key, slice]) => key !== 'unattributed' && key !== id && (slice.providers?.[provider]?.calls ?? 0) > 0)) return baseline
+      for (const field of ['calls', 'cost', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) {
+        const old = oldSlice[field], next = newSlice[field]
+        if (typeof old !== 'number' || !Number.isFinite(old) || typeof next !== 'number' || !Number.isFinite(next)) return baseline
+        const tolerance = field === 'cost' ? 1e-8 : 0
+        const parts = [...Object.values(oldAccounts), ...Object.values(newAccounts)].map(slice => slice.providers?.[provider]).filter(slice => slice != null)
+        if (parts.some(slice => typeof slice[field] !== 'number' || !Number.isFinite(slice[field]))) return baseline
+        const oldSum = Object.values(oldAccounts).reduce((sum, slice) => sum + (slice.providers?.[provider]?.[field] ?? 0), 0)
+        const newSum = Object.values(newAccounts).reduce((sum, slice) => sum + (slice.providers?.[provider]?.[field] ?? 0), 0)
+        if (Math.abs(old - next) > tolerance || Math.abs(old - oldSum) > tolerance || Math.abs(next - newSum) > tolerance) return baseline
+      }
+      return assignUnattributedDayProvider(baseline, provider, id)
+    }
+    const preservesKnown = Object.entries(baseline.byAccount ?? {}).every(([id, slice]) => {
+      if (id === 'unattributed' || !slice.providers?.[provider]) return true
+      const old = slice.providers[provider]!, next = current?.byAccount?.[id]?.providers?.[provider]
+      return !!next && (['calls', 'cost', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const)
+        .every(field => (next[field] ?? 0) + (field === 'cost' ? 1e-8 : 0) >= (old[field] ?? 0))
+    })
+    return preservesKnown ? day : baseline
+  })
+}
+
+function accountDaySelector(resolvedAccountIds: Set<string>, wantedLower: Set<string>, groupTools = false) {
+  return (day: DailyEntry): DailyEntry[] => {
+    // A legacy whole-day row has no evidence from which to infer a named
+    // account. Preserve it only under the explicit unattributed selection.
+    if (!day.byAccount) return wantedLower.has(ACCOUNT_UNATTRIBUTED.toLowerCase()) ? [day] : []
+    let combined: DayStatsSlice | undefined
+    const matchedByAccount: Record<string, DayStatsSlice> = {}
+    for (const [accId, slice] of Object.entries(day.byAccount)) {
+      if (!resolvedAccountIds.has(accId) && !wantedLower.has(accId.toLowerCase()) &&
+          !(groupTools && resolvedAccountIds.has(billingId(accId)))) continue
+      combined = mergeDayStatsSlice(combined, slice, true)
+      Object.defineProperty(matchedByAccount, accId, { value: slice, enumerable: true, writable: true, configurable: true })
+    }
+    if (!combined) return []
+    return [{
+      ...day,
+      cost: combined.cost,
+      calls: combined.calls,
+      sessions: combined.sessions ?? 0,
+      inputTokens: combined.inputTokens ?? 0,
+      outputTokens: combined.outputTokens ?? 0,
+      cacheReadTokens: combined.cacheReadTokens ?? 0,
+      cacheWriteTokens: combined.cacheWriteTokens ?? 0,
+      savingsUSD: combined.savingsUSD ?? 0,
+      editTurns: combined.editTurns ?? 0,
+      oneShotTurns: combined.oneShotTurns ?? 0,
+      models: combined.models ?? {},
+      categories: combined.categories ?? {},
+      providers: combined.providers ?? {},
+      ...(combined.projects ? { projects: combined.projects } : { projects: undefined }),
+      byAccount: matchedByAccount,
+    }]
+  }
+}
+
+async function mergeMirroredDailyCache(
+  localCache: DailyCache,
+  opts: AggregateOpts,
+  rangeStartStr: string,
+  rangeEndStr: string,
+  singlePolicy?: SingleAccountPolicy,
+  unresolvedHermesDays?: Set<string>,
+  unresolvedAccounts?: Set<string>,
+  unresolvedAccountSlices?: DailyEntry[],
+  coveredSessions?: Array<{ device: string; date: string; provider: string; account: string; session: SessionSummary }>,
+): Promise<DailyCache & { harnessAccounts?: AccountRef[] }> {
+  const normalizedDevices = opts.devices?.map(d => d.trim()).filter(Boolean)
+  const normalizedAccounts = opts.accounts?.map(a => a.trim()).filter(Boolean)
+  const hasDeviceFilter = Boolean(normalizedDevices && normalizedDevices.length > 0 && !(normalizedDevices.length === 1 && normalizedDevices[0] === 'local'))
+  const hasAccountFilter = Boolean(normalizedAccounts && normalizedAccounts.length > 0 && !normalizedAccounts.some(a => a.toLowerCase() === 'all'))
+  const accountConfig = await readConfig().catch(() => ({} as CodeburnConfig))
+  const links = reportBillingLinks(accountConfig)
+  const reconcileHermes = hasHermesBillingMappings(accountConfig) && (hasAccountFilter || opts.provider === 'hermes' || accountConfig.harnessAccountFallback === true)
+  const catalog = (days: DailyEntry[]): AccountRef[] => {
+    const accounts = new Map<string, AccountRef>()
+    if (accountConfig.harnessAccountFallback === true) for (const day of days) for (const id of Object.keys(day.byAccount ?? {})) {
+      const account = id.startsWith('harness:') ? harnessAccount(id.slice('harness:'.length)) : undefined
+      if (account) accounts.set(account.id, account)
+    }
+    return [...accounts.values()]
+  }
+  if (!hasDeviceFilter && !hasAccountFilter && !opts.mirrorStore) {
+    return { ...localCache, harnessAccounts: catalog(localCache.days) }
+  }
+
+  const devices = normalizedDevices && normalizedDevices.length > 0 ? normalizedDevices : ['local']
+  const wantsAll = devices.some(d => d.toLowerCase() === 'all')
+  const localId = opts.localDevice?.id
+  const localName = opts.localDevice?.name
+  const wantsLocal = wantsAll || devices.includes('local') || (localId ? devices.includes(localId) : false) || (localName ? devices.includes(localName) : false)
+  const wantsRemote = wantsAll || devices.some(d => d !== 'local' && d !== localId && d !== localName)
+
+  const byDate = new Map<string, DailyEntry>()
+  const store = (wantsRemote || hasAccountFilter) ? (opts.mirrorStore ?? new MirrorStore()) : null
+  const meta = store ? await store.readDevicesMeta().catch(() => ({ version: 1 as const, updatedAt: '', devices: {} as Record<string, { name?: string; accounts?: AccountRef[] }> })) : null
+  const remoteData: Array<{ id: string; days: DailyEntry[] }> = []
+  if (wantsRemote && store && meta) {
+    const allIds = await store.listDeviceIds()
+    const targetIds = allIds.filter(id => {
+      if (wantsLocal && localId && id === localId) return false
+      if (wantsAll) return true
+      const name = meta.devices[id]?.name
+      return devices.includes(id) || (name ? devices.includes(name) : false)
+    })
+    for (const id of targetIds) {
+      let rawRemoteDays = await store.readDailyEntries(id, rangeStartStr, rangeEndStr)
+      // Sessions can arrive ahead of the device's next closed daily shard.
+      // Fill the uncovered tail only, never overwrite an existing daily row.
+      if (links && (links.groupBy === 'model' || links.deviceIds.includes(id))) {
+        const until = new Date(rangeEndStr + 'T23:59:59.999')
+        const now = new Date()
+        const stop = new Date(Math.min(until.getTime(), new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - 1))
+        const last = rawRemoteDays.at(-1)
+        const from = last ? new Date(last.date + 'T00:00:00') : new Date(rangeStartStr + 'T00:00:00')
+        if (last) from.setDate(from.getDate() + 1)
+        if (from <= stop) {
+          const tail = await parseAllSessions({ start: from, end: stop }, opts.provider ?? 'all', {
+            devices: [id], mirrorStore: store, localDevice: opts.localDevice, projectHarnessAccounts: true, includeAggregateOnly: true,
+          })
+          const extra = aggregateProjectsIntoDays(tail).filter(d => d.date >= toDateString(from) && d.date <= toDateString(stop))
+          rawRemoteDays = [...rawRemoteDays, ...extra]
+        }
+      }
+      remoteData.push({ id, days: singlePolicy ? singlePolicy.projectDays(rawRemoteDays, id) : rawRemoteDays })
+    }
+  }
+
+  const hasUnknown = (day: DailyEntry) => !!day.providers.hermes && (!day.byAccount || !!day.byAccount.unattributed?.providers?.hermes)
+  const needsHermes = reconcileHermes && ((unresolvedHermesDays?.size ?? 0) > 0 || remoteData.some(item => item.days.some(hasUnknown)))
+  let localDays = localCache.days
+  if (needsHermes) {
+    const start = new Date(`${rangeStartStr}T00:00:00`), end = new Date(`${rangeEndStr}T23:59:59.999`)
+    if (wantsLocal && localId) {
+      const raw = await parseAllSessions({ start, end }, 'hermes', { includeAggregateOnly: true })
+      const attributed = await applyAccounts(raw, { deviceId: localId, config: accountConfig, observe: false })
+      localDays = mergeDayEntries(localDays, aggregateProjectsIntoDays(attributed), false)
+    }
+    if (store) {
+      for (const item of remoteData) {
+        const { id } = item
+        const sessions = await store.readSessions([id], { start, end }, undefined, 'hermes')
+        const hermesSessions = sessions.filter(session => inferSessionProvider(session) === 'hermes')
+        const projects: ProjectSummary[] = [{ project: 'mirror', projectPath: '', sessions: hermesSessions,
+          totalCostUSD: hermesSessions.reduce((n, s) => n + s.totalCostUSD, 0),
+          totalSavingsUSD: hermesSessions.reduce((n, s) => n + s.totalSavingsUSD, 0),
+          totalApiCalls: hermesSessions.reduce((n, s) => n + s.apiCalls, 0),
+          totalProxiedCostUSD: 0,
+        }]
+        const attributed = await applyAccounts(projects, { deviceId: id, config: accountConfig, observe: false })
+        const fresh = aggregateProjectsIntoDays(attributed)
+        const projected = reconcileProviderAccountDays(item.days, fresh, 'hermes', !!links)
+        for (let i = 0; i < item.days.length; i++) {
+          const day = item.days[i]!
+          if (projected[i] === day && hasUnknown(day)) unresolvedHermesDays?.add(day.date)
+        }
+        // Fill missing device/day provider slices before any date-level block,
+        // so an opaque day on one device cannot hide another device's calls.
+        item.days = mergeDayEntries(projected, fresh, false)
+      }
+    }
+  }
+  // Read only devices and dates with an unknown provider slice. The mirror
+  // index bounds these reads; if source coverage is incomplete the durable
+  // attribution remains authoritative and no stored rows are changed.
+  if (hasAccountFilter && store) for (const item of remoteData) {
+    const candidates = item.days.filter(day => Object.entries(day.byAccount?.unattributed?.providers ?? {})
+      .some(([provider, slice]) => provider === 'codex' && !!slice && !!day.providers[provider] && (opts.provider == null || opts.provider === 'all' || opts.provider === provider)))
+    if (!candidates.length) continue
+    const dates = candidates.map(day => day.date).sort()
+    const start = new Date(`${dates[0]}T00:00:00`), end = new Date(`${dates[dates.length - 1]}T23:59:59.999`)
+    const sessions = await store.readSessions([item.id], { start, end }).catch(() => [])
+    const sessionDays = new Map<SessionSummary, DailyEntry[]>()
+    const projects: ProjectSummary[] = [{ project: 'mirror', projectPath: '', sessions,
+      totalCostUSD: 0, totalSavingsUSD: 0, totalApiCalls: 0, totalProxiedCostUSD: 0 }]
+    const attributed = await applyAccounts(projects, { deviceId: item.id, config: accountConfig, observe: false })
+    const fresh = aggregateProjectsIntoDays(attributed)
+    const providers = new Set(candidates.flatMap(day => Object.keys(day.byAccount?.unattributed?.providers ?? {}).filter(provider => provider === 'codex')))
+    for (const provider of providers) {
+      const before = item.days
+      item.days = reconcileKnownAccountEvidence(before, fresh, provider)
+      for (let i = 0; i < before.length; i++) {
+        const day = before[i]!
+        if (day.byAccount?.unattributed?.providers?.[provider] && item.days[i] === day) {
+          unresolvedAccounts?.add(JSON.stringify([item.id, day.date, provider]))
+          // Confirm the surviving same-account set fits within the durable
+          // named slice before treating any session in it as already counted.
+          const groups = new Map<string, { sessions: SessionSummary[]; totals: number[]; valid: boolean }>()
+          const fields = ['calls', 'cost', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const
+          for (const session of sessions) {
+            if (inferSessionProvider(session) !== provider || !session.account?.id || session.account.id === 'unattributed'
+              || !day.byAccount?.[session.account.id]?.providers?.[provider]) continue
+            const first = new Date(session.firstTimestamp), last = new Date(session.lastTimestamp)
+            if (!Number.isFinite(first.getTime()) || !Number.isFinite(last.getTime()) || toDateString(first) > day.date || toDateString(last) < day.date) continue
+            let derived = sessionDays.get(session)
+            if (!derived) {
+              derived = aggregateProjectsIntoDays([{ project: session.project, projectPath: session.workingDirectory || '', sessions: [session], totalCostUSD: 0, totalSavingsUSD: 0, totalApiCalls: 0, totalProxiedCostUSD: 0 }])
+              sessionDays.set(session, derived)
+            }
+            const one = derived.find(value => value.date === day.date)
+            if (!one?.byAccount || Object.keys(one.providers).some(key => key !== provider)) continue
+            const accounts = Object.entries(one.byAccount).filter(([, slice]) => !!slice.providers?.[provider])
+            if (accounts.length !== 1 || accounts[0]![0] !== session.account.id) continue
+            const actual = accounts[0]![1].providers?.[provider]
+            if (!actual) continue
+            const group = groups.get(session.account.id) ?? { sessions: [], totals: fields.map(() => 0), valid: true }
+            group.sessions.push(session)
+            fields.forEach((field, index) => {
+              const value = actual[field]
+              if (typeof value !== 'number' || !Number.isFinite(value)) group.valid = false
+              else group.totals[index] = group.totals[index]! + value
+            })
+            groups.set(session.account.id, group)
+          }
+          for (const [id, group] of groups) {
+            const held = day.byAccount?.[id]?.providers?.[provider]
+            if (!held || !group.valid || !fields.every((field, index) => typeof held[field] === 'number' && Number.isFinite(held[field])
+              && group.totals[index]! <= held[field]! + (field === 'cost' ? 1e-8 : 0))) continue
+            for (const session of group.sessions) coveredSessions?.push({ device: item.id, date: day.date, provider, account: id, session })
+          }
+        }
+      }
+    }
+  }
+  for (const item of remoteData) {
+    item.days = applyDailyAccountRulesByDate(item.days, accountConfig.accountBackfillRules ?? [], item.id)
+    item.days = linkBillingDays(item.days, item.id, links)
+    if (accountConfig.harnessAccountFallback === true) item.days = projectHarnessDays(item.days)
+  }
+  if (wantsLocal) for (const d of localDays) byDate.set(d.date, d)
+  for (const item of remoteData) for (const rd of item.days) {
+    const prev = byDate.get(rd.date)
+    byDate.set(rd.date, prev ? sumDailyEntries(prev, rd) : rd)
+  }
+
+  let mergedDays = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date))
+  const harnessAccounts = catalog(mergedDays)
+  if (hasAccountFilter && normalizedAccounts) {
+    const wantedExact = new Set(normalizedAccounts)
+    const wantedLower = new Set(normalizedAccounts.map(a => a.toLowerCase()))
+    const resolvedAccountIds = new Set<string>(normalizedAccounts)
+    if (meta) {
+      for (const dev of Object.values(meta.devices)) {
+        for (const acc of dev.accounts ?? []) {
+          if (wantedExact.has(acc.id) || (acc.label && wantedLower.has(acc.label.toLowerCase()))) {
+            resolvedAccountIds.add(acc.id)
+          }
+        }
+      }
+    }
+    const accountLog = await readAccountLog().catch(() => null)
+    if (accountLog) {
+      for (const entry of accountLog.entries) {
+        if (wantedExact.has(entry.accountId) || (entry.label && wantedLower.has(entry.label.toLowerCase()))) {
+          resolvedAccountIds.add(entry.accountId)
+        }
+      }
+    }
+    for (const id of Object.values(accountConfig.hermesBillingAccounts ?? {})) {
+      if (typeof id !== 'string') continue
+      const label = accountConfig.accountAliases?.[id] || id.slice(0, 12)
+      if (wantedExact.has(id) || wantedLower.has(label.toLowerCase())) resolvedAccountIds.add(id)
+    }
+    const selectAccountDay = accountDaySelector(resolvedAccountIds, wantedLower)
+    mergedDays = mergedDays.flatMap(selectAccountDay)
+    if (unresolvedAccountSlices) for (const item of remoteData) for (const day of item.days) {
+      const selected = selectAccountDay(day)[0]
+      if (!selected) continue
+      for (const provider of Object.keys(selected.providers)) {
+        if (unresolvedAccounts?.has(JSON.stringify([item.id, day.date, provider])))
+          unresolvedAccountSlices.push(sliceDayToProvider(selected, provider))
+      }
+    }
+  }
+
+  return {
+    ...localCache,
+    days: mergedDays,
+    harnessAccounts,
+  }
+}
+
+// Only the unfiltered desktop overview shares this rolling history. The
+// caller validates sources before reuse and publishes it after a complete run.
+export type DesktopHistory = {
+  // The unredacted sessions response stays inside the CLI and is only ever
+  // returned by the ordinary sessions command, never by status.
+  reports?: { sessions?: string; models?: string; spend?: string }
+  key?: string
+  value?: Awaited<ReturnType<typeof prepareHistory>>
+  linkedHistory?: { key: string; byProvider: Map<string, { through: string; days: DailyEntry[]; original?: DailyEntry[]; duplicates?: DailyEntry[] }> }
+}
+export const desktopHistory = new AsyncLocalStorage<DesktopHistory>()
+
+function reconcileLinkedDays(days: DailyEntry[], evidence: DailyEntry[], links: BillingLinks): DailyEntry[] {
+  const tools = new Set(links.rules.flatMap(rule => rule.tools))
+  const fresh = new Map(evidence.map(day => [day.date, day]))
+  return days.map(day => {
+    const replacement = fresh.get(day.date)
+    if (!replacement) return day
+    let result = day
+    for (const tool of Object.keys(replacement.providers)) {
+      if ((links.groupBy !== 'model' && !tools.has(tool)) || !day.providers[tool]) continue
+      const changed = Object.entries(replacement.byAccount ?? {}).some(([id, slice]) => {
+        const part = slice.providers?.[tool]
+        if (!part) return false
+        const old = day.byAccount?.[id]?.providers?.[tool]
+        return !old || part.calls !== old.calls || Math.abs(part.cost - old.cost) > 1e-8 ||
+          part.inputTokens !== old.inputTokens || part.outputTokens !== old.outputTokens ||
+          part.cacheReadTokens !== old.cacheReadTokens || part.cacheWriteTokens !== old.cacheWriteTokens
+      })
+      if (changed) result = reconcileProviderAccountDays([result], [replacement], tool, true)[0]!
+    }
+    return result
+  })
+}
+
+function duplicateDays(sessions: SessionSummary[]): DailyEntry[] {
+  return aggregateProjectsIntoDays(sessions.map(session => ({
+    project: session.project, projectPath: session.workingDirectory || '', sessions: [session],
+    totalCostUSD: session.totalCostUSD, totalSavingsUSD: session.totalSavingsUSD,
+    totalApiCalls: session.apiCalls, totalProxiedCostUSD: 0,
+  })))
+}
+
+// The heatmap and period previews also show dates before the active tab.
+// Reconcile only sources that affect their totals, plus tools contributing to
+// an account selection. Keep verified daily slices inside serve's validated
+// source window, never a second persistent version of the user's history.
+async function precedingLinkedDays(
+  baseline: DailyEntry[], start: string, through: string, links: BillingLinks, opts: AggregateOpts,
+  selection: Set<string> | undefined, slot: DesktopHistory | undefined, key: string | undefined,
+): Promise<DailyEntry[]> {
+  const pf = opts.provider ?? 'all'
+  const multiple = opts.devices?.includes('all') || (opts.devices?.length ?? 0) > 1
+  const tools = new Set<string>()
+  // Cross-device Claude copies can share an identity. OpenCode may have
+  // explicitly free calls priced in a previously sealed day.
+  if (multiple) tools.add('claude')
+  tools.add('opencode')
+  for (const tool of ['antigravity', 'dsh']) {
+    if (baseline.some(day => day.date >= start && day.date <= through &&
+      Object.entries(day.providers[tool]?.models ?? {}).some(([name, m]) => m.cost === 0 && m.calls > 0 && hasReferencePrice(name)))) tools.add(tool)
+  }
+  if (selection?.size) {
+    for (const rule of links.rules) {
+      for (const tool of rule.tools) tools.add(tool)
+    }
+  }
+  const memo = key && slot?.linkedHistory?.key === key ? slot.linkedHistory : undefined
+  const byProvider = new Map(memo?.byProvider)
+  let days = baseline
+  for (const tool of tools) {
+    if (pf !== 'all' && tool !== pf) continue
+    const targets = baseline.filter(d => d.date >= start && d.date <= through && d.providers[tool])
+    if (!targets.length) continue
+    let stored = byProvider.get(tool)
+    if (!stored || stored.through < through) {
+      const range = { start: new Date(targets[0]!.date + 'T00:00:00'), end: new Date(targets.at(-1)!.date + 'T23:59:59.999') }
+      let duplicates: DailyEntry[] | undefined, original: DailyEntry[] | undefined
+      const raw = await parseAllSessions(range, tool, {
+        devices: opts.devices, localDevice: opts.localDevice, mirrorStore: opts.mirrorStore,
+        projectHarnessAccounts: true,
+        onCrossDeviceDuplicates: (sessions, before) => {
+          duplicates = duplicateDays(sessions)
+          if (before) original = aggregateProjectsIntoDays(before)
+        },
+      })
+      if (!isSessionHydrationComplete()) continue
+      stored = { through, days: aggregateProjectsIntoDays(raw), original, duplicates }
+      byProvider.set(tool, stored)
+    }
+    const prior = stored.days.filter(d => d.date <= through)
+    if (stored.duplicates && stored.original) {
+      days = reconcileDuplicateDaySlices(days, stored.original, stored.duplicates.filter(d => d.date <= through))
+    }
+    days = reconcileMissingPrices(days, prior)
+    if (selection?.size) days = reconcileLinkedDays(days, prior, links)
+  }
+  if (slot && key) slot.linkedHistory = { key, byProvider }
+  return days
+}
+
+async function prepareHistory(
+  opts: AggregateOpts, localContext: Awaited<ReturnType<typeof localAttributionContext>>,
+  rangeStartStr: string, rangeEndStr: string, todayStr: string,
+) {
+  const includesLocal = scopeIncludesLocal(opts.devices, opts.localDevice)
+  const pf = opts.provider ?? 'all'
+  // The shared daily cache is hydrated only by an all-provider request. A
+  // provider tab must not turn into a hidden all-provider scan on a cold or
+  // migrating cache; it loads the durable cache as-is and overlays the selected
+  // provider's surviving source data below.
+  const loadedCache = !includesLocal ? emptyCache() : pf === 'all' ? await hydrateCache() : await loadDailyCache()
+  const hasNamedAccountFilter = opts.accounts?.some(id => id.trim() && id.trim().toLowerCase() !== 'all') === true
+  const singlePolicy = (hasNamedAccountFilter || localContext.config.harnessAccountFallback === true) && localContext.config.singleAccountProviders ? await loadSingleAccountPolicy(localContext.config, opts.mirrorStore ?? new MirrorStore(), localContext.deviceId) : undefined
+  const reconcileHermes = hasHermesBillingMappings(localContext.config) && (hasNamedAccountFilter || pf === 'hermes' || localContext.config.harnessAccountFallback === true)
+  const unresolvedHermesDays = new Set<string>()
+  const historyDays = includesLocal && reconcileHermes
+    ? await projectHermesAccountDays(loadedCache.days, localContext.config, localContext.deviceId, localContext.config.deviceName).catch(() => loadedCache.days)
+    : loadedCache.days
+  const scopedClaudeDates = new Set((localContext.config.accountBackfillRules ?? [])
+    .filter(rule => rule.provider.toLowerCase() === 'claude' && rule.deviceId === localContext.deviceId && rule.configDir && /^\d{4}-\d{2}-\d{2}$/.test(rule.dailyDate ?? '') && Number.isFinite(Date.parse(rule.from)) && Number.isFinite(Date.parse(rule.until)) && Date.parse(rule.from) < Date.parse(rule.until))
+    .map(rule => rule.dailyDate!))
+  const unresolvedClaudeDays = new Set<string>()
+  let attributedHistoryDays = historyDays
+  if (includesLocal && (hasNamedAccountFilter || localContext.config.harnessAccountFallback === true) && (pf === 'all' || pf === 'claude') && scopedClaudeDates.size) {
+    const candidates = historyDays.filter(day => scopedClaudeDates.has(day.date) && day.date >= rangeStartStr && day.date <= rangeEndStr && day.date !== todayStr && day.providers.claude && day.byAccount?.unattributed?.providers?.claude)
+    if (candidates.length) {
+      candidates.forEach(day => unresolvedClaudeDays.add(day.date))
+      if (loadedCache.tzKey === currentTzKey()) {
+        for (const candidate of candidates) try {
+          const start = new Date(`${candidate.date}T00:00:00`), end = new Date(`${candidate.date}T23:59:59.999`)
+          const raw = await parseAllSessions({ start, end }, 'claude', { includeAggregateOnly: true })
+          if (isSessionHydrationComplete()) {
+            const attributed = await applyAccounts(raw, { deviceId: localContext.deviceId, config: localContext.config, observe: false })
+            const fresh = aggregateProjectsIntoDays(attributed)
+            const incoming = new Map(fresh.map(day => [day.date, day]))
+            const projected = reconcileProviderAccountDays([candidate], fresh, 'claude')[0]!
+            attributedHistoryDays = attributedHistoryDays.map(day => {
+              if (day.date !== candidate.date || projected === candidate) return day
+              const reconstructed = incoming.get(day.date)
+              const preservesNamed = Object.entries(day.byAccount ?? {}).every(([id, slice]) => {
+                if (id === 'unattributed' || !slice.providers?.claude) return true
+                const old = slice.providers.claude, next = reconstructed?.byAccount?.[id]?.providers?.claude
+                return !!next && (['calls', 'cost', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const).every(field => (next[field] ?? 0) + (field === 'cost' ? 1e-8 : 0) >= (old[field] ?? 0))
+              })
+              if (!preservesNamed) return day
+              unresolvedClaudeDays.delete(day.date)
+              return projected
+            })
+          }
+        } catch { /* Preserve the raw day when full source reconciliation is unavailable. */ }
+      }
+    }
+  }
+  if (includesLocal && reconcileHermes) {
+    for (let i = 0; i < loadedCache.days.length; i++) {
+      const day = loadedCache.days[i]!
+      if (historyDays[i] === day && day.providers.hermes && (!day.byAccount || day.byAccount.unattributed?.providers?.hermes)) unresolvedHermesDays.add(day.date)
+    }
+  }
+  const antigravity = antigravityFallbackId(localContext.config, localContext.deviceId)
+  const fallbackDays = antigravity ? attributedHistoryDays.map(day => assignAntigravityFallbackDay(day, antigravity)) : attributedHistoryDays
+  const explicitDays = applyDailyAccountRules(fallbackDays, localContext.config.accountBackfillRules ?? [], localContext.deviceId, loadedCache.tzKey)
+  const policyDays = singlePolicy ? singlePolicy.projectDays(explicitDays, localContext.deviceId) : explicitDays
+  const linkedDays = linkBillingDays(policyDays, localContext.deviceId, localContext.config.billingLinks)
+  const baseCache = { ...loadedCache, days: localContext.config.harnessAccountFallback === true ? projectHarnessDays(linkedDays) : linkedDays }
+  // The menubar also displays a rolling history independently of the headline
+  // period. Read those mirrored day rows once, while keeping all period
+  // calculations below bounded to the requested range.
+  const unresolvedAccounts = new Set<string>()
+  const unresolvedAccountSlices: DailyEntry[] = []
+  const coveredSessions: Array<{ device: string; date: string; provider: string; account: string; session: SessionSummary }> = []
+  const cache = await mergeMirroredDailyCache(baseCache, opts,
+    rangeStartStr, rangeEndStr, singlePolicy, unresolvedHermesDays, unresolvedAccounts, unresolvedAccountSlices, coveredSessions)
+
+  return { cache, baseCache, singlePolicy, unresolvedClaudeDays, unresolvedHermesDays, unresolvedAccounts, unresolvedAccountSlices, coveredSessions }
+}
+
+export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: AggregateOpts = {}, historyStartStr?: string): Promise<DurablePeriod> {
+  if (opts.devices?.some(d => d.trim()) && !opts.localDevice) opts = { ...opts, localDevice: await resolveParserLocalDevice() }
   const pf = opts.provider ?? 'all'
   const daysSelection = opts.daysSelection ?? null
+  const hasProjectFilter = (opts.project?.length ?? 0) > 0 || (opts.exclude?.length ?? 0) > 0
+  let fullPeriod: ProjectSummary[] | undefined
   const seenProjects: ProjectFilterTarget[] = []
   const fp = (p: ProjectSummary[]) => {
     seenProjects.push(...p)
+    // The first parse is the requested period. Later calls can be a separate
+    // today scan or a deduplication subset and cannot replace that evidence.
+    if (hasProjectFilter) fullPeriod ??= p
     return filterProjectsByName(p, opts.project ?? [], opts.exclude ?? [])
   }
 
@@ -916,11 +1750,93 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   const rangeEndStr = toDateString(periodInfo.range.end)
   const isTodayOnly = rangeStartStr === todayStr && rangeEndStr === todayStr
 
-  // The shared daily cache is hydrated only by an all-provider request. A
-  // provider tab must not turn into a hidden all-provider scan on a cold or
-  // migrating cache; it loads the durable cache as-is and overlays the selected
-  // provider's surviving source data below.
-  const cache = pf === 'all' ? await hydrateCache() : await loadDailyCache()
+  const localContext = await localAttributionContext()
+  const links = reportBillingLinks(localContext.config)
+  // Compare the full provider/day BEFORE choosing accounts: moving a call
+  // between two accounts must reduce one side as well as increase the other.
+  const selection = links && opts.accounts?.length && !opts.accounts.some(id => id.trim().toLowerCase() === 'all')
+    ? new Set(opts.accounts.map(id => id.trim()).filter(Boolean)) : undefined
+  if (links && opts.accounts) opts = { ...opts, accounts: undefined }
+  let duplicateSessions: SessionSummary[] = []
+  let beforeLinks: ProjectSummary[] | undefined
+  const parseScopeOpts = {
+    ...((opts.devices?.some(d => d.toLowerCase() === 'all') || (opts.devices?.length ?? 0) > 1) ? { onCrossDeviceDuplicates: (sessions: SessionSummary[], original?: ProjectSummary[]) => { duplicateSessions = sessions; beforeLinks = original } } : {}),
+    ...(opts.devices ? { devices: opts.devices } : {}),
+    ...(opts.accounts ? { accounts: opts.accounts } : {}),
+    ...(opts.mirrorStore ? { mirrorStore: opts.mirrorStore } : {}),
+    ...(opts.localDevice ? { localDevice: opts.localDevice } : {}),
+    ...(localContext.config.harnessAccountFallback === true || links ? { projectHarnessAccounts: true } : {}),
+  }
+
+  const start = historyStartStr && historyStartStr < rangeStartStr ? historyStartStr : rangeStartStr
+  const end = historyStartStr && todayStr > rangeEndStr ? todayStr : rangeEndStr
+  // The shared ledger contains all accounts. Selection happens after reading
+  // it. Never use a scoped query to seed unfiltered desktop reports.
+  const slot = opts.desktopReports || links ? desktopHistory.getStore() : undefined
+  const key = slot && JSON.stringify([todayStr, start, end, currentTzKey(), pf, opts.devices, opts.localDevice, localContext.deviceId, links, getDailyCacheConfigHash()])
+  const history = slot?.value && slot.key === key
+    ? slot.value : await prepareHistory(opts, localContext, start, end, todayStr)
+  if (slot && history.cache.complete) {
+    slot.key = key
+    slot.value = history
+  }
+  const { baseCache, singlePolicy, unresolvedClaudeDays, unresolvedHermesDays, unresolvedAccounts, unresolvedAccountSlices, coveredSessions } = history
+  // Cross-device duplicate reconciliation replaces days for this period only.
+  const cache = { ...history.cache }
+
+  let scanMatchesUnfiltered = true
+  const omitUnreconciledLocalClaude = (projects: ProjectSummary[]): ProjectSummary[] => {
+    if (!unresolvedClaudeDays.size) return projects
+    return projects.map(project => ({ ...project, sessions: project.sessions.flatMap(session => {
+      if ((session.device?.id && session.device.id !== localContext.deviceId) || inferSessionProvider(session) !== 'claude') return [session]
+      const dates = new Set(session.turns.flatMap(turn => turn.assistantCalls.map(call => toDateString(new Date(call.timestamp)))))
+      if (![...dates].some(date => unresolvedClaudeDays.has(date))) return [session]
+      scanMatchesUnfiltered = false
+      for (const date of unresolvedClaudeDays) dates.delete(date)
+      if (!dates.size) return []
+      return filterProjectsByDays([{ ...project, sessions: [session] }], dates).flatMap(p => p.sessions)
+    }) }))
+  }
+
+  // Do not overlay a partial surviving account slice over an unresolved
+  // durable day. Keep the decision per device/provider/day so another device
+  // on the same date remains visible.
+  const accountSafeDays = (projects: ProjectSummary[]): DailyEntry[] => {
+    if (!unresolvedAccounts.size) return aggregateProjectsIntoDays(projects)
+    const byDevice = new Map<string, ProjectSummary[]>()
+    for (const project of projects) for (const session of project.sessions) {
+      const id = session.device?.id ?? localContext.deviceId
+      const group = byDevice.get(id) ?? []
+      const overlapping = coveredSessions.filter(source => source.device !== id && source.provider === inferSessionProvider(session) && session.account?.id === source.account
+        && dedupeCrossDeviceSessions([source.session, session]).dedupedCount > 0)
+      if (overlapping.length) {
+        const excludedDates = new Set(overlapping.map(source => source.date))
+        const retainedDates = new Set(session.turns.flatMap(turn => turn.assistantCalls.map(call => toDateString(new Date(call.timestamp))))
+          .filter(date => !excludedDates.has(date)))
+        if (retainedDates.size) group.push(...filterProjectsByDays([{ ...project, sessions: [session], subagentAnchors: [] }], retainedDates))
+      } else group.push({ ...project, sessions: [session], subagentAnchors: [] })
+      byDevice.set(id, group)
+    }
+    const byDate = new Map<string, DailyEntry>()
+    for (const [id, group] of byDevice) for (let day of aggregateProjectsIntoDays(group)) {
+      for (const provider of Object.keys(day.providers)) {
+        if (!unresolvedAccounts.has(JSON.stringify([id, day.date, provider]))) continue
+        day = excludeProviderFromDay(day, provider)
+        const providers = { ...day.providers }; delete providers[provider]
+        day = { ...day, providers, byAccount: undefined }
+      }
+      if (!Object.keys(day.providers).length) continue
+      const prior = byDate.get(day.date)
+      byDate.set(day.date, prior ? sumDailyEntries(prior, day) : day)
+    }
+    for (const source of unresolvedAccountSlices) {
+      const filtered = (opts.project?.length ?? 0) > 0 || (opts.exclude?.length ?? 0) > 0
+      const day = filtered ? sliceDayToProject(source, makeProjectFilter(opts.project, opts.exclude)) : source
+      const prior = byDate.get(day.date)
+      byDate.set(day.date, prior ? sumDailyEntries(prior, day) : day)
+    }
+    return [...byDate.values()]
+  }
 
   // The unscoped path parses all providers. A provider-scoped path parses only
   // that provider and overlays its fresh slices onto the durable cache below.
@@ -931,12 +1847,12 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   let scanRange: DateRange
   if (pf === 'all') {
     if (isTodayOnly) {
-      const raw = fp(await parseAllSessions(todayRange, 'all', { includeAggregateOnly: true }))
+      const raw = omitUnreconciledLocalClaude(fp(await parseAllSessions(todayRange, 'all', { includeAggregateOnly: true, ...parseScopeOpts })))
       liveProjects = raw
       scanRange = todayRange
       todayAllDays = aggregateProjectsIntoDays(raw).filter(d => d.date === todayStr)
     } else {
-      const raw = fp(await parseAllSessions(periodInfo.range, 'all', { includeAggregateOnly: true }))
+      const raw = omitUnreconciledLocalClaude(fp(await parseAllSessions(periodInfo.range, 'all', { includeAggregateOnly: true, ...parseScopeOpts })))
       liveProjects = daysSelection ? filterProjectsByDays(raw, daysSelection.days) : raw
       scanRange = periodInfo.range
       // A period that reaches today contains today's turns already, so derive the
@@ -948,15 +1864,15 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
       // JSON daily turn count while the per-call cost/calls still bucket to today.
       todayAllDays = rangeEndStr >= todayStr
         ? aggregateProjectsIntoDays(filterProjectsByDays(raw, new Set([todayStr]))).filter(d => d.date === todayStr)
-        : aggregateProjectsIntoDays(fp(await parseAllSessions(todayRange, 'all', { includeAggregateOnly: true }))).filter(d => d.date === todayStr)
+        : aggregateProjectsIntoDays(fp(await parseAllSessions(todayRange, 'all', { includeAggregateOnly: true, ...parseScopeOpts, onCrossDeviceDuplicates: undefined }))).filter(d => d.date === todayStr)
     }
   } else {
     // Provider-filtered: one provider-scoped parse feeds both today's union
     // slice and the detail/enrichment fields. Scanning every unrelated provider
     // here made a first hover deserialize the entire multi-gigabyte cache even
     // though the returned payload contains only `pf`.
-    const rawProv = fp(await parseAllSessions(isTodayOnly ? todayRange : periodInfo.range, pf))
-    freshProviderDays = aggregateProjectsIntoDays(rawProv)
+    const rawProv = omitUnreconciledLocalClaude(fp(await parseAllSessions(isTodayOnly ? todayRange : periodInfo.range, pf, parseScopeOpts)))
+    freshProviderDays = accountSafeDays(rawProv)
     todayAllDays = rangeEndStr >= todayStr
       ? aggregateProjectsIntoDays(filterProjectsByDays(rawProv, new Set([todayStr]))).filter(d => d.date === todayStr)
       : []
@@ -964,11 +1880,23 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
     scanRange = isTodayOnly ? todayRange : periodInfo.range
   }
 
+  if (pf === 'claude' && unresolvedClaudeDays.size) {
+    // The provider overlay otherwise replaces the combined cached day with a
+    // partial remote-only fresh day after the local evidence was suppressed.
+    const localOnly = await mergeMirroredDailyCache(baseCache, { ...opts, devices: ['local'] }, rangeStartStr, rangeEndStr, singlePolicy)
+    const freshByDate = new Map(freshProviderDays.map(day => [day.date, day]))
+    for (const day of localOnly.days) {
+      if (!unresolvedClaudeDays.has(day.date) || !day.providers.claude) continue
+      const remote = freshByDate.get(day.date)
+      freshByDate.set(day.date, remote ? sumDailyEntries(day, remote) : day)
+    }
+    freshProviderDays = [...freshByDate.values()]
+  }
+
   // Name filters must reach the cache-sourced days too. Today's parse is already
   // name-filtered above (`fp`), but the historical remainder comes straight out
   // of the day cache, so without this slice a --project/--exclude headline
   // counted every expired-source day whole while the detail panels did not.
-  const hasProjectFilter = (opts.project?.length ?? 0) > 0 || (opts.exclude?.length ?? 0) > 0
   const matchesFilter = makeProjectFilter(opts.project, opts.exclude)
   // What a filtered total cannot claim, and therefore has to leave out: a cached
   // day with no project split at all, or — with a provider filter also active,
@@ -992,7 +1920,66 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   // The period parse above already read these dates; today is excluded because
   // the union takes it from `todayAllDays`, which re-anchors a turn straddling
   // midnight (see the todayAllDays note above) and must stay the today source.
-  const liveHistoricalDays = aggregateProjectsIntoDays(liveProjects).filter(d => d.date < todayStr)
+  const suppressUnresolvedHermes = (day: DailyEntry): DailyEntry => {
+    if (!unresolvedHermesDays.has(day.date) || !day.providers.hermes) return day
+    const without = excludeProviderFromDay(day, 'hermes')
+    const providers = { ...without.providers }
+    delete providers.hermes
+    return { ...without, providers, byAccount: undefined }
+  }
+  let liveHistoricalDays = accountSafeDays(liveProjects).filter(d => d.date < todayStr).map(suppressUnresolvedHermes)
+  if (duplicateSessions.length) {
+    const duplicateProjects: ProjectSummary[] = duplicateSessions.map(session => ({
+      project: session.project, projectPath: session.workingDirectory || '', sessions: [session],
+      totalCostUSD: session.totalCostUSD, totalSavingsUSD: session.totalSavingsUSD,
+      totalApiCalls: session.apiCalls, totalProxiedCostUSD: 0,
+    }))
+    const duplicates = aggregateProjectsIntoDays(fp(duplicateProjects))
+    let evidence = liveHistoricalDays
+    if (beforeLinks) {
+      const providers = new Set(duplicateSessions.map(inferSessionProvider))
+      const subset = fp(beforeLinks).map(p => ({ ...p, sessions: p.sessions.filter(s => providers.has(inferSessionProvider(s))) }))
+      evidence = aggregateProjectsIntoDays(subset)
+    }
+    cache.days = reconcileDuplicateDaySlices(cache.days, evidence, duplicates)
+  }
+  if (liveHistoricalDays.length) {
+    const pricingDays = fullPeriod && !unresolvedAccounts.size
+      ? aggregateProjectsIntoDays(omitUnreconciledLocalClaude(fullPeriod)).filter(d => d.date < todayStr).map(suppressUnresolvedHermes)
+      : liveHistoricalDays
+    cache.days = reconcileMissingPrices(cache.days, pricingDays)
+    if (links?.groupBy === 'model') cache.days = cache.days.map(day => groupModelDay(day, mergeDayStatsSlice))
+    if (links) cache.days = reconcileLinkedDays(cache.days, pricingDays, links)
+  } else if (links?.groupBy === 'model') {
+    cache.days = cache.days.map(day => groupModelDay(day, mergeDayStatsSlice))
+  }
+  if (links && historyStartStr && historyStartStr < rangeStartStr && !hasProjectFilter && !daysSelection &&
+      !opts.identity && isSessionHydrationComplete()) {
+    const close = new Date(periodInfo.range.start)
+    close.setHours(0, 0, 0, -1)
+    const through = toDateString(close)
+    cache.days = await precedingLinkedDays(cache.days, start, through, links, opts, selection, slot, key)
+  }
+  let accountUsage: AccountUsage[] | undefined
+  let accountChoices: AccountChoice[] | undefined
+  if (links) {
+    const catalog = accountCatalog(liveProjects, links, localContext.config.accountAliases)
+    const scopedDays = hasProjectFilter
+      ? [...liveHistoricalDays, ...todayAllDays.filter(d => d.date >= rangeStartStr && d.date <= rangeEndStr)]
+      : unionDaysForPeriod(cache, todayAllDays, periodInfo, daysSelection?.days ?? null, undefined, liveHistoricalDays)
+    accountUsage = accountUsageByTool(scopedDays, catalog, pf, excludesAggregateOnlyProviders(pf))
+    accountChoices = accountUsage.map(({ id, label, provider, plan, tools }) => ({ id, label, provider, tools: tools.map(t => t.provider), ...(plan ? { plan } : {}) }))
+    if (selection?.size) {
+      for (const entry of links.groupBy === 'model' ? accountChoices : catalog.refs.values()) if (selection.has(entry.label)) selection.add(entry.id)
+      const choose = accountDaySelector(selection, new Set([...selection].map(id => id.toLowerCase())), true)
+      cache.days = cache.days.flatMap(choose)
+      liveProjects = filterProjectsByAccount(liveProjects, [...selection])
+      todayAllDays = todayAllDays.flatMap(choose)
+      liveHistoricalDays = liveHistoricalDays.flatMap(choose)
+      freshProviderDays = freshProviderDays.flatMap(choose)
+      accountUsage = accountUsage.filter(a => selection.has(a.id))
+    }
+  }
   // Day derivation above needed the whole corpus (the cache seals the gateway
   // slice). Everything downstream of here is a DETAIL view of the same period
   // the headline reports, so it drops the aggregate-only provider under the
@@ -1003,7 +1990,8 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
   const freshDaysInSelection = freshProviderDays.filter(day =>
     day.date >= rangeStartStr
       && day.date <= rangeEndStr
-      && (!daysSelection || daysSelection.days.has(day.date)),
+      && (!daysSelection || daysSelection.days.has(day.date))
+      && !(pf === 'hermes' && day.date < todayStr && unresolvedHermesDays.has(day.date)),
   )
   // Slices stay on the day (the provider list below reads them); only the
   // day-level rollups the headline is built from drop the gateway.
@@ -1087,7 +2075,7 @@ export async function buildDurablePeriod(periodInfo: PeriodInfo, opts: Aggregate
         }]
       })) as PeriodTotals
     : undefined
-  const durable = { data, days, sessionCountCacheDays, carriedCostUSD, unattributedCostUSD, excludedGateway: excludedGatewayTotals(days, pf), liveProjects, knownProjects, cache, todayAllDays, scanRange, periodTotals }
+  const durable = { ...(accountUsage ? { accountUsage, accountChoices } : {}), data, days, sessionCountCacheDays, carriedCostUSD, unattributedCostUSD, excludedGateway: excludedGatewayTotals(days, pf), liveProjects, scanMatchesUnfiltered, knownProjects, cache, todayAllDays, scanRange, periodTotals }
   if (!opts.identity) return durable
   const scoped = filterProjectsByIdentity(await applyClaudeIdentities(liveProjects, true), opts.identity)
   return { ...durable, data: buildPeriodData(periodInfo.label, scoped), days: aggregateProjectsIntoDays(scoped), sessionCountCacheDays: [], carriedCostUSD: 0, unattributedCostUSD: 0, excludedGateway: { costUSD: 0, calls: 0, tokens: 0 }, liveProjects: scoped, periodTotals: undefined }
@@ -1101,7 +2089,8 @@ type PayloadSessionDetail = NonNullable<PayloadProject['sessionDetails']>[number
 /// spanning days stays one. Not fingerprint/cost/calls.
 export function canonicalSessionCountKey(session: SessionSummary, projectPath?: string): string {
   const loc = session.projectSplit?.primaryProjectPath || projectPath || session.workingDirectory || session.project
-  return `${inferSessionProvider(session)}\0${loc}\0${session.sessionId}`
+  const devPrefix = session.device?.id ? `${session.device.id}\0` : ''
+  return `${devPrefix}${inferSessionProvider(session)}\0${loc}\0${session.sessionId}`
 }
 
 export function uniqueCanonicalSessionCount(
@@ -1241,7 +2230,8 @@ function applyProviderSessionCounts(
 
 function sessionDetailsOf(sessions: SessionSummary[]): PayloadSessionDetail[] {
   return [...sessions]
-    .sort((a, b) => b.totalCostUSD - a.totalCostUSD)
+    .sort((a, b) => b.totalCostUSD - a.totalCostUSD ||
+      b.firstTimestamp.localeCompare(a.firstTimestamp) || a.sessionId.localeCompare(b.sessionId))
     .slice(0, 10)
     .map(s => ({
       cost: s.totalCostUSD,
@@ -1626,12 +2616,40 @@ export function buildPayloadProjects(
   }).sort((a, b) => b.cost - a.cost)
 }
 
+/** Explicit allowlist: titles and project summaries may contain prompt text. */
+function safeDesktopSession(row: SessionRow, dropAccount: boolean): Omit<SessionRow, 'title' | 'subagents'> & { subagents?: ReturnType<typeof safeDesktopSession>[] } {
+  const harness = dropAccount && row.account ? harnessAccount(row.account.provider) : undefined
+  const safeAccount = dropAccount
+    ? (harness?.id === row.account?.id ? harness : undefined)
+    : row.account
+  return {
+    sessionId: row.sessionId, project: row.project, provider: row.provider, models: row.models,
+    cost: row.cost, estimatedCost: row.estimatedCost, isEstimated: row.isEstimated,
+    ...(row.costBasis ? { costBasis: row.costBasis } : {}),
+    ...(row.speedBreakdown ? { speedBreakdown: row.speedBreakdown } : {}),
+    savingsUSD: row.savingsUSD, calls: row.calls, turns: row.turns,
+    inputTokens: row.inputTokens, outputTokens: row.outputTokens,
+    cacheReadTokens: row.cacheReadTokens, cacheWriteTokens: row.cacheWriteTokens,
+    cacheHitPercent: row.cacheHitPercent, startedAt: row.startedAt, endedAt: row.endedAt, durationMs: row.durationMs,
+    ...(row.retained ? { retained: { since: row.retained.since } } : {}),
+    ...(row.identity ? { identity: { hash: row.identity.hash, label: row.identity.label } } : {}),
+    ...(row.device ? { device: { id: row.device.id, name: row.device.name } } : {}),
+    ...(safeAccount ? { account: {
+      id: safeAccount.id, provider: safeAccount.provider, label: safeAccount.label,
+      ...(safeAccount.plan ? { plan: safeAccount.plan } : {}),
+    } } : {}),
+    ...(row.subagents ? { subagents: row.subagents.map(child => safeDesktopSession(child, dropAccount)) } : {}),
+  }
+}
+
 /**
  * Resolved-range aggregation shared by `status --format menubar-json` and the MCP server.
  * Pricing must already be loaded (callers run loadPricing first). When opts.optimize is
  * false, the expensive scanAndDetect pass is skipped (retryTax/routingWaste still computed).
  */
 export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: AggregateOpts = {}): Promise<MenubarPayload> {
+  if (opts.devices?.some(d => d.trim()) && !opts.localDevice) opts = { ...opts, localDevice: await resolveParserLocalDevice() }
+  const includesLocal = scopeIncludesLocal(opts.devices, opts.localDevice)
   const pf = opts.provider ?? 'all'
   const daysSelection = opts.daysSelection ?? null
   const fp = (p: ProjectSummary[]) => filterProjectsByName(p, opts.project ?? [], opts.exclude ?? [])
@@ -1641,6 +2659,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   const todayRange: DateRange = { start: todayStart, end: now }
   const todayStr = toDateString(todayStart)
   const yesterdayStr = toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))
+  const historyStartStr = toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - BACKFILL_DAYS))
   const rangeStartStr = toDateString(periodInfo.range.start)
   const rangeEndStr = toDateString(periodInfo.range.end)
   const historicalRangeEndStr = rangeEndStr < yesterdayStr ? rangeEndStr : yesterdayStr
@@ -1649,9 +2668,18 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   let todayAllProjects: ProjectSummary[] | null = null
   let todayAllDays: ReturnType<typeof aggregateProjectsIntoDays> | null = null
 
+  const reportConfig = await readConfig().catch(() => ({} as CodeburnConfig))
+  const scopePassThrough = {
+    ...(opts.devices ? { devices: opts.devices } : {}),
+    ...(opts.accounts ? { accounts: opts.accounts } : {}),
+    ...(opts.mirrorStore ? { mirrorStore: opts.mirrorStore } : {}),
+    ...(opts.localDevice ? { localDevice: opts.localDevice } : {}),
+    ...(reportConfig.harnessAccountFallback === true || reportBillingLinks(reportConfig) ? { projectHarnessAccounts: true } : {}),
+  }
+
   const getTodayAllProjects = async (): Promise<ProjectSummary[]> => {
     if (!todayAllProjects) {
-      todayAllProjects = fp(await parseAllSessions(todayRange, 'all', { includeAggregateOnly: true }))
+      todayAllProjects = fp(await parseAllSessions(todayRange, 'all', { includeAggregateOnly: true, ...scopePassThrough }))
     }
     return todayAllProjects
   }
@@ -1667,9 +2695,12 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // fallthrough); the `!` tells the compiler what the flag guarantees.
   let currentData!: PeriodData
   let scanProjects!: ProjectSummary[]
+  let scanMatchesUnfiltered = false
   let scanRange!: DateRange
   let cache: DailyCache = emptyCache()
   let durablePeriodTotals: PeriodTotals | undefined
+  let accountUsage: AccountUsage[] | undefined
+  let accountChoices: AccountChoice[] | undefined
   /// The exact day set behind the all-provider headline (cache-backed
   /// historical days + today's live days, day-filtered). Non-null only on the
   /// unscoped all-provider path; it is the authority the projects view merges
@@ -1690,8 +2721,8 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     // A config source scopes Claude usage only, so scan just Claude (main.ts
     // rejects a contradictory non-Claude --provider). This also avoids parsing
     // every other provider's corpus on each scoped refresh.
-    const rawProjects = fp(await parseAllSessions(periodInfo.range, 'claude'))
-    hydration = sessionHydrationSnapshot()
+    const rawProjects = fp(await parseAllSessions(periodInfo.range, 'claude', scopePassThrough))
+    hydration = includesLocal ? sessionHydrationSnapshot() : undefined
     const fullProjects = daysSelection ? filterProjectsByDays(rawProjects, daysSelection.days) : rawProjects
     claudeConfigs = await claudeConfigSelector(fullProjects, requestedClaudeConfigSourceId)
     const selectedSourceId = claudeConfigs?.selectedId ?? null
@@ -1712,14 +2743,19 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     // path overlays that provider's surviving source slices without scanning
     // unrelated providers. Expired-source history remains durable in both.
     const durable = await buildDurablePeriod(periodInfo, {
+      desktopReports: opts.desktopReports,
       provider: pf,
       project: opts.project,
       exclude: opts.exclude,
       daysSelection,
-    })
-    hydration = sessionHydrationSnapshot()
+      ...scopePassThrough,
+    }, historyStartStr)
+    hydration = includesLocal ? sessionHydrationSnapshot() : undefined
     currentData = durable.data
+    accountUsage = durable.accountUsage
+    accountChoices = durable.accountChoices
     scanProjects = durable.liveProjects
+    scanMatchesUnfiltered = durable.scanMatchesUnfiltered
     scanRange = durable.scanRange
     cacheDaysForPeriod = durable.days
     sessionCountCacheDays = durable.sessionCountCacheDays
@@ -1836,7 +2872,6 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // Cache stores per-provider cost+calls per day in DailyEntry.providers, so we can derive
   // a provider-filtered history without re-parsing. Tokens aren't broken down per provider
   // in the cache, so the filtered view shows zero tokens (heatmap/trend still works on cost).
-  const historyStartStr = toDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - BACKFILL_DAYS))
   // Under a project filter the headline is sliced by buildDurablePeriod while
   // today's days come from the name-filtered parse, so without this the heatmap,
   // streak and month-to-date beside that headline were every project's spend for
@@ -1849,6 +2884,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     : rawCacheDays
 
   let dailyHistory
+  let reconciledHistory: DailyEntry[] | undefined
   if (isClaudeConfigScoped && claudeConfigs?.selectedId) {
     const historyRange: DateRange = {
       start: new Date(now.getFullYear(), now.getMonth(), now.getDate() - BACKFILL_DAYS),
@@ -1861,8 +2897,15 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     dailyHistory = dailyEntriesToHistory(aggregateProjectsIntoDays(historyProjects))
   } else if (isAllProviders) {
     const todayDays = (await getTodayAllDays()).filter(d => d.date === todayStr)
-    const fullHistory = excludeGatewayFromDays([...allCacheDays, ...todayDays], pf)
-    dailyHistory = dailyEntriesToHistory(fullHistory)
+    const history = new Map(excludeGatewayFromDays([...allCacheDays, ...todayDays], pf).map(day => [day.date, day]))
+    // A mirror can have calls before the corresponding daily shard lands.
+    // Use the exact days that priced the headline, already scoped and
+    // gateway-adjusted, including dates missing from the historical cache.
+    for (const day of cacheDaysForPeriod ?? []) {
+      if (day.date >= historyStartStr && day.date < todayStr) history.set(day.date, day)
+    }
+    reconciledHistory = [...history.values()].sort((a, b) => a.date.localeCompare(b.date))
+    dailyHistory = dailyEntriesToHistory(reconciledHistory)
   } else {
     const freshHistory = [...aggregateProjectsIntoDays(scanProjects), ...(todayAllDays ?? [])]
       .filter(day => day.date >= historyStartStr && day.date <= todayStr)
@@ -1898,7 +2941,14 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
 
   const retryTax = buildRetryTax(effMap.values())
 
-  currentData.topSessions = foldedSessionRows(mergeProjectSplits(scanProjects)).map(row => ({
+  const foldedRows = foldedSessionRows(mergeProjectSplits(scanProjects))
+  // Equal-cost rows can arrive in different orders from the live scan and
+  // mirror. Resolve ties before the cutoff without reordering session reports.
+  const ranked = [...foldedRows].sort((a, b) =>
+    (b.cost + b.savingsUSD) - (a.cost + a.savingsUSD) ||
+    b.startedAt.localeCompare(a.startedAt) || a.sessionId.localeCompare(b.sessionId) ||
+    a.provider.localeCompare(b.provider) || (a.device?.id ?? '').localeCompare(b.device?.id ?? ''))
+  currentData.topSessions = ranked.slice(0, 5).map(row => ({
     project: friendlyProject(row.summary),
     cost: row.cost,
     savingsUSD: row.savingsUSD,
@@ -1911,7 +2961,9 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     sessionId: row.sessionId,
     provider: row.provider,
     projectKey: row.project,
-  })).sort((a, b) => (b.cost + b.savingsUSD) - (a.cost + a.savingsUSD)).slice(0, 5)
+    ...(row.device ? { device: row.device } : {}),
+    ...(row.account ? { account: row.account } : {}),
+  }))
 
   // PULL REQUESTS + BRANCHES (all-provider path only). Both are session-layer
   // aggregations over the surviving-session parse, so carried history cannot
@@ -2090,6 +3142,74 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   const partialFirstPaint = hydration?.deferredForFirstPaint === true
   const stale = hydration?.complete === false && !partialFirstPaint ? true : undefined
   const payload = buildMenubarPayload(currentData, providers, optimize, dailyHistory, retryTax, routingWaste, breakdowns, claudeConfigs, granularHistory, stale, hydrationStateFor(hydration))
+  if (accountUsage) payload.current.accountUsage = accountUsage
+  const speeds = combinedSpeedUsage(modelRows)
+  if (speeds) payload.current.speedBreakdown = speeds
+  // Only the exact desktop report scope may share these already-built facts.
+  // Do not truncate: a missing field asks the consumer to load independently.
+  const canShareScope = opts.desktopReports === true && process.env['CODEBURN_DESKTOP_REPORTS'] === '1' &&
+    process.env[SERVE_HYDRATION_ENV] === '1' && hydration?.complete === true && !stale &&
+    scanMatchesUnfiltered && !gatewayIncludedInTotals() && pf === 'all' &&
+    !(opts.project?.length || opts.exclude?.length || opts.accounts?.length || opts.daysSelection || opts.identity || opts.claudeConfigSourceId) &&
+    opts.optimize === false && opts.timeline === false &&
+    (!opts.devices || (opts.devices.length === 1 && ['all', 'local'].includes(opts.devices[0]!.toLowerCase())))
+  const exactScope = scanRange.start.getTime() === periodInfo.range.start.getTime() &&
+    scanRange.end.getTime() === periodInfo.range.end.getTime()
+  const todayScope = scanRange.start.getTime() === todayStart.getTime() &&
+    scanRange.end.getTime() >= todayStart.getTime() && scanRange.end.getTime() <= periodInfo.range.end.getTime() &&
+    toDateString(scanRange.end) === todayStr && periodInfo.range.start.getTime() === todayStart.getTime() &&
+    toDateString(periodInfo.range.end) === todayStr
+  if (canShareScope && (exactScope || todayScope)) {
+    if (exactScope) {
+      const modelsJson = renderModelsJson(modelRows.filter(row => row.costUSD >= 0 || row.savingsUSD >= 0))
+      const models = JSON.parse(modelsJson) as unknown[]
+      if (models.length <= 1000 && Buffer.byteLength(JSON.stringify(models)) <= 1024 * 1024) payload.desktopModels = models
+      const flow = aggregateSpendFlow(periodInfo.range, scanProjects)
+      const flowJson = JSON.stringify(flow)
+      if (Buffer.byteLength(flowJson) <= 1024 * 1024) payload.desktopSpendFlow = flow
+
+      // The explicit all-device scope has identical account, device and
+      // folding semantics in the three desktop detail commands. Today has a
+      // moving cutoff and must always take the independent path.
+      const slot = desktopHistory.getStore()
+      if (slot && opts.devices?.[0] === 'all' && !todayScope) {
+        const sessions = JSON.stringify(foldedRows, (key, value) => key === 'summary' ? undefined : value, 2)
+        slot.reports = {
+          sessions: Buffer.byteLength(sessions) <= 4 * 1024 * 1024 ? sessions : undefined,
+          models: payload.desktopModels ? modelsJson : undefined,
+          spend: payload.desktopSpendFlow ? flowJson : undefined,
+        }
+      }
+    }
+    const sessions = foldedRows.map(row => safeDesktopSession(row, reportConfig.harnessAccountFallback === true))
+    if (Buffer.byteLength(JSON.stringify(sessions)) <= 4 * 1024 * 1024) {
+      payload.desktopSessions = sessions
+      if (todayScope) payload.desktopSessionsAsOf = scanRange.end.toISOString()
+    }
+  }
+  // A wider already-parsed range may also seed today's list, but each session
+  // must first be clipped at call level before its parent/child totals are folded.
+  const todayCutoff = todayScope ? scanRange.end : todayRange.end
+  // An aggregate-only legacy session has no calls from which to reconstruct a
+  // day slice; an unknown span is equally unsuitable for a complete preview.
+  const todaySliceSafe = todayScope || !scanProjects.some(project => project.sessions.some(session => {
+    if (session.turns.length) return false
+    const first = Date.parse(session.firstTimestamp)
+    const last = Date.parse(session.lastTimestamp)
+    return !Number.isFinite(first) || !Number.isFinite(last) || (first <= todayCutoff.getTime() && last >= todayStart.getTime())
+  }))
+  // A broad multi-device scan may have deduplicated copies before the today
+  // slice; another copy could win only within today, so do not infer it here.
+  const safeDeviceSlice = todayScope || !opts.devices || (opts.devices.length === 1 && opts.devices[0]!.toLowerCase() === 'local')
+  if (canShareScope && safeDeviceSlice && todaySliceSafe && scanRange.start.getTime() <= todayStart.getTime() && scanRange.end.getTime() >= todayCutoff.getTime()) {
+    const todayProjects = todayScope ? scanProjects : filterProjectsByDateRange(scanProjects, { start: todayStart, end: todayCutoff })
+    const rows = (todayScope ? foldedRows : foldedSessionRows(mergeProjectSplits(todayProjects)))
+      .map(row => safeDesktopSession(row, reportConfig.harnessAccountFallback === true))
+    if (Buffer.byteLength(JSON.stringify(rows)) <= 4 * 1024 * 1024) {
+      payload.desktopTodaySessions = rows
+      payload.desktopTodaySessionsAsOf = todayCutoff.toISOString()
+    }
+  }
   // Deliberately NOT derived from this payload's own history: that is narrowed
   // by the period, which made the same pill read a different number on every
   // tab. Emitted only from the all-provider path, whose cache and today set are
@@ -2099,7 +3219,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   if (durablePeriodTotals) payload.periodTotals = durablePeriodTotals
   if (isAllProviders) {
     payload.streak = activityStreak(
-      [...getDaysInRange(cache, historyStartStr, yesterdayStr), ...(await getTodayAllDays()).filter(d => d.date === todayStr)],
+      reconciledHistory ?? [...getDaysInRange(cache, historyStartStr, yesterdayStr), ...(await getTodayAllDays()).filter(d => d.date === todayStr)],
       now,
     )
   }
@@ -2112,5 +3232,125 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   // intact rather than blank the menubar.
   const liveSessions = await collectLiveSessions().catch(() => null)
   if (liveSessions) payload.liveSessions = liveSessions
+
+  // Multi-device / multi-account catalog metadata (add-only).
+  const catalogStore = opts.mirrorStore ?? new MirrorStore()
+  const [catalogMeta, catalogMirrorIds, catalogAccountLog] = await Promise.all([
+    catalogStore.readDevicesMeta().catch(() => ({ version: 1 as const, updatedAt: '', devices: {} as Record<string, { name?: string; online?: boolean; lastSyncAt?: string; accounts?: AccountRef[] }> })),
+    catalogStore.listDeviceIds().catch(() => [] as string[]),
+    readAccountLog().catch(() => null),
+  ])
+  const localDevId = opts.localDevice?.id ?? 'local'
+  const localDevName = opts.localDevice?.name ?? hostname()
+  const seenDevices = new Map<string, { id: string; name: string; local: boolean; online?: boolean; lastSyncAt?: string }>()
+  seenDevices.set(localDevId, { id: localDevId, name: localDevName, local: true, online: true })
+  for (const [id, info] of Object.entries(catalogMeta.devices)) {
+    if (id !== localDevId && !catalogMirrorIds.includes(id)) continue
+    if (id === localDevId) {
+      seenDevices.set(id, { id, name: info.name || localDevName, local: true, online: true, ...(info.lastSyncAt ? { lastSyncAt: info.lastSyncAt } : {}) })
+      continue
+    }
+    seenDevices.set(id, {
+      id,
+      name: info.name || id,
+      local: false,
+      ...(typeof info.online === 'boolean' ? { online: info.online } : {}),
+      ...(info.lastSyncAt ? { lastSyncAt: info.lastSyncAt } : {}),
+    })
+  }
+  for (const id of catalogMirrorIds) {
+    if (!seenDevices.has(id)) {
+      seenDevices.set(id, { id, name: id, local: false })
+    }
+  }
+  const deviceList = [...seenDevices.values()]
+  const hasActiveDeviceFilter = Boolean(opts.devices && opts.devices.length > 0)
+  const hasActiveAccountFilter = Boolean(opts.accounts && opts.accounts.length > 0)
+  if (deviceList.length > 1 || hasActiveDeviceFilter) {
+    payload.availableDevices = deviceList
+  }
+
+  if (accountChoices) {
+    payload.availableAccounts = accountChoices
+  } else {
+    const accountsById = new Map<string, AccountRef>()
+    const rememberAccount = (acc: AccountRef | undefined): void => {
+      if (!acc || !acc.id) return
+      const prev = accountsById.get(acc.id)
+      if (!prev || (!prev.label && acc.label) || (!prev.plan && acc.plan)) {
+        accountsById.set(acc.id, { ...prev, ...acc })
+      }
+    }
+    for (const p of scanProjects) {
+      for (const s of p.sessions) {
+        rememberAccount(s.account)
+        for (const turn of s.turns) for (const call of turn.assistantCalls) rememberAccount(call.account)
+      }
+    }
+    for (const [deviceId, info] of Object.entries(catalogMeta.devices)) {
+      for (const acc of info.accounts ?? []) {
+        if (acc.id !== `${acc.provider}-unidentified-${deviceId}`) rememberAccount(acc)
+      }
+    }
+    if (catalogAccountLog) {
+      for (const entry of catalogAccountLog.entries) {
+        rememberAccount({
+          id: entry.accountId,
+          provider: entry.provider,
+          label: entry.label || entry.accountId,
+          ...(entry.plan ? { plan: entry.plan } : {}),
+        })
+      }
+    }
+    const catalogConfig = await readConfig().catch(() => ({} as CodeburnConfig))
+    if (catalogConfig.harnessAccountFallback === true) {
+      for (const account of (cache as DailyCache & { harnessAccounts?: AccountRef[] }).harnessAccounts ?? []) rememberAccount(account)
+      for (const day of cache?.days ?? []) for (const id of Object.keys(day.byAccount ?? {})) {
+        if (id.startsWith('harness:')) rememberAccount(harnessAccount(id.slice('harness:'.length)))
+      }
+      if (hasActiveAccountFilter) {
+        const { accounts: _accounts, ...catalogScope } = scopePassThrough
+        const unfiltered = await parseAllSessions(periodInfo.range, pf, { includeAggregateOnly: true, ...catalogScope })
+        for (const project of fp(unfiltered)) for (const session of project.sessions) {
+          if (session.account?.id.startsWith('harness:')) rememberAccount(session.account)
+          for (const turn of session.turns) for (const call of turn.assistantCalls) if (call.account?.id.startsWith('harness:')) rememberAccount(call.account)
+        }
+      }
+    }
+    for (const device of deviceList) {
+      const id = antigravityFallbackId(catalogConfig, device.id)
+      if (id) rememberAccount({ id, provider: 'antigravity', label: catalogConfig.accountAliases?.[id]?.trim() || 'Antigravity' })
+    }
+    for (const rule of catalogConfig.accountRules ?? []) {
+      if (rule.id?.trim() && rule.id !== ACCOUNT_UNATTRIBUTED && rule.provider?.trim() && (!rule.deviceId || seenDevices.has(rule.deviceId))) {
+        rememberAccount({ id: rule.id, provider: rule.provider, label: catalogConfig.accountAliases?.[rule.id]?.trim() || rule.label || rule.id, ...(rule.plan ? { plan: rule.plan } : {}) })
+      }
+    }
+    for (const [deviceId, providers] of Object.entries(catalogConfig.deviceDefaultAccounts ?? {})) {
+      if (!seenDevices.has(deviceId)) continue
+      for (const [provider, value] of Object.entries(providers)) {
+        const id = value?.trim()
+        if (id && id !== ACCOUNT_UNATTRIBUTED && provider.trim()) rememberAccount({ id, provider, label: catalogConfig.accountAliases?.[id]?.trim() || id })
+      }
+    }
+    for (const rule of catalogConfig.accountBackfillRules ?? []) {
+      if (rule.id?.trim() && rule.id !== 'unattributed' && rule.deviceId && rule.provider && rule.from && rule.until) {
+        rememberAccount({ id: rule.id, provider: rule.provider, label: catalogConfig.accountAliases?.[rule.id]?.trim() || rule.label || rule.id })
+      }
+    }
+    if (catalogConfig.singleAccountProviders) {
+      for (const account of new SingleAccountPolicy(catalogConfig).accounts()) rememberAccount(account)
+    }
+    if (accountsById.size > 1 || hasActiveAccountFilter || hasActiveDeviceFilter || (deviceList.length > 1 && accountsById.size > 0) || [...accountsById.keys()].some(id => id.startsWith('harness:'))) {
+      payload.availableAccounts = [...accountsById.values()]
+    }
+  }
+  if (hasActiveDeviceFilter || hasActiveAccountFilter) {
+    payload.activeFilter = {
+      ...(hasActiveDeviceFilter ? { devices: opts.devices } : {}),
+      ...(hasActiveAccountFilter ? { accounts: opts.accounts } : {}),
+    }
+  }
+
   return payload
 }

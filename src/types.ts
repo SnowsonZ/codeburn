@@ -116,6 +116,11 @@ export type ParsedTurn = {
 export type CostBasis = 'recorded' | 'calculated' | 'estimated' | 'included' | 'unpriced'
 
 export type ParsedApiCall = {
+  billingChannel?: import('./billing-links.js').BillingChannel
+  /** Exact allowlisted Hermes billing channel, never an endpoint or credential. */
+  hermesBillingChannel?: 'zai' | 'openai-codex'
+  /** Optional account for this call when a session spans billing channels. */
+  account?: AccountRef
   provider: string
   model: string
   usage: TokenUsage
@@ -156,6 +161,10 @@ export type ParsedApiCall = {
   /// tokens (Claude subagent placeholder output); absent means all of it.
   estimatedCostUSD?: number
   costBasis?: CostBasis
+  /** Read-only recovery of a previously unpriced call. */
+  recoveredPrice?: true
+  /** Earlier token-rate quote for a verified free model. Never persisted as spend. */
+  freeEstimateUSD?: number
   listCostUSD?: number
   /// Lines added/removed by this call's edits, counted from tool-result diffs
   /// (Claude: `toolUseResult.structuredPatch`). Numbers only, never patch text;
@@ -265,9 +274,44 @@ export type SessionLineage = {
   evidence: 'provider-recorded'
 }
 
+export type DeviceRef = {
+  id: string
+  name: string
+}
+
+export type AccountRef = {
+  id: string
+  provider: string
+  label: string
+  plan?: string
+}
+
+export type AccountRule = {
+  id: string
+  label: string
+  provider: string
+  deviceId?: string
+  configDir?: string
+  modelPrefix?: string
+  plan?: string
+}
+
+export type AccountBackfillRule = AccountRule & {
+  deviceId: string
+  /** Half-open UTC timestamp interval; both bounds are required together. */
+  from: string
+  until: string
+  /** Explicit source daily-row date key for a narrowly scoped mirror projection. */
+  dailyDate?: string
+}
+
 export type SessionSummary = {
   sessionId: string
   project: string
+  /// Stable device reference for multi-device attribution and filtering.
+  device?: DeviceRef
+  /// Provider-agnostic account attribution (irreversible short hash or rule id).
+  account?: AccountRef
   /// Exact working directory recorded by the provider before git-worktree
   /// canonicalization. Used to correlate sessions from different AI tools that
   /// worked in the same checkout. Never synthesized from timestamps.

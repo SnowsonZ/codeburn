@@ -1,4 +1,5 @@
 import stripAnsi from 'strip-ansi'
+import { billableOutputTokens } from './models.js'
 
 import type { DateRange, ProjectSummary } from './types.js'
 
@@ -353,9 +354,10 @@ export function buildGranularHistory(
           if (!bucket) continue
 
           const cost = nonNegative(call.costUSD)
-          // Match the browser's existing Tokens view: fresh input + output.
-          // Cache and reasoning remain available in their dedicated metrics.
-          const tokens = nonNegative(call.usage.inputTokens) + nonNegative(call.usage.outputTokens)
+          // Match daily and session aggregation for providers with separate reasoning.
+          const output = billableOutputTokens(call.provider, nonNegative(call.usage.outputTokens), nonNegative(call.usage.reasoningTokens))
+          const tokens = nonNegative(call.usage.inputTokens) + output
+            + nonNegative(call.usage.cacheReadInputTokens) + nonNegative(call.usage.cacheCreationInputTokens)
           const modelKey = call.model || 'unknown'
           // Session ids are usually globally unique, but a few providers scope
           // them to a workspace. Include the project path so two workspaces do
