@@ -239,6 +239,23 @@ describe('multi-device & multi-account aggregation', () => {
     await rm(root, { recursive: true, force: true })
   })
 
+  it('breaks equal-cost session ties before truncating the overview and project rankings', async () => {
+    const device = { id: 'peer', name: 'Peer' }
+    const account = { id: 'a', provider: 'claude', label: 'A' }
+    const sessions = ['old', 'z', 'x', 'y', 'new'].map((sessionId, index) => {
+      const timestamp = '2026-10-10T' + (index === 0 ? '10' : index === 4 ? '12' : '11') + ':00:00Z'
+      return { ...makeSession({ sessionId, timestamp, device, account, provider: 'claude', model: 'claude-sonnet-4-5',
+        project: 'demo', projectPath: '/demo', costUSD: 1 }), updatedAt: timestamp }
+    })
+    await store.upsertDeviceMeta({ ...device, registeredAt: sessions[0]!.updatedAt })
+    await store.upsertSessions(device.id, sessions)
+    const period = { label: 'day', range: { start: new Date('2026-10-10'), end: new Date('2026-10-10T23:59:59Z') } }
+    const report = await buildMenubarPayloadForRange(period, { devices: ['peer'], mirrorStore: store,
+      localDevice: { id: 'local', name: 'Local' }, optimize: false, timeline: false })
+    expect(report.current.topSessions.map(row => row.sessionId)).toEqual(['new', 'x', 'y'])
+    expect(report.current.topProjects[0]?.sessionDetails?.map(row => row.sessionId)).toEqual(['new', 'x', 'y', 'z', 'old'])
+  })
+
   it.each(['desktop default', 'explicit config'])('groups mixed calls and daily-only tools across credentials (%s)', async mode => {
     if (mode === 'desktop default') {
       vi.stubEnv('CODEBURN_DESKTOP_REPORTS', '1')

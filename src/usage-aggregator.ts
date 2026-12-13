@@ -2942,7 +2942,13 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
   const retryTax = buildRetryTax(effMap.values())
 
   const foldedRows = foldedSessionRows(mergeProjectSplits(scanProjects))
-  currentData.topSessions = foldedRows.map(row => ({
+  // Equal-cost rows can arrive in different orders from the live scan and
+  // mirror. Resolve ties before the cutoff without reordering session reports.
+  const ranked = [...foldedRows].sort((a, b) =>
+    (b.cost + b.savingsUSD) - (a.cost + a.savingsUSD) ||
+    b.startedAt.localeCompare(a.startedAt) || a.sessionId.localeCompare(b.sessionId) ||
+    a.provider.localeCompare(b.provider) || (a.device?.id ?? '').localeCompare(b.device?.id ?? ''))
+  currentData.topSessions = ranked.slice(0, 5).map(row => ({
     project: friendlyProject(row.summary),
     cost: row.cost,
     savingsUSD: row.savingsUSD,
@@ -2957,7 +2963,7 @@ export async function buildMenubarPayloadForRange(periodInfo: PeriodInfo, opts: 
     projectKey: row.project,
     ...(row.device ? { device: row.device } : {}),
     ...(row.account ? { account: row.account } : {}),
-  })).sort((a, b) => (b.cost + b.savingsUSD) - (a.cost + a.savingsUSD)).slice(0, 5)
+  }))
 
   // PULL REQUESTS + BRANCHES (all-provider path only). Both are session-layer
   // aggregations over the surviving-session parse, so carried history cannot
