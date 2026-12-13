@@ -429,4 +429,24 @@ describe('Optimize refresh tiers', () => {
     expect(await screen.findByRole('tab', { name: 'Waste $94.40' })).toBeInTheDocument()
     expect(getOptimizeSnapshot.mock.calls.at(-1)![5]).toBe(0) // forced rescan
   })
+
+  it('shows device badge and disables remote finding action button', async () => {
+    const report = makeOptimizeReport()
+    report.findings[0] = {
+      ...report.findings[0]!,
+      device: { id: 'dev-remote', name: 'Home Mini' },
+      local: false,
+    }
+    getOptimizeReport.mockResolvedValue(report)
+    const scope = { devices: ['dev-remote'] }
+    render(<Optimize period="30days" provider="all" deviceAccountScope={scope} />)
+
+    const row = await screen.findByRole('button', { name: /Opus is doing your small talk/ })
+    expect(row.querySelector('.device-badge')).toHaveTextContent('Home Mini')
+    fireEvent.click(row)
+
+    const btn = screen.getByRole('button', { name: 'Run on Home Mini' })
+    expect(btn).toBeDisabled()
+    expect(getOptimizeReport).toHaveBeenCalledWith('30days', 'all', undefined, undefined, scope)
+  })
 })

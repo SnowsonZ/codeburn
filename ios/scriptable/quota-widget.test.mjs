@@ -366,3 +366,89 @@ test('Scriptable keeps the snapshot-selected bucket, numerical value and bar aft
   assert.deepEqual(output, ['已过期', '60%'])
   assert.deepEqual(barValues, [0.6])
 })
+
+test('parseWidgetParams keeps single-token finish compatibility and parses device/account filters', () => {
+  const styles = script.slice(script.indexOf('const requestedFinish'), script.indexOf('const agentIds'))
+  function parse(parameter) {
+    class Color {
+      constructor(hex) { this.hex = hex }
+      static dynamic(light, dark) { return { light, dark } }
+    }
+    return runInNewContext(styles + '; ({ widgetParams, finish, requestedDevice, requestedAccount })', {
+      args: { widgetParameter: parameter }, config: { runsInWidget: true },
+      Device: { isUsingDarkAppearance: () => false }, Color,
+    })
+  }
+  assert.deepEqual({ ...parse('dark').widgetParams }, { finish: 'dark', device: null, account: null })
+  assert.deepEqual({ ...parse('walnut').widgetParams }, { finish: 'walnut', device: null, account: null })
+  assert.deepEqual({ ...parse('finish=dark;device=mbp;account=work').widgetParams }, { finish: 'dark', device: 'mbp', account: 'work' })
+  assert.deepEqual({ ...parse('device=home;account=all').widgetParams }, { finish: null, device: 'home', account: null })
+  assert.deepEqual({ ...parse('account=personal').widgetParams }, { finish: null, device: null, account: 'personal' })
+})
+
+test('v2 snapshots pass validation and loadData appends device/account query params with isolated caches', async () => {
+  const v2 = {
+    version: 2,
+    updatedAt: newStamp,
+    devices: [{ id: 'dev-mbp', name: 'MacBook Pro', online: true, lastSyncAt: newStamp }],
+    accounts: [{ id: 'acc-work', provider: 'codex', label: 'Work' }],
+    usage: {
+      updatedAt: newStamp,
+      day: '2026-11-20',
+      agents: agentIds.map(id => ({ id, tokens: id === 'codex' ? 1000 : 0, input: id === 'codex' ? 800 : 0, cached: id === 'codex' ? 400 : 0 })),
+      days: Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-${14 + i}`, tokens: i === 6 ? 1000 : 0 })),
+      records: [{ day: '2026-11-20', deviceId: 'dev-mbp', accountId: 'acc-work', agent: 'codex', tokens: 1000, input: 800, cached: 400 }],
+    },
+    quota: {
+      updatedAt: newStamp,
+      agents: quotaAgentIds.map(id => ({ id, windows: [{ label: 'Weekly', percent: 0.2, resetsAt: null }] })),
+      entries: [{ agent: 'codex', accountId: 'acc-work', accountLabel: 'Work', deviceId: 'dev-mbp', updatedAt: newStamp, windows: [{ label: 'Weekly', percent: 0.2, resetsAt: null }] }],
+    },
+  }
+  const diskFiles = new Map()
+  const disk = {
+    libraryDirectory: () => '/test',
+    joinPath: (a, b) => a + '/' + b,
+    listContents: () => [...diskFiles.keys()].map(path => path.slice('/test/'.length)),
+    writeString: (path, value) => diskFiles.set(path, value),
+    readString: path => diskFiles.get(path),
+    remove: path => diskFiles.delete(path),
+  }
+  const urls = []
+  class Request {
+    constructor(url) { urls.push(url) }
+    async loadJSON() {
+      this.response = { statusCode: 200 }
+      return v2
+    }
+  }
+  const testSettings = { endpoint: 'https://hub.example.test/codeburn-quota', accessKey: 'not-a-secret' }
+  const api = runInNewContext('(() => {' + functions + '; return { loadData, isCompleteSnapshot } })()', {
+    agentIds, quotaAgentIds, settings: testSettings, requestedDevice: 'dev-mbp', requestedAccount: 'acc-work',
+    FileManager: { local: () => disk }, Request,
+  })
+  assert.equal(api.isCompleteSnapshot(v2), true)
+  const result = await api.loadData('today')
+  assert.equal(urls[0], 'https://hub.example.test/codeburn-snapshot?device=dev-mbp&account=acc-work')
+  assert.equal(result.filterBadge, 'MacBook Pro · Work')
+  assert.equal(result.data.agents[0].tokens, 1000)
+})
+
+test('install-mac.mjs rejects --remote-hub when neither --access-key nor --key-file is provided', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const installer = fileURLToPath(new URL('./install-mac.mjs', import.meta.url))
+  let failed = false
+  let stderr = ''
+  try {
+    execFileSync(process.execPath, [installer, '--remote-hub', 'https://hub.example.test'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (err) {
+    failed = true
+    stderr = String(err.stderr || err.message || '')
+  }
+  assert.equal(failed, true)
+  assert.match(stderr, /access-key|key-file/i)
+})

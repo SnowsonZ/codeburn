@@ -103,6 +103,15 @@ function subagentCostTotal(projects: ProjectSummary[]): number {
 }
 
 describe('buildSubagentIndex', () => {
+  it('isolates PR attribution by device even when parent ids match', () => {
+    const root = { ...parent({ id: 'P', prLinks: [A], turns: [turn({ cost: 10, ts: '2026-07-01T10:00:00Z', prRefs: [A] })] }), device: { id: 'a', name: 'A' } }
+    const orphan = { ...child({ agentId: 'c1', parentId: 'P', cost: 50, firstTs: '2026-07-01T10:05:00Z' }), device: { id: 'b', name: 'B' } }
+    const separate = [project([root, orphan])]
+    expect(resolveSubagentAttribution(separate).size).toBe(0)
+    expect(rowFor(aggregateByPr(separate), A)!.cost).toBe(10)
+    const same = [project([root, { ...orphan, device: { id: 'a', name: 'A' } }])]
+    expect(rowFor(aggregateByPr(same), A)!.cost).toBe(60)
+  })
   it('keys children by parentSessionId alone (global, cross-project)', () => {
     const idx = buildSubagentIndex([
       project([parent({ id: 'P', prLinks: [A], turns: [turn({ cost: 10, ts: '2026-07-01T10:00:00Z', prRefs: [A] })] })], 'projA'),
@@ -620,4 +629,22 @@ describe('MAJOR: recursion dedup and conflicting duplicates', () => {
     const rows = aggregateByPr(diamond(50, 50, 'c1first'))
     expect(rowFor(rows, A)!.cost).toBeCloseTo(210, 6) // grandchild folds nowhere
   })
+})
+
+it('retains a child Fast charge once in the mixed parent and keeps recorded charges intact', async () => {
+  const { foldedSessionRows } = await import('../src/sessions-report.js')
+  const root = parent({ id: 'p', prLinks: [], turns: [turn({ cost: 2, ts: '2026-07-01T10:00:00Z' })] })
+  const agent = child({ agentId: 'f', parentId: 'p', firstTs: '2026-07-01T10:01:00Z', cost: 5 })
+  agent.lineage = { role: 'child', parentSessionId: 'p', evidence: 'provider-recorded' }
+  const fast = agent.turns[0]!.assistantCalls[0]!
+  fast.speed = 'fast'
+  fast.costBasis = 'recorded'
+  fast.usage = { ...ZERO_USAGE, inputTokens: 200, cacheReadInputTokens: 100 }
+  const [row] = foldedSessionRows([project([root, agent])])
+  expect(row!.speedBreakdown).toMatchObject({
+    standard: { calls: 1, costUSD: 2 },
+    fast: { calls: 1, tokens: 300, costUSD: 5, premiumUSD: null },
+  })
+  expect(row!.cost).toBe(7)
+  expect(row!.subagents![0]!.speedBreakdown?.fast?.costUSD).toBe(5)
 })

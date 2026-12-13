@@ -46,6 +46,12 @@ enum L10n {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var resolved: Bundle?
 
+    // Called only by the test bundle's startup hook, before either runner
+    // starts executing tests. Production never calls this entry point.
+    static func installEnglishTestBaseline() {
+        lock.withLock { resolved = subbundle(for: .english) }
+    }
+
     /// The single `.lproj` sub-bundle `L(_:)` reads from. Naming the sub-bundle
     /// rather than `bundle` is what makes a language change land without a
     /// restart: CFBundle picks its localization once, the first time a table is
@@ -70,8 +76,8 @@ enum L10n {
     /// override is set — returns without bumping, because a bump tears the
     /// Settings window and the dock rail down and builds them again.
     @MainActor
-    static func use(_ preference: LanguagePreference) {
-        let bundle = subbundle(for: preference)
+    static func use(_ preference: LanguagePreference, systemPreferred: [String]? = nil) {
+        let bundle = subbundle(for: preference, systemPreferred: systemPreferred)
         let changed = lock.withLock { () -> Bool in
             guard resolved?.bundlePath != bundle.bundlePath else { return false }
             resolved = bundle
@@ -148,6 +154,11 @@ enum L10n {
         }
         return nil
     }
+}
+
+@_cdecl("codeburn_install_english_test_baseline")
+func codeburnInstallEnglishTestBaseline() {
+    L10n.installEnglishTestBaseline()
 }
 
 /// Bumped whenever `L(_:)` starts answering in a different language. SwiftUI

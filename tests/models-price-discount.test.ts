@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { calculateCost, getPriceOverridesConfigHash, getPricingGenerationKey, setPriceDiscounts } from '../src/models.js'
 import { cachedCallToApiCall } from '../src/parser.js'
+import { addSpeedUsage, type SpeedBreakdown } from '../src/speed-usage.js'
 import { partsOf } from '../src/session-why.js'
 import { getDailyCacheConfigHash } from '../src/usage-aggregator.js'
 import type { CachedCall } from '../src/session-cache.js'
@@ -24,6 +25,25 @@ function cachedCall(overrides: Partial<CachedCall> = {}): CachedCall {
 
 describe('price discounts', () => {
   afterEach(() => setPriceDiscounts({}))
+
+  it('prices either cache-read spelling once and compares Fast against the same discounted calls', () => {
+    setPriceDiscounts({ 'gpt-5.6-sol:cacheRead': 50 })
+    for (const cacheReadInputTokens of [0, 1000]) {
+      const call = cachedCallToApiCall(cachedCall({
+        provider: 'codex', model: 'gpt-5.6-sol', speed: 'fast',
+        usage: { ...cachedCall().usage, inputTokens: 100, outputTokens: 10, cachedInputTokens: 1000, cacheReadInputTokens },
+      }))
+      const split: SpeedBreakdown = {}
+      addSpeedUsage(split, call)
+      expect(call.usage.cacheReadInputTokens).toBe(1000)
+      expect(split.fast!.tokens).toBe(1110)
+      expect(split.fast!.costUSD).toBeCloseTo(0.0016, 10)
+      expect(split.fast!.premiumUSD).toBeCloseTo(0.0008, 10)
+      const nonComparable: SpeedBreakdown = {}
+      addSpeedUsage(nonComparable, { ...call, costUSD: 0.0005 })
+      expect(nonComparable.fast!.premiumUSD).toBeNull()
+    }
+  })
 
   it('is a no-op with no discount configured or when not asked for', () => {
     const list = cost('claude-sonnet-4-6', 1_000, 1_000, 100, 100, 'standard', 'claude', false)

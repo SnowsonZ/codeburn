@@ -1,7 +1,8 @@
+import { hasPending } from './speedUsage'
 import type { MenubarPayload } from './types'
 
-const STORAGE_KEY = 'codeburn.overview-headlines.v2'
-const LEGACY_STORAGE_KEYS = ['codeburn.overview-headlines.v1'] as const
+const STORAGE_KEY = 'codeburn.overview-headlines.v3'
+const LEGACY_STORAGE_KEYS = ['codeburn.overview-headlines.v1', 'codeburn.overview-headlines.v2'] as const
 const SNAPSHOT_VERSION = 2
 const MAX_ENTRIES = 96
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
@@ -14,12 +15,15 @@ export type OverviewHeadlineSnapshot = {
   generated: string
   label: string
   cost: number
+  pendingPricing?: true
   calls: number
   inputTokens: number
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
   currency?: MenubarPayload['currency']
+  /** In-memory daily-history estimate; never written as an exact snapshot. */
+  provisional?: boolean
 }
 
 type StoredSnapshotMap = Record<string, OverviewHeadlineSnapshot>
@@ -41,6 +45,7 @@ function valid(value: unknown): value is OverviewHeadlineSnapshot {
     && typeof item.generated === 'string'
     && typeof item.label === 'string'
     && finite(item.cost)
+    && (item.pendingPricing === undefined || item.pendingPricing === true)
     && finite(item.calls)
     && finite(item.inputTokens)
     && finite(item.outputTokens)
@@ -51,6 +56,7 @@ function valid(value: unknown): value is OverviewHeadlineSnapshot {
 function readMap(store = storage()): StoredSnapshotMap {
   if (!store) return {}
   try {
+    for (const key of LEGACY_STORAGE_KEYS) store.removeItem(key)
     const parsed = JSON.parse(store.getItem(STORAGE_KEY) ?? '{}') as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, OverviewHeadlineSnapshot] => valid(entry[1])))
@@ -75,7 +81,7 @@ export function writeOverviewHeadline(key: string, payload: MenubarPayload, capt
   // Resident serve may answer progressively while a large corpus is still
   // indexing. Those totals are useful live with an indexing banner, but they
   // are not a complete exact result and must never survive a restart as one.
-  if (payload.hydration?.complete === false) return null
+  if (payload.stale === true || payload.hydration?.complete === false) return null
   const store = storage()
   if (!store) return null
   const current = payload.current
@@ -86,6 +92,7 @@ export function writeOverviewHeadline(key: string, payload: MenubarPayload, capt
     generated: payload.generated,
     label: current.label,
     cost: current.cost,
+    ...(current.unpricedModels?.length || hasPending(current.speedBreakdown) ? { pendingPricing: true } : {}),
     calls: current.calls,
     inputTokens: current.inputTokens,
     outputTokens: current.outputTokens,

@@ -17,7 +17,7 @@ import { formatCompact, formatCount, formatUsd, sessionCacheHitPercent, shortenP
 import { Usd, tokensOf } from '../components/Usd'
 import { t } from '../i18n'
 import { codeburn } from '../lib/ipc'
-import { reportMemoKey } from '../lib/reportMemoKey'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
 import { sessionFilters } from '../lib/investigation'
 import { trackEvent } from '../lib/track'
 import type { InvestigateRequest } from './Overview'
@@ -30,6 +30,7 @@ import type {
   CompareJsonReport,
   ComparisonRow,
   DateRange,
+  DeviceAccountScope,
   ModelStats,
   Period,
   WorkingStyleRow,
@@ -62,6 +63,7 @@ export function Compare({
   refreshToken = 0,
   ready = true,
   onInvestigate,
+  deviceAccountScope,
 }: {
   period: Period
   provider: string
@@ -69,6 +71,7 @@ export function Compare({
   refreshToken?: number
   ready?: boolean
   onInvestigate?: (request: InvestigateRequest) => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
   const [mode, setMode] = useState<CompareMode>('classic')
 
@@ -85,7 +88,7 @@ export function Compare({
             onChange={next => setMode(next as CompareMode)}
           />
         </div>
-        <CohortCompare period={period} provider={provider} range={range} refreshToken={refreshToken} ready={ready} onInvestigate={onInvestigate} />
+        <CohortCompare period={period} provider={provider} range={range} refreshToken={refreshToken} ready={ready} onInvestigate={onInvestigate} deviceAccountScope={deviceAccountScope} />
       </div>
     )
   }
@@ -102,7 +105,7 @@ export function Compare({
           onChange={next => setMode(next as CompareMode)}
         />
       </div>
-      <ClassicCompare period={period} provider={provider} range={range} refreshToken={refreshToken} ready={ready} />
+      <ClassicCompare period={period} provider={provider} range={range} refreshToken={refreshToken} ready={ready} deviceAccountScope={deviceAccountScope} />
     </div>
   )
 }
@@ -113,17 +116,22 @@ function ClassicCompare({
   range,
   refreshToken,
   ready,
+  deviceAccountScope,
 }: {
   period: Period
   provider: string
   range: DateRange | null
   refreshToken: number
   ready: boolean
+  deviceAccountScope?: DeviceAccountScope
 }) {
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
   const models = usePolled<ModelStats[]>(
-    () => codeburn.getCompareModels(period, provider),
-    [period, provider, refreshToken],
-    { enabled: ready, memoKey: reportMemoKey('comparemodels', period, provider) },
+    () => deviceAccountScope
+      ? codeburn.getCompareModels(period, provider, undefined, deviceAccountScope)
+      : codeburn.getCompareModels(period, provider),
+    [period, provider, refreshToken, scopeKey],
+    { enabled: ready, memoKey: reportMemoKey('comparemodels', period, provider, null, '', undefined, deviceAccountScope) },
   )
   const [modelA, setModelA] = useState<string | null>(null)
   const [modelB, setModelB] = useState<string | null>(null)
@@ -202,6 +210,7 @@ function ClassicCompare({
           modelB={modelB}
           refreshToken={refreshToken}
           onError={resetToDefaults}
+          deviceAccountScope={deviceAccountScope}
         />
       )}
     </>
@@ -215,6 +224,7 @@ function CompareReport({
   modelB,
   refreshToken,
   onError,
+  deviceAccountScope,
 }: {
   period: Period
   provider: string
@@ -222,11 +232,15 @@ function CompareReport({
   modelB: string
   refreshToken: number
   onError: () => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
   const report = usePolled<CompareJsonReport>(
-    () => codeburn.getCompare(period, provider, modelA, modelB),
-    [period, provider, modelA, modelB, refreshToken],
-    { memoKey: reportMemoKey('compare', period, provider, null, `${modelA}|${modelB}`) },
+    () => deviceAccountScope
+      ? codeburn.getCompare(period, provider, modelA, modelB, deviceAccountScope)
+      : codeburn.getCompare(period, provider, modelA, modelB),
+    [period, provider, modelA, modelB, refreshToken, scopeKey],
+    { memoKey: reportMemoKey('compare', period, provider, null, `${modelA}|${modelB}`, undefined, deviceAccountScope) },
   )
 
   useEffect(() => {
@@ -399,6 +413,7 @@ function CohortCompare({
   refreshToken,
   ready,
   onInvestigate,
+  deviceAccountScope,
 }: {
   period: Period
   provider: string
@@ -406,11 +421,15 @@ function CohortCompare({
   refreshToken: number
   ready: boolean
   onInvestigate?: (request: InvestigateRequest) => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
   const facets = usePolled(
-    () => codeburn.getCompareCohortModels(period, provider, range ?? undefined),
-    [period, provider, range?.from, range?.to, refreshToken],
-    { enabled: ready, memoKey: reportMemoKey('cohortmodels-v2', period, provider, range) },
+    () => deviceAccountScope
+      ? codeburn.getCompareCohortModels(period, provider, range ?? undefined, undefined, deviceAccountScope)
+      : codeburn.getCompareCohortModels(period, provider, range ?? undefined),
+    [period, provider, range?.from, range?.to, refreshToken, scopeKey],
+    { enabled: ready, memoKey: reportMemoKey('cohortmodels-v2', period, provider, range, '', undefined, deviceAccountScope) },
   )
 
   const [modelA, setModelA] = useState<string | null>(null)
@@ -436,11 +455,13 @@ function CohortCompare({
   // (the CLI exits 1 on a model it cannot find).
   const listed = (model: string | null) => !!model && !!facets.data?.models.some(row => row.model === model)
   const report = usePolled<CohortComparisonReport>(
-    () => codeburn.getCompareCohort(period, provider, modelA ?? '', modelB ?? '', range ?? undefined, project ? [project] : undefined, category || undefined),
-    [period, provider, modelA, modelB, range?.from, range?.to, project, category, refreshToken],
+    () => deviceAccountScope
+      ? codeburn.getCompareCohort(period, provider, modelA ?? '', modelB ?? '', range ?? undefined, project ? [project] : undefined, category || undefined, undefined, deviceAccountScope)
+      : codeburn.getCompareCohort(period, provider, modelA ?? '', modelB ?? '', range ?? undefined, project ? [project] : undefined, category || undefined),
+    [period, provider, modelA, modelB, range?.from, range?.to, project, category, refreshToken, scopeKey],
     {
       enabled: ready && listed(modelA) && listed(modelB) && modelA !== modelB,
-      memoKey: reportMemoKey('cohort-v2', period, provider, range, JSON.stringify([modelA, modelB, project, category])),
+      memoKey: reportMemoKey('cohort-v2', period, provider, range, JSON.stringify([modelA, modelB, project, category]), undefined, deviceAccountScope),
     },
   )
 
@@ -813,8 +834,8 @@ function SampleRow({ observation, onInvestigate }: {
 }) {
   const activate = () => {
     onInvestigate?.({
-      filters: sessionFilters({ provider: observation.provider, sessionId: observation.sessionId }),
-      sessionId: sessionRowKey(observation),
+      filters: sessionFilters({ provider: observation.provider, sessionId: observation.sessionId, deviceId: observation.deviceId }),
+      sessionId: `${sessionRowKey(observation)}${observation.deviceId ? `\u0000${observation.deviceId}` : ''}`,
     })
   }
   return (

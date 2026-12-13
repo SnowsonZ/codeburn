@@ -203,13 +203,14 @@ enum MenubarRowFormatter {
     static func secondRow(
         settings: MenubarRowSettings,
         snapshot: MenubarRowSnapshot,
-        now: Date = Date()
+        now: Date = Date(),
+        locale: Locale? = nil
     ) -> String? {
         guard settings.isSecondRowEnabled else { return nil }
         let row: String?
         switch settings.secondRowMetric {
         case .quotaRemaining:
-            row = quotaRow(snapshot.quota, now: now)
+            row = quotaRow(snapshot.quota, now: now, locale: locale)
         case .todayCost:
             guard let cost = snapshot.todayCost, cost.isFinite else { return nil }
             let converted = cost * snapshot.currencyRate
@@ -238,13 +239,13 @@ enum MenubarRowFormatter {
     /// way when the row would exceed `secondRowCharacterBudget`. Shortening the
     /// name keeps both figures — the two things the row exists to say — rather
     /// than clipping the countdown off the end.
-    private static func quotaRow(_ quota: MenubarQuotaCandidate?, now: Date) -> String? {
+    private static func quotaRow(_ quota: MenubarQuotaCandidate?, now: Date, locale: Locale?) -> String? {
         guard let quota, quota.percentUsed.isFinite else { return nil }
         let remaining = min(max(1 - quota.percentUsed, 0), 1)
         let percent = Int((remaining * 100).rounded())
         var figures = L("%lld%% left", percent)
         if let runsOutAt = quota.runsOutAt {
-            figures += " · " + L("out %@", QuotaPace.clockLabel(runsOutAt, now: now))
+            figures += " · " + L("out %@", QuotaPace.clockLabel(runsOutAt, now: now, locale: locale))
         } else if let countdown = resetCountdown(quota.resetsAt, now: now) {
             figures += " · \(countdown)"
         }

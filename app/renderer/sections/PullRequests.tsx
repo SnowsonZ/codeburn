@@ -11,7 +11,8 @@ import { type Polled, usePolled } from '../hooks/usePolled'
 import { formatCount, formatDayShort, formatDuration, formatUsd } from '../lib/format'
 import { codeburn } from '../lib/ipc'
 import { PERIOD_LABELS } from '../lib/period'
-import type { CliError, DateRange, MenubarPayload, Period } from '../lib/types'
+import { deviceAccountScopeKey } from '../lib/reportMemoKey'
+import type { CliError, DateRange, DeviceAccountScope, MenubarPayload, Period } from '../lib/types'
 import { prFilters } from '../lib/investigation'
 import { rangeLabel } from '../components/TopBar'
 import type { InvestigateRequest } from './Overview'
@@ -115,27 +116,32 @@ function rowKeyDown(event: KeyboardEvent<HTMLDivElement>, toggle: () => void): v
 
 /** Standalone entry: self-fetches the overview payload (used in tests). The App
  *  passes its shared overview poll straight into PullRequestsContent instead. */
-export function PullRequests({ period, provider, range = null, onInvestigate }: {
+export function PullRequests({ period, provider, range = null, onInvestigate, deviceAccountScope }: {
   period: Period
   provider: string
   range?: DateRange | null
   onInvestigate?: (request: InvestigateRequest) => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
   const overview = usePolled<MenubarPayload>(
-    () => range ? codeburn.getOverview(period, provider, range) : codeburn.getOverview(period, provider),
-    [period, provider, range?.from, range?.to],
+    () => deviceAccountScope
+      ? codeburn.getOverview(period, provider, range ?? undefined, undefined, undefined, 'local', deviceAccountScope)
+      : range ? codeburn.getOverview(period, provider, range) : codeburn.getOverview(period, provider),
+    [period, provider, range?.from, range?.to, daKey],
   )
   // The key remounts the content on a period/provider/range switch so row state
   // (an open expansion) never survives onto the same PR rendered from new data.
-  return <PullRequestsContent key={`${period}|${provider}|${range?.from ?? ''}|${range?.to ?? ''}`} overview={overview} period={period} provider={provider} range={range} onInvestigate={onInvestigate} />
+  return <PullRequestsContent key={`${period}|${provider}|${range?.from ?? ''}|${range?.to ?? ''}|${daKey}`} overview={overview} period={period} provider={provider} range={range} onInvestigate={onInvestigate} deviceAccountScope={deviceAccountScope} />
 }
 
-export function PullRequestsContent({ overview, period, provider, range = null, onInvestigate }: {
+export function PullRequestsContent({ overview, period, provider, range = null, onInvestigate, deviceAccountScope }: {
   overview: Polled<MenubarPayload>
   period: Period
   provider: string
   range?: DateRange | null
   onInvestigate?: (request: InvestigateRequest) => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
   if (!overview.data) {
     if (overview.error) return <CliErrorPanel error={overview.error} subject={t('pullRequests.errorSubject')} />
@@ -148,16 +154,18 @@ export function PullRequestsContent({ overview, period, provider, range = null, 
     provider={provider}
     range={range}
     onInvestigate={onInvestigate}
+    deviceAccountScope={deviceAccountScope}
   />
 }
 
-function PullRequestsPage({ pullRequests, staleError, period, provider, range, onInvestigate }: {
+function PullRequestsPage({ pullRequests, staleError, period, provider, range, onInvestigate, deviceAccountScope }: {
   pullRequests?: PullRequests
   staleError: CliError | null
   period: Period
   provider: string
   range: DateRange | null
   onInvestigate?: (request: InvestigateRequest) => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
   const empty = !pullRequests || pullRequests.rows.length === 0
   return (
@@ -165,7 +173,7 @@ function PullRequestsPage({ pullRequests, staleError, period, provider, range, o
       {staleError && <StaleBanner error={staleError} />}
       {empty ? (
         <Panel title={t('pullRequests.summary.title')}>
-          <PrEmptyNote period={period} provider={provider} range={range} />
+          <PrEmptyNote period={period} provider={provider} range={range} deviceAccountScope={deviceAccountScope} />
         </Panel>
       ) : (
         <PrTable pullRequests={pullRequests} onInvestigate={onInvestigate} />
@@ -174,20 +182,26 @@ function PullRequestsPage({ pullRequests, staleError, period, provider, range, o
   )
 }
 
-function PrEmptyNote({ period, provider, range }: { period: Period; provider: string; range: DateRange | null }) {
+function PrEmptyNote({ period, provider, range, deviceAccountScope }: { period: Period; provider: string; range: DateRange | null; deviceAccountScope?: DeviceAccountScope }) {
   const [widerCount, setWiderCount] = useState<number | null>(null)
   const canProbeWider = !range && period !== 'lifetime'
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
   useEffect(() => {
     if (!canProbeWider) return
     let cancelled = false
-    void codeburn.getOverview('lifetime', provider).then(payload => {
+    const req = codeburn.onDataChanged
+      ? codeburn.getOverview('lifetime', provider, undefined, undefined, undefined, deviceAccountScope ? 'local' : undefined, deviceAccountScope, 'pr-probe')
+      : deviceAccountScope
+        ? codeburn.getOverview('lifetime', provider, undefined, undefined, undefined, 'local', deviceAccountScope)
+        : codeburn.getOverview('lifetime', provider)
+    void req.then(payload => {
       if (cancelled) return
       setWiderCount(payload.current.pullRequests?.rows.length ?? 0)
     }).catch(() => {
       if (!cancelled) setWiderCount(null)
     })
     return () => { cancelled = true }
-  }, [canProbeWider, provider])
+  }, [canProbeWider, provider, daKey])
 
   const periodLabel = range ? rangeLabel(range) : PERIOD_LABELS[period]
   const widerHint = widerCount && widerCount > 0

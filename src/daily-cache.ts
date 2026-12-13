@@ -8,7 +8,7 @@ import { sweepSupersededCacheFiles } from './cache-sweep.js'
 import { coverageFor, coversLocalDay, loadCursorImport } from './cursor-import.js'
 import { projectOriginKey } from './git-origin.js'
 import type { ProjectFilterTarget } from './parser.js'
-import type { DateRange, ProjectSummary } from './types.js'
+import type { AccountBackfillRule, DateRange, ProjectSummary } from './types.js'
 
 // Bumped to 27: claude-haiku-4.5 copilot store rows now price correctly (alias added) — #1093.
 // Previously the raw id 'claude-haiku-4.5' (tier-first, dot) from session-store.db had no
@@ -388,7 +388,8 @@ import type { DateRange, ProjectSummary } from './types.js'
 // 79. Qwen and Hermes tokens, Droid model ids, Cline-family recorded costs,
 // Antigravity output, Warp exchange shares and version-boundary pricing change
 // with calls unchanged or rising, which the bump alone re-derives.
-export const DAILY_CACHE_VERSION = 79
+// v80: derive account slices while source sessions are still available.
+export const DAILY_CACHE_VERSION = 80
 const MIN_SUPPORTED_VERSION = 28
 
 /// Providers whose per-day CALL COUNT means something different at
@@ -466,6 +467,9 @@ function providersPendingRederiveFrom(fromVersion: number): string[] {
 const DAILY_CACHE_FILENAME = `daily-cache.v${DAILY_CACHE_VERSION}.json`
 
 export type ModelDayStats = {
+  /** Transient evidence for a price gap on a source device. */
+  recoveredCostUSD?: number
+  freeEstimateUSD?: number
   calls: number
   cost: number
   savingsUSD: number
@@ -498,14 +502,14 @@ export function projectDayIdentity(key: string, stats: ProjectDayStats): Project
   return { project: sep === -1 ? key : key.slice(0, sep), projectPath: stats.path ?? '', ...(stats.originKey ? { originKey: stats.originKey } : {}) }
 }
 
-export type ProviderDaySlice = {
+export type DayStatsSlice = {
   calls: number
   cost: number
   savingsUSD: number
-  /// Full per-provider breakdown, written since v14. Slices adopted from older
+  /// Full per-slice breakdown, written since v14. Slices adopted from older
   /// caches carry only the three fields above; carrying such a slice forward
   /// restores exact cost/calls/savings but not the day's token/model/category
-  /// split for that provider.
+  /// split for that slice.
   sessions?: number
   inputTokens?: number
   outputTokens?: number
@@ -516,7 +520,12 @@ export type ProviderDaySlice = {
   models?: Record<string, ModelDayStats>
   categories?: Record<string, CategoryDayStats>
   projects?: Record<string, ProjectDayStats>
+  /// Per-provider breakdown inside an account slice (used on `DailyEntry.byAccount`)
+  /// so historical `Account × Provider × Project` slicing stays exact.
+  providers?: Record<string, ProviderDaySlice>
 }
+
+export type ProviderDaySlice = DayStatsSlice
 
 export type DailyEntry = {
   date: string
@@ -533,6 +542,9 @@ export type DailyEntry = {
   models: Record<string, ModelDayStats>
   categories: Record<string, CategoryDayStats>
   providers: Record<string, ProviderDaySlice>
+  /// Per-account daily rollup slice for multi-account durable history.
+  /// Absent on older caches (read compat preserved without version bump).
+  byAccount?: Record<string, DayStatsSlice>
   /// Per-project rollup (session-level project attribution). Absent on days
   /// recorded before v15 — those days keep their totals but have no project
   /// split, and nothing can reconstruct one once the sources are gone.
@@ -768,6 +780,19 @@ function healTokenTotals(day: DailyEntry): void {
   }
 }
 
+function sanitizeByAccount(raw: unknown): { byAccount?: Record<string, DayStatsSlice> } {
+  if (!isRecord(raw)) return {}
+  const out = sanitizeProviders(raw)
+  for (const [name, slice] of Object.entries(out)) {
+    const rawSlice = raw[name]
+    if (isRecord(rawSlice) && isRecord(rawSlice.providers)) {
+      const nested = sanitizeProviders(rawSlice.providers)
+      if (Object.keys(nested).length > 0) slice.providers = nested
+    }
+  }
+  return Object.keys(out).length > 0 ? { byAccount: out } : {}
+}
+
 function migrateDays(days: Record<string, unknown>[]): DailyEntry[] {
   return days
     .filter(d => d && typeof d === 'object' && typeof d.date === 'string' && DATE_KEY_RE.test(d.date))
@@ -786,6 +811,7 @@ function migrateDays(days: Record<string, unknown>[]): DailyEntry[] {
       models: sanitizeModels(d.models),
       categories: sanitizeCategories(d.categories),
       providers: sanitizeProviders(d.providers),
+      ...(sanitizeByAccount(d.byAccount)),
       ...(sanitizeProjects(d.projects)),
       ...(d.carried === true ? { carried: true as const } : {}),
     }))
@@ -1220,7 +1246,7 @@ function setOwn<T>(target: Record<string, T>, key: string, value: T): void {
 /// data remains; the merge then drops the slice instead of carrying an empty
 /// one. `sub` is always a subset of `base` in practice (same parse, old bucketing
 /// vs cached baseline), so the clamp only guards rounding and cache/baseline skew.
-function subtractSlice(base: ProviderDaySlice, sub: ProviderDaySlice): ProviderDaySlice | null {
+function subtractSlice(base: ProviderDaySlice, sub: ProviderDaySlice, retainTokenOnly = false): ProviderDaySlice | null {
   const calls = Math.max(0, base.calls - (sub.calls ?? 0))
   const cost = Math.max(0, base.cost - (sub.cost ?? 0))
   const savingsUSD = Math.max(0, (base.savingsUSD ?? 0) - (sub.savingsUSD ?? 0))
@@ -1250,7 +1276,97 @@ function subtractSlice(base: ProviderDaySlice, sub: ProviderDaySlice): ProviderD
   }
   // Tokens alone do not keep a remainder: it can be drift between two scans or
   // usage whose source is gone, and nothing here tells which.
-  return calls > 0 || cost > 0 || savingsUSD > 0 || sessions > 0 ? out : null
+  return calls > 0 || cost > 0 || savingsUSD > 0 || sessions > 0 || (retainTokenOnly && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheWriteTokens > 0 || editTurns > 0 || oneShotTurns > 0 || !!models || !!categories || !!projects)) ? out : null
+}
+
+/** Reassign only whole-day unassigned provider remainders. Never modifies input. */
+export function applyDailyAccountRules(days: DailyEntry[], rules: AccountBackfillRule[], deviceId: string, tzKey: string | undefined): DailyEntry[] {
+  if (!tzKey || tzKey !== currentTzKey()) return days
+  return days.map(original => {
+    const date = original.date
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return original
+    const [y, m, d] = date.split('-').map(Number) as [number, number, number]
+    const start = new Date(y, m - 1, d), end = new Date(y, m - 1, d + 1)
+    if (toDateString(start) !== date) return original
+    let day: DailyEntry | undefined
+    for (const rule of rules) {
+      if (!rule.id?.trim() || rule.id === 'unattributed' || !rule.deviceId || rule.deviceId !== deviceId || rule.configDir || rule.modelPrefix || !rule.from || !rule.until || (rule.dailyDate && rule.dailyDate !== date)) continue
+      const utc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/
+      if (!utc.test(rule.from) || !utc.test(rule.until)) continue
+      const from = Date.parse(rule.from), until = Date.parse(rule.until)
+      if (!Number.isFinite(from) || !Number.isFinite(until) || from >= until || start.getTime() < from || end.getTime() > until) continue
+      day = assignUnattributedDayProvider(day ?? original, rule.provider.toLowerCase(), rule.id)
+    }
+    return day ?? original
+  })
+}
+
+/** Project an explicitly named source date without assuming a remote timezone. */
+export function applyDailyAccountRulesByDate(days: DailyEntry[], rules: AccountBackfillRule[], deviceId: string): DailyEntry[] {
+  return days.map(day => {
+    let result = day
+    for (const rule of rules) {
+      if (!rule.id?.trim() || rule.id === 'unattributed' || rule.deviceId !== deviceId || rule.configDir || rule.modelPrefix || !rule.provider || rule.dailyDate !== day.date || !/^\d{4}-\d{2}-\d{2}$/.test(day.date)) continue
+      const utc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/
+      if (!utc.test(rule.from ?? '') || !utc.test(rule.until ?? '') || !(Date.parse(rule.from) < Date.parse(rule.until))) continue
+      result = assignUnattributedDayProvider(result, rule.provider.toLowerCase(), rule.id)
+    }
+    return result
+  })
+}
+
+/** Read-only projection of a documented provider slice; legacy opaque rows stay untouched. */
+export function assignUnattributedDayProvider(original: DailyEntry, provider: string, id: string): DailyEntry {
+  const unknown = original.byAccount?.unattributed
+  const moved = unknown?.providers && Object.hasOwn(unknown.providers, provider) ? unknown.providers[provider] : undefined
+  if (!unknown || !moved) return original
+  const day = structuredClone(original)
+  const accounts = day.byAccount!
+  const remaining = subtractSlice(unknown, moved, true)
+  const unknownProviders = { ...unknown.providers }
+  delete unknownProviders[provider]
+  if (remaining) {
+    if (Object.keys(unknownProviders).length) remaining.providers = unknownProviders
+    setOwn(accounts, 'unattributed', remaining)
+  } else delete accounts.unattributed
+  const target = Object.hasOwn(accounts, id) ? accounts[id] : undefined
+  const rebuilt: DayStatsSlice = target ? structuredClone(target) : { calls: 0, cost: 0, savingsUSD: 0 }
+  addSliceInto(rebuilt, moved)
+  const providers = rebuilt.providers ?? {}
+  const assigned = structuredClone(moved)
+  if (Object.hasOwn(providers, provider)) addSliceInto(assigned, providers[provider]!)
+  setOwn(providers, provider, assigned)
+  rebuilt.providers = providers
+  setOwn(accounts, id, rebuilt)
+  return day
+}
+
+/** Apply the explicit Antigravity fallback to a fully evidenced legacy gap. */
+export function assignAntigravityFallbackDay(original: DailyEntry, id: string): DailyEntry {
+  const assigned = assignUnattributedDayProvider(original, 'antigravity', id)
+  if (assigned !== original) return assigned
+  const slice = original.providers.antigravity
+  const accounts = Object.values(original.byAccount ?? {})
+  if (!slice || (!accounts.length && Object.keys(original.providers).length !== 1) ||
+    accounts.some(account => !account.providers || Object.hasOwn(account.providers, 'antigravity'))) return original
+  for (const field of ['calls', 'cost', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) {
+    const total = original[field], providerTotal = slice[field]
+    const values = accounts.map(account => account[field])
+    if (typeof total !== 'number' || !Number.isFinite(total) || typeof providerTotal !== 'number' || !Number.isFinite(providerTotal)
+      || values.some(value => typeof value !== 'number' || !Number.isFinite(value))) return original
+    const residual = total - values.reduce<number>((sum, value) => sum + value!, 0)
+    if (Math.abs(residual - providerTotal) > (field === 'cost' ? 1e-8 : 0)) return original
+  }
+  const day = structuredClone(original)
+  const byAccount = day.byAccount ??= Object.create(null)
+  const target = Object.hasOwn(byAccount, id) ? byAccount[id] : undefined
+  const rebuilt: DayStatsSlice = target ? structuredClone(target) : { calls: 0, cost: 0, savingsUSD: 0 }
+  addSliceInto(rebuilt, slice)
+  const providers = rebuilt.providers ?? {}
+  setOwn(providers, 'antigravity', structuredClone(slice))
+  rebuilt.providers = providers
+  setOwn(byAccount, id, rebuilt)
+  return day
 }
 
 /// Entries are subtracted key by key, so content the fresh parse files under a
@@ -1575,6 +1691,94 @@ function buildTzSubtraction(days: DailyEntry[]): ReadonlyMap<string, ReadonlyMap
 /// partial-survival rule, exact instead of heuristic. Absent (undefined) on
 /// every other path, which keeps those merges byte-identical to the pre-fix
 /// behavior apart from that rule.
+// Keep account attribution in step with the provider slice chosen by the union.
+// Older caches without account breakdowns remain unassigned.
+function replaceAccountProvider(day: DailyEntry, source: DailyEntry, provider: string): void {
+  const ids = new Set([...Object.keys(day.byAccount ?? {}), ...Object.keys(source.byAccount ?? {})])
+  for (const id of ids) {
+    const previous = day.byAccount && Object.hasOwn(day.byAccount, id) ? day.byAccount[id] : undefined
+    const incoming = source.byAccount && Object.hasOwn(source.byAccount, id) ? source.byAccount[id] : undefined
+    const providers = { ...(previous?.providers ?? {}) }
+    delete providers[provider]
+    const slice = incoming?.providers && Object.hasOwn(incoming.providers, provider) ? incoming.providers[provider] : undefined
+    if (slice) setOwn(providers, provider, structuredClone(slice))
+    const slices = Object.values(providers)
+    if (!slices.length) {
+      if (day.byAccount) delete day.byAccount[id]
+      continue
+    }
+    const total: DayStatsSlice = { calls: 0, cost: 0, savingsUSD: 0 }
+    for (const part of slices) addSliceInto(total, part)
+    total.providers = providers
+    setOwn(day.byAccount ??= {}, id, total)
+  }
+  if (day.byAccount && Object.keys(day.byAccount).length === 0) delete day.byAccount
+}
+
+/** Read-side replacement of a proven provider slice, including account and detail maps. */
+export function replaceDayProvider(day: DailyEntry, source: DailyEntry, provider: string): DailyEntry {
+  const current = day.providers[provider], incoming = source.providers[provider]
+  if (!current || !incoming) return day
+  const copy = structuredClone(day)
+  subtractSliceFromDay(copy, provider, copy.providers[provider]!)
+  addSliceIntoDay(copy, provider, incoming)
+  const opaque = Object.entries(copy.byAccount ?? {}).filter(([, account]) => !account.providers)
+  replaceAccountProvider(copy, source, provider)
+  for (const [id, account] of opaque) setOwn(copy.byAccount ??= {}, id, account)
+  return copy
+}
+
+/** Reproject only when measured usage fully explains the saved provider slice.
+ * Derived project/category labels may differ after mirror sanitization. */
+export function reconcileProviderAccountDays(baseline: DailyEntry[], fresh: DailyEntry[], provider: string, keepOccupancy = false): DailyEntry[] {
+  const byDate = new Map(fresh.map(day => [day.date, day]))
+  return baseline.map(day => {
+    const incoming = byDate.get(day.date), oldSlice = day.providers[provider], newSlice = incoming?.providers[provider]
+    if (!incoming || !oldSlice || !newSlice || !day.byAccount || !incoming.byAccount) return day
+    const opaque = Object.values(day.byAccount).some(s => !s.providers)
+    if ((opaque && !keepOccupancy) || Object.values(incoming.byAccount).some(s => !s.providers)) return day
+    for (const field of ['calls', 'cost', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) {
+      const a = oldSlice[field], b = newSlice[field]
+      if (typeof a !== 'number' || !Number.isFinite(a) || typeof b !== 'number' || !Number.isFinite(b)) return day
+      if (Math.abs(a - b) > (field === 'cost' ? 1e-8 : 0)) return day
+      // An opaque account belonging to some other tool is harmless only if
+      // explicit slices already cover every measured field for this provider.
+      if (opaque) {
+        const accounted = Object.values(day.byAccount).reduce((sum, s) => sum + (s.providers?.[provider]?.[field] ?? 0), 0)
+        if (Math.abs(accounted - a) > (field === 'cost' ? 1e-8 : 0)) return day
+      }
+    }
+    for (const field of ['sessions', 'savingsUSD'] as const) {
+      // A supplementary Hermes charge can belong to a session started months
+      // ago. The requested range changes its start day, never its usage.
+      if (field === 'sessions' && keepOccupancy) continue
+      if (oldSlice[field] !== undefined && newSlice[field] !== undefined && Math.abs(oldSlice[field]! - newSlice[field]!) > (field === 'savingsUSD' ? 1e-8 : 0)) return day
+    }
+    for (const field of ['calls', 'cost', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) {
+      const total = Object.values(incoming.byAccount).reduce((sum, slice) => sum + (slice.providers?.[provider]?.[field] ?? 0), 0)
+      if (Math.abs(total - (newSlice[field] ?? 0)) > 1e-9) return day
+    }
+    const copy = structuredClone(day)
+    const accounts = copy.byAccount!
+    for (const id of new Set([...Object.keys(accounts), ...Object.keys(incoming.byAccount)])) {
+      const old = Object.hasOwn(accounts, id) ? accounts[id] : undefined
+      const oldPart = old?.providers?.[provider]
+      const newPart = incoming.byAccount[id]?.providers?.[provider]
+      if (!oldPart && !newPart) continue
+      const providers = { ...old?.providers }
+      delete providers[provider]
+      if (newPart) setOwn(providers, provider, structuredClone(newPart))
+      const rest = old && oldPart ? subtractSlice(old, oldPart, true) : old ? structuredClone(old) : null
+      if (!rest && !newPart && !Object.keys(providers).length) { delete accounts[id]; continue }
+      const total: DayStatsSlice = rest ?? { calls: 0, cost: 0, savingsUSD: 0 }
+      if (newPart) addSliceInto(total, newPart)
+      total.providers = providers
+      setOwn(accounts, id, total)
+    }
+    return copy
+  })
+}
+
 export function mergeDayEntries(
   primary: DailyEntry[],
   secondary: DailyEntry[],
@@ -1661,6 +1865,7 @@ export function mergeDayEntries(
         subtractSliceFromDay(existing, provider, existingSlice)
       }
       addSliceIntoDay(existing, provider, toAdd, residual)
+      if (!residual) replaceAccountProvider(existing, day, provider)
       // The result day is seeded from `primary`, which has no provenance, so a
       // secondary day already marked carried would silently lose the mark on
       // every date both sides hold. Re-assert it only where this slice brought

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { buildMenubarPayload, type CombinedUsage, type LocalModelSavings, type PeriodData, type ProviderCost } from '../src/menubar-json.js'
 import { getShortModelName } from '../src/models.js'
+import { sanitizeForSharing } from '../src/sharing/sanitize.js'
 import type { OptimizeResult } from '../src/optimize.js'
 
 function emptyPeriod(label: string): PeriodData {
@@ -65,11 +66,12 @@ describe('buildMenubarPayload', () => {
       }],
       topSessions: [{
         project: 'project-a', cost: 5, savingsUSD: 0, calls: 3, date: '2026-09-10',
-        sessionId: 'session-a1', provider: 'claude',
+        sessionId: 'session-a1', provider: 'claude', device: { id: 'device-b', name: 'private-device-name' },
       }],
     }
     const payload = buildMenubarPayload(period, [], null)
-    expect(payload.current.topSessions[0]).toMatchObject({ sessionId: 'session-a1', provider: 'claude', project: 'project-a' })
+    expect(payload.current.topSessions[0]).toMatchObject({ sessionId: 'session-a1', provider: 'claude', project: 'project-a', device: { id: 'device-b' } })
+    expect(sanitizeForSharing(payload).current.topSessions).toEqual([])
     expect(payload.current.topProjects[0]!.sessionDetails[0]).toMatchObject({ sessionId: 'session-a1', provider: 'claude' })
   })
 
@@ -680,5 +682,25 @@ describe('buildMenubarPayload', () => {
     expect(payload.current.localModelSavings.byModel).toEqual(localModelSavings.byModel)
     expect(payload.current.localModelSavings.byModel[0]!.outputTokens).toBe(13)
     expect(payload.current.localModelSavings.byModel[1]!.outputTokens).toBe(10)
+  })
+
+  it('omits multi-device filter metadata by default and preserves availableDevices, availableAccounts, and activeFilter when attached', () => {
+    const payload = buildMenubarPayload(emptyPeriod('Today'), [], null)
+    expect(payload).not.toHaveProperty('availableDevices')
+    expect(payload).not.toHaveProperty('availableAccounts')
+    expect(payload).not.toHaveProperty('activeFilter')
+
+    payload.availableDevices = [
+      { id: 'local', name: 'MBP', local: true, online: true },
+      { id: 'home', name: 'Home Intel', local: false, online: true, lastSyncAt: '2026-12-10T10:00:00.000Z' },
+    ]
+    payload.availableAccounts = [
+      { id: 'codex-111111111111', provider: 'codex', label: 'Personal', plan: 'Plus' },
+    ]
+    payload.activeFilter = { devices: ['all'], accounts: ['codex-111111111111'] }
+
+    expect(payload.availableDevices).toHaveLength(2)
+    expect(payload.availableAccounts).toHaveLength(1)
+    expect(payload.activeFilter).toEqual({ devices: ['all'], accounts: ['codex-111111111111'] })
   })
 })

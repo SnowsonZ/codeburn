@@ -66,14 +66,18 @@ async function fixture(t) {
   return { home, dir, bytes, snapshot, start }
 }
 function assertComplete(snapshot, quotaAgents = WIDGET_QUOTA_AGENTS) {
-  assert.equal(snapshot.version, 1)
+  assert.equal(snapshot.version, 2)
+  assert.ok(Array.isArray(snapshot.devices))
+  assert.ok(Array.isArray(snapshot.accounts))
+  assert.ok(Array.isArray(snapshot.usage.records))
+  assert.ok(Array.isArray(snapshot.quota.entries))
   assert.equal(snapshot.updatedAt, snapshot.usage.updatedAt)
   assert.equal(snapshot.updatedAt, snapshot.quota.updatedAt)
   assert.deepEqual(snapshot.usage.agents.map(row => row.id), WIDGET_AGENTS)
   assert.deepEqual(snapshot.quota.agents.map(row => row.id), quotaAgents)
   assert.equal(snapshot.usage.days.length, 7)
 }
-test('absent until full success; same timestamp, real zero, existing v1 shape', async t => {
+test('absent until full success; same timestamp, real zero, v2 shape', async t => {
   const f = await fixture(t)
   const readerOptions = {
     readBackoff: async () => null,

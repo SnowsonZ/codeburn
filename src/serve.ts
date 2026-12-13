@@ -1,18 +1,25 @@
 import { statSync, watch, type FSWatcher } from 'fs'
 import { readFile, stat } from 'fs/promises'
-import { join } from 'path'
+import { basename, dirname, join } from 'path'
 import { createHash } from 'crypto'
 import { createInterface } from 'readline'
 import { getHeapStatistics } from 'v8'
 
 import type { Command } from 'commander'
 import { getDateRange, parseDayFlag, periodInfoFromQuery } from './cli-date.js'
+import { pricingCachePath } from './models.js'
+import { accountLogPath } from './account-resolver.js'
+import { identityLogPath } from './claude-identity.js'
+import { currentTzKey, dailyCachePath } from './daily-cache.js'
+import { hubAuthPath } from './hub/auth-store.js'
+import { getSharingDir } from './sharing/store.js'
 import { getConfigFilePath } from './config.js'
 import type { ParseReuseValidation } from './parser.js'
-import { SERVE_HYDRATION_ENV } from './usage-aggregator.js'
+import { desktopHistory, type DesktopHistory, SERVE_HYDRATION_ENV } from './usage-aggregator.js'
 import { suppressProjectFilterWarnings } from './project-filter-warnings.js'
 import { isPathBlocked } from './sqlite.js'
 import { codexSessionIndexFingerprint } from './codex-session-index.js'
+import { MirrorStore } from './hub/mirror-store.js'
 
 // ---------------------------------------------------------------------------
 // codeburn serve --stdio: a resident query server for the desktop app.
@@ -170,12 +177,14 @@ export async function releaseResidentMemos(): Promise<void> {
   const { clearCodexMemCaches } = await import('./codex-cache.js')
   const { clearAntigravityCacheStates } = await import('./providers/antigravity.js')
   const { clearScanFileMemo } = await import('./optimize.js')
+  const { clearMirrorSessionMemo } = await import('./hub/mirror-store.js')
   await flushPendingShardPublish()
   clearSessionCache()
   clearLoadCacheMemo()
   clearCodexMemCaches()
   clearAntigravityCacheStates()
   clearScanFileMemo()
+  clearMirrorSessionMemo()
   await collectGarbage()
 }
 
@@ -196,7 +205,27 @@ type OutputMemoEntry = {
   validatedFrom: number
   output: string
   configFingerprint: string
+  mirrorFingerprint?: string
+  syncTimes?: string
   generation: ServeGeneration
+  reportComplete?: boolean
+}
+
+/** Contribution IPC lacks completeness metadata and keeps the ordinary lock wait. */
+export function shouldBoundDesktopSessionWait(args: string[]): boolean {
+  return args[0] === 'sessions' && readServeOption(args, '--format') === 'json' &&
+    !args.includes('--contributions') && !args.includes('--part') && !args.some(arg => arg.startsWith('--part='))
+}
+
+/** Partial status snapshots must be re-derived, even if no watcher event follows. */
+export function isOutputMemoEligible(args: string[], output: string): boolean {
+  if (args[0] !== 'status' || readServeOption(args, '--format') !== 'menubar-json') return true
+  try {
+    const value: unknown = JSON.parse(output)
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+    const status = value as { stale?: unknown; hydration?: { complete?: unknown } }
+    return status.stale !== true && status.hydration?.complete !== false
+  } catch { return false }
 }
 
 /// Which derivation a response came from: a counter that advances once per
@@ -277,57 +306,63 @@ const SERVE_OPTIONS: Readonly<Record<string, Readonly<Record<string, ServeOption
   report: {
     '-p': 'value', '--period': 'value', '--day': 'value', '--from': 'value',
     '--to': 'value', '--provider': 'value', '--format': 'value',
-    '--project': 'value', '--exclude': 'value',
+    '--project': 'value', '--exclude': 'value', '--device': 'value', '--account': 'value',
   },
   status: {
     '--format': 'value', '--scope': 'value', '--provider': 'value', '--project': 'value',
     '--exclude': 'value', '--period': 'value', '--day': 'value', '--from': 'value',
     '--to': 'value', '--days': 'value', '--no-optimize': 'flag', '--no-timeline': 'flag',
-    '--claude-config-source': 'value',
+    '--claude-config-source': 'value', '--device': 'value', '--account': 'value',
   },
   overview: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
     '--provider': 'value', '--project': 'value', '--exclude': 'value', '--no-color': 'flag',
+    '--device': 'value', '--account': 'value',
   },
   models: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
     '--provider': 'value', '--route': 'value', '--billing': 'value',
     '--task': 'value', '--by-task': 'flag', '--by-agent': 'flag',
     '--top': 'value', '--min-cost': 'value', '--no-totals': 'flag', '--format': 'value',
-    '--project': 'value', '--exclude': 'value',
+    '--project': 'value', '--exclude': 'value', '--device': 'value', '--account': 'value',
   },
   sessions: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
     '--provider': 'value', '--route': 'value', '--billing': 'value',
     '--format': 'value', '--by-pr': 'flag', '--no-pager': 'flag',
     '--project': 'value', '--exclude': 'value',
-    '--contributions': 'flag', '--part': 'value',
+    '--contributions': 'flag', '--part': 'value', '--device': 'value', '--account': 'value',
   },
   compare: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
     '--provider': 'value', '--format': 'value',
     '--model-a': 'value', '--model-b': 'value',
     '--project': 'value', '--exclude': 'value',
-    '--category': 'value', '--project-id': 'value',
+    '--category': 'value', '--project-id': 'value', '--device': 'value', '--account': 'value',
+  },
+  'compare-periods': {
+    '--from-a': 'value', '--to-a': 'value', '--from-b': 'value', '--to-b': 'value',
+    '--provider': 'value', '--format': 'value',
+    '--project': 'value', '--exclude': 'value', '--device': 'value', '--account': 'value',
   },
   yield: {
     '-p': 'value', '--period': 'value', '--provider': 'value', '--format': 'value',
-    '--project': 'value', '--exclude': 'value',
+    '--project': 'value', '--exclude': 'value', '--device': 'value', '--account': 'value',
   },
   spend: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
     '--provider': 'value', '--format': 'value',
-    '--project': 'value', '--exclude': 'value',
+    '--project': 'value', '--exclude': 'value', '--device': 'value', '--account': 'value',
   },
   optimize: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
     '--provider': 'value', '--format': 'value', '--json': 'flag',
-    '--project': 'value', '--exclude': 'value',
+    '--project': 'value', '--exclude': 'value', '--device': 'value', '--account': 'value',
   },
   audit: {
     '-p': 'value', '--period': 'value', '--from': 'value', '--to': 'value',
     '--provider': 'value', '--route': 'value', '--billing': 'value', '--format': 'value',
-    '--project': 'value', '--exclude': 'value',
+    '--project': 'value', '--exclude': 'value', '--device': 'value', '--account': 'value',
   },
 }
 
@@ -340,7 +375,7 @@ function isServeRequest(value: unknown): value is ServeRequest {
   return idOk && Array.isArray(r['args']) && (r['args'] as unknown[]).every(a => typeof a === 'string')
 }
 
-function allowed(args: string[]): boolean {
+export function allowed(args: string[]): boolean {
   const first = args[0]
   if (!first) return false
   const options = SERVE_OPTIONS[first]
@@ -423,18 +458,6 @@ export function coldFirstPaintRangeStart(
   }
 }
 
-/// The request id of a protocol line, without committing to handling it. The
-/// client's watchdog is a NO-OUTPUT timer, so a request waiting behind the
-/// background fill has to be heartbeated by id before its turn comes.
-function peekRequestId(line: string): string | number | null {
-  try {
-    const id = (JSON.parse(line) as { id?: unknown } | null)?.id
-    return typeof id === 'string' || typeof id === 'number' ? id : null
-  } catch {
-    return null
-  }
-}
-
 class ExitSignal extends Error {
   constructor(public readonly code: number) { super(`exit ${code}`) }
 }
@@ -500,17 +523,34 @@ async function runCaptured(
 /// memo hot, while any real change invalidates immediately. A missing config
 /// is a stable state; every other read failure fails closed (no memo reuse).
 async function getConfigFingerprint(): Promise<string | null> {
-  const names = await codexSessionIndexFingerprint()
-  if (names === null) return null
-  const path = getConfigFilePath()
   try {
-    const content = await readFile(path)
-    const digest = createHash('sha256').update(content).digest('hex')
-    return `${path}\u0000sha256:${digest}\u0000codex-names:${names}`
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return `${path}\u0000missing\u0000codex-names:${names}`
-    return null
-  }
+    const [names, config, ...inputs] = await Promise.all([
+      codexSessionIndexFingerprint(),
+      readFile(getConfigFilePath()).catch(missingFile),
+      ...[pricingCachePath(), dailyCachePath(), accountLogPath(), identityLogPath(), hubAuthPath(), join(getSharingDir(), 'device-cert.pem')].map(async path => {
+        const s = await stat(path).catch(missingFile)
+        return s && [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs]
+      }),
+    ])
+    if (names === null) return null
+    return JSON.stringify([getConfigFilePath(), currentTzKey(), names, config && createHash('sha256').update(config).digest('hex'), ...inputs])
+  } catch { return null }
+}
+
+function missingFile(error: NodeJS.ErrnoException): null {
+  if (error.code === 'ENOENT') return null
+  throw error
+}
+
+function usageOnly(args: string[]): boolean {
+  return (args[0] === 'status' && args.includes('--no-optimize') && readServeOption(args, '--format') === 'menubar-json')
+    || ['sessions', 'models', 'spend'].includes(args[0]!)
+}
+
+async function mirrorRevision(store: MirrorStore, args: string[]) {
+  if (usageOnly(args)) return store.usageRevision()
+  const fingerprint = await store.sourceFingerprint()
+  return fingerprint === null ? null : { fingerprint, syncTimes: undefined }
 }
 
 /// Watch every provider's probe roots (the same paths codeburn doctor reports
@@ -604,7 +644,7 @@ export function classifyRootReuse(
   return 'clean'
 }
 
-async function startRootWatchers(): Promise<RootWatcherState | null> {
+async function startRootWatchers(onChange: () => void = () => {}): Promise<RootWatcherState | null> {
   let lastEventAt = 0
   let healthy = true
   let closed = false
@@ -624,6 +664,7 @@ async function startRootWatchers(): Promise<RootWatcherState | null> {
     // database or its WAL, both of which stay watched.
     if (name?.endsWith('-shm')) return
     lastEventAt = Date.now()
+    onChange()
     if (!name) { unscopedAt = lastEventAt; return }
     const path = join(root, name)
     if (!changed.has(path) && changed.size >= MAX_TRACKED_PATHS) { unscopedAt = lastEventAt; return }
@@ -736,7 +777,8 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
     state: RootWatcherState | null
     resetValidator: (() => void) | null
   } = { state: null, resetValidator: null }
-  const watcherSetup = startRootWatchers().then(async (w) => {
+  let notifySourceChange = (): void => {}
+  const watcherSetup = startRootWatchers(() => notifySourceChange()).then(async (w) => {
     watcherLifecycle.state = w
     if (!w) return
     const { setParseReuseValidator, setSweepWatchSource } = await import('./parser.js')
@@ -768,10 +810,12 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
   // change rendering without touching a provider root.
   const OUTPUT_MEMO_CAP_MS = 5 * 60 * 1000
   const outputMemo = new Map<string, OutputMemoEntry>()
+  let historyMemo: { config: string; mirrors: string; since: number; slot: DesktopHistory } | undefined
   // Advances once per answer this process derives; a memo hit re-serves the
   // stamp its output was derived under.
   let generationCounter = 0
   let observedConfigFingerprint: string | null | undefined
+  const mirrorStore = new MirrorStore()
   if (process.stdin.isTTY) {
     process.stderr.write('codeburn serve speaks JSON over stdio and exists for the desktop app to hold warm.\nNothing interactive happens here; press Ctrl+C to exit.\n')
   }
@@ -780,7 +824,36 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
   // dynamic lookup here would swallow progress frames into the final payload.
   const protocolWrite = process.stdout.write.bind(process.stdout)
   const write = (value: unknown): void => { protocolWrite(JSON.stringify(value) + '\n') }
-  write({ ready: true, pid: process.pid })
+  write({ ready: true, pid: process.pid, cancellable: true })
+  let sourceChangeTimer: ReturnType<typeof setTimeout> | undefined
+  notifySourceChange = () => {
+    if (process.env['CODEBURN_SERVE_PROGRESSIVE'] !== '1' || sourceChangeTimer) return
+    sourceChangeTimer = setTimeout(() => {
+      sourceChangeTimer = undefined
+      write({ event: 'sources-changed' })
+    }, 250)
+    sourceChangeTimer.unref?.()
+  }
+
+  // A different desktop process can publish a price for an old request
+  // without changing any transcript. Watch the directory so atomic renames
+  // keep working. The per-request stat above also covers missed events.
+  let pricingWatcher: FSWatcher | undefined
+  const watchPrices = () => {
+    if (pricingWatcher || process.env['CODEBURN_SERVE_PROGRESSIVE'] !== '1') return
+    const file = pricingCachePath()
+    try {
+      const watcher = watch(dirname(file), (_event, name) => {
+        if (name === basename(file)) notifySourceChange?.()
+      })
+      watcher.on('error', () => {
+        watcher.close()
+        if (pricingWatcher === watcher) pricingWatcher = undefined
+      })
+      pricingWatcher = watcher
+    } catch { /* a first query may still need to create the cache directory */ }
+  }
+  watchPrices()
 
   // What this resident child costs, riding along on the answers it already
   // sends. The desktop app cannot measure it: serve is a plain CLI child, so it
@@ -811,6 +884,7 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
     const { pressure, reading: { rss } } = await serveMemoryPressureAfterCollect(readMemory, lastClearRss, heapFraction)
     if (pressure === 'heap') outputMemo.clear()
     if (pressure) {
+      historyMemo = undefined
       await releaseResidentMemos()
       lastClearRss = rss
     } else if (rss <= SERVE_MAX_RSS_BYTES) {
@@ -830,6 +904,7 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
     const applied = queue.then(async () => {
       const result = await apply()
       outputMemo.clear()
+      historyMemo = undefined
       clearSessionCache()
       return result
     })
@@ -839,9 +914,9 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
 
   // Progressive cold start (#1110). Ids of requests received but not yet
   // answered, so work that holds the queue can heartbeat them.
-  const awaiting = new Set<string | number>()
+  const awaiting = new Map<string | number, AbortController>()
   const beat = (progress: string): void => {
-    for (const id of awaiting) write({ id, progress })
+    for (const id of awaiting.keys()) write({ id, progress })
   }
   // Cold detection runs at most once per paintable request until it answers
   // "warm"; from then on this child is warm for good and every request takes
@@ -884,12 +959,15 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
           startProgressKeepalive()
           const startedAt = Date.now()
           try {
-            const { output, code } = await runCaptured(buildProgram, args, beat)
-            const fingerprint = await getConfigFingerprint()
+            const key = outputMemoKey(args)
+            const [fingerprint, revision] = await Promise.all([getConfigFingerprint(), mirrorRevision(mirrorStore, args)])
+            const { withSessionCompletenessAudit } = await import('./parser.js')
+            const { result: { output, code }, complete } = await withSessionCompletenessAudit(() => runCaptured(buildProgram, args, beat))
             // Memoized so the poll that follows the fill answers instantly with
             // the converged payload instead of re-deriving it.
-            if (code === 0 && fingerprint !== null) {
-              outputMemo.set(outputMemoKey(args), createOutputMemoEntry(startedAt, Date.now(), output, fingerprint, { n: ++generationCounter, at: new Date().toISOString() }))
+            if (code === 0 && complete && fingerprint !== null && revision && isOutputMemoEligible(args, output)) {
+              const entry = createOutputMemoEntry(startedAt, Date.now(), output, fingerprint, { n: ++generationCounter, at: new Date().toISOString() })
+              outputMemo.set(key, { ...entry, mirrorFingerprint: revision.fingerprint, syncTimes: JSON.stringify(revision.syncTimes) })
             }
           } catch {
             // Best effort. A failed fill leaves the cache incomplete, which is
@@ -910,6 +988,7 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
         // shard set, holding them was 2198MB resident at idle against 364MB of
         // live heap — and the pages only go back with the collection the
         // release ends in.
+        historyMemo = undefined
         await releaseResidentMemos()
         scheduleSettlingCollection()
       })
@@ -923,43 +1002,69 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
   rl.on('line', (line) => {
     const trimmed = line.trim()
     if (!trimmed) return
-    const waitingId = peekRequestId(trimmed)
-    if (waitingId !== null) awaiting.add(waitingId)
+    let request: unknown
+    try { request = JSON.parse(trimmed) } catch {
+      write({ id: null, ok: false, error: 'malformed request line' })
+      return
+    }
+    // Handle control frames outside the serialized query queue so a slow
+    // period read can release the foreground slot before its replacement.
+    if (request && typeof request === 'object' && 'cancel' in request &&
+      (typeof request.cancel === 'string' || typeof request.cancel === 'number')) {
+      awaiting.get(request.cancel)?.abort()
+      return
+    }
+    if (!isServeRequest(request)) {
+      write({ id: (request as { id?: unknown })?.id ?? null, ok: false, error: 'malformed request' })
+      return
+    }
+    const controller = new AbortController()
+    const { signal } = controller
+    awaiting.set(request.id, controller)
     queue = queue.then(async () => {
-      let request: unknown
-      try {
-        request = JSON.parse(trimmed)
-      } catch {
-        write({ id: null, ok: false, error: 'malformed request line' })
-        return
-      }
-      if (!isServeRequest(request)) {
-        write({ id: (request as { id?: unknown })?.id ?? null, ok: false, error: 'malformed request' })
-        return
-      }
       if (!allowed(request.args)) {
         // Routing signal, not a failure: the client falls back to a spawn.
         write({ id: request.id, ok: false, refused: true, error: 'command not served' })
         return
       }
-      const configFingerprint = await getConfigFingerprint()
+      watchPrices()
+      const [configFingerprint, revision] = await Promise.all([
+        getConfigFingerprint(), mirrorRevision(mirrorStore, request.args),
+      ])
+      if (signal.aborted) {
+        write({ id: request.id, ok: false, error: 'cancelled' })
+        return
+      }
       if (observedConfigFingerprint !== undefined && configFingerprint !== observedConfigFingerprint) {
         outputMemo.clear()
       }
       observedConfigFingerprint = configFingerprint
+      const syncTimes = JSON.stringify(revision?.syncTimes)
       // A permission or transient read failure must shorten reuse, never make
       // an old result look current.
-      if (configFingerprint === null) outputMemo.clear()
+      if (configFingerprint === null || revision === null) {
+        outputMemo.clear()
+        historyMemo = undefined
+      }
 
       const memoKey = outputMemoKey(request.args)
       const memoHit = outputMemo.get(memoKey)
       if (
         configFingerprint !== null
-        && memoHit?.configFingerprint === configFingerprint
-        && Date.now() - memoHit.createdAt < OUTPUT_MEMO_CAP_MS
+        && revision !== null && memoHit?.mirrorFingerprint === revision.fingerprint
+        && memoHit.configFingerprint === configFingerprint
+        && Date.now() - memoHit.validatedFrom < OUTPUT_MEMO_CAP_MS
         && rootReuseValidation?.(memoHit.validatedFrom) === 'clean'
       ) {
-        write({ id: request.id, ok: true, output: memoHit.output, generation: memoHit.generation, usage: serveUsage() })
+        if (request.args[0] === 'status' && revision.syncTimes && syncTimes !== memoHit.syncTimes) {
+          const payload = JSON.parse(memoHit.output)
+          for (const device of payload.availableDevices ?? []) {
+            device.lastSyncAt = revision.syncTimes[device.id] || undefined
+          }
+          memoHit.output = JSON.stringify(payload)
+          memoHit.syncTimes = syncTimes
+        }
+        write({ id: request.id, ok: true, output: memoHit.output, generation: memoHit.generation, ...(memoHit.reportComplete !== undefined ? { reportComplete: memoHit.reportComplete } : {}), usage: serveUsage() })
         return
       }
       // Progressive cold start (#1110): on a cold cache the menubar payload is
@@ -987,15 +1092,40 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
       // Checked before the work as well as after it: what the last request
       // left behind plus what this one allocates is what has to fit.
       await shedIfPressured(scansTranscripts(request.args) ? SERVE_SCAN_START_FRACTION : undefined)
-      const { startProgressKeepalive, stopProgressKeepalive, withColdFirstPaintFloor } = await import('./parser.js')
+      const { startProgressKeepalive, stopProgressKeepalive, withColdFirstPaintFloor, withInteractiveRefreshWait, withSessionCompletenessAudit } = await import('./parser.js')
       startProgressKeepalive()
       try {
+        const auditedSessions = process.env['CODEBURN_DESKTOP_REPORTS'] === '1' && request.args[0] === 'sessions' && readServeOption(request.args, '--format') === 'json'
+        const auditedStatus = process.env['CODEBURN_DESKTOP_REPORTS'] === '1' && request.args[0] === 'status' && readServeOption(request.args, '--format') === 'menubar-json'
+        const auditedDetail = process.env['CODEBURN_DESKTOP_REPORTS'] === '1' && ['models', 'spend'].includes(request.args[0]!)
+        const shareHistory = auditedStatus && request.args.includes('--no-optimize') && request.args.includes('--no-timeline')
+        // Give the first overview a chance to be covered from its start. An
+        // unavailable or slow probe must never gate the foreground query.
+        if (shareHistory && !rootReuseValidation) {
+          await Promise.race([watcherSetup, new Promise(resolve => setTimeout(resolve, 30))])
+        }
         const parseStartedAt = Date.now()
-        const run = () => runCaptured(
-          buildProgram,
-          request.args,
-          progress => write({ id: request.id, progress }),
-        )
+        const prior = shareHistory && historyMemo && historyMemo.config === configFingerprint &&
+          historyMemo.mirrors === revision?.fingerprint && parseStartedAt - historyMemo.since < OUTPUT_MEMO_CAP_MS &&
+          rootReuseValidation?.(historyMemo.since) === 'clean' ? historyMemo : undefined
+        const slot: DesktopHistory = { ...prior?.slot }
+        // Contributions use a legacy IPC array with no completeness metadata.
+        // Preserve its full lock wait until that consumer can surface partiality.
+        const boundedWait = auditedStatus || (auditedSessions && shouldBoundDesktopSessionWait(request.args))
+        let reportComplete: boolean | undefined
+        let statusComplete: boolean | undefined
+        const capture = () => runCaptured(buildProgram, request.args, progress => write({ id: request.id, progress }))
+        const execute = () => shareHistory ? desktopHistory.run(slot, capture) : capture()
+        const run = async () => {
+          const work = async () => {
+            if (!auditedSessions && !auditedStatus && !auditedDetail) return execute()
+            const audited = await withSessionCompletenessAudit(execute, signal)
+            if (auditedSessions || auditedDetail) reportComplete = audited.complete
+            if (auditedStatus) statusComplete = audited.complete
+            return audited.result
+          }
+          return boundedWait ? withInteractiveRefreshWait(350, work) : work()
+        }
         let deferredFiles = 0
         let result: Awaited<ReturnType<typeof run>>
         if (floor) {
@@ -1005,42 +1135,76 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
         } else {
           result = await run()
         }
-        const { output, code } = result
+        signal.throwIfAborted()
+        let { output } = result
+        const { code } = result
+        if (code === 0 && auditedStatus && statusComplete === false) {
+          try {
+            const payload = JSON.parse(output) as Record<string, unknown>
+            const hydration = payload.hydration as { complete?: unknown } | undefined
+            if (hydration?.complete !== false) {
+              payload.stale = true
+              payload.hydration = { complete: false, indexedFiles: 0, totalFiles: 0 }
+            }
+            delete payload.desktopModels
+            delete payload.desktopSessions
+            delete payload.desktopSessionsAsOf
+            delete payload.desktopTodaySessions
+            delete payload.desktopTodaySessionsAsOf
+            delete payload.desktopSpendFlow
+            output = JSON.stringify(payload)
+          } catch { /* invalid output cannot enter the memo */ }
+        }
         const generation: ServeGeneration = { n: ++generationCounter, at: new Date().toISOString() }
         if (code === 0) {
-          // A partial answer is never memoized. The roots stay quiet while the
-          // fill converges, so a memo hit would pin the client to the first
-          // paint for the whole memo cap.
-          //
-          // Same invariant, stated generally: nothing DELIBERATELY DEFERRED
-          // may enter this memo. A deferred answer is stale by construction
-          // and the event that would retire it has already landed, so the
-          // reuse check below it stays 'clean' and replays the stale payload
-          // until the cap. The one deferral a served command had was the
-          // status snapshot's settle window; main.ts now bypasses the whole
-          // snapshot path in this process (SERVE_HYDRATION_ENV), so the only
-          // remaining deferral is the cold first paint, counted right here.
-          // Any future debounce must either be bypassed in serve too or
-          // surface a count like `deferredFiles` for this gate.
-          if (configFingerprint !== null && deferredFiles === 0) {
-            outputMemo.set(memoKey, createOutputMemoEntry(parseStartedAt, Date.now(), output, configFingerprint, generation))
+          // Both explicit first-paint deferrals and stale/incomplete status
+          // snapshots must be retried; neither necessarily triggers a later
+          // watcher event to invalidate a memo.
+          if (configFingerprint !== null && revision !== null && deferredFiles === 0 && reportComplete !== false && isOutputMemoEligible(request.args, output)) {
+            // A shared history must not extend its own validation window
+            // through a sequence of fresh queries for different periods.
+            const since = prior && slot.value === prior.slot.value ? prior.since : parseStartedAt
+            const { reports, ...history } = slot
+            if (shareHistory && slot.value) {
+              historyMemo = { config: configFingerprint, mirrors: revision.fingerprint, since, slot: history }
+            }
+            const entry = createOutputMemoEntry(since, Date.now(), output, configFingerprint, generation)
+            entry.mirrorFingerprint = revision.fingerprint
+            entry.syncTimes = syncTimes
+            if (reportComplete !== undefined) entry.reportComplete = reportComplete
+            outputMemo.set(memoKey, entry)
+            const period = readServeOption(request.args, '--period')
+            if (reports && period && request.args.filter(a => a === '--period' || a.startsWith('--period=')).length === 1 &&
+              localDateKey(new Date(parseStartedAt)) === localDateKey()) {
+              // Only these exact desktop commands share the derivation. Any
+              // extra filter, contribution request or breakdown is a miss.
+              for (const command of ['sessions', 'models', 'spend'] as const) {
+                const body = reports[command]
+                if (!body) continue
+                const args = [command, '--format', command === 'spend' ? 'flow-json' : 'json', '--period', period,
+                  ...(command === 'models' ? ['--min-cost', '0'] : []), '--device', 'all']
+                outputMemo.set(outputMemoKey(args), {
+                  ...entry, output: body + '\n', ...(command === 'sessions' ? { reportComplete: true } : {}),
+                })
+              }
+            }
           }
-          if (outputMemo.size > 32) {
+          while (outputMemo.size > 32) {
             const oldest = [...outputMemo.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0]
             if (oldest) outputMemo.delete(oldest[0])
           }
-          write({ id: request.id, ok: true, output, generation, usage: serveUsage() })
+          write({ id: request.id, ok: true, output, generation, ...(reportComplete !== undefined ? { reportComplete } : {}), usage: serveUsage() })
           if (deferredFiles > 0) scheduleBackgroundFill(request.args)
         }
         else write({ id: request.id, ok: false, error: `exit ${code}`, output })
       } catch (err) {
-        write({ id: request.id, ok: false, error: err instanceof Error ? err.message : String(err) })
+        write({ id: request.id, ok: false, error: signal.aborted ? 'cancelled' : err instanceof Error ? err.message : String(err) })
       } finally {
         stopProgressKeepalive()
       }
       await shedIfPressured()
     }).finally(() => {
-      if (waitingId !== null) awaiting.delete(waitingId)
+      if (awaiting.get(request.id) === controller) awaiting.delete(request.id)
     })
   })
 
@@ -1091,6 +1255,8 @@ export async function runStdioServe(buildProgram: () => Command): Promise<void> 
     ])
     clearTimeout(watcherTimer)
     rootReuseValidation = null
+    pricingWatcher?.close()
+    clearTimeout(sourceChangeTimer)
     try {
       watcherLifecycle.resetValidator?.()
     } finally {

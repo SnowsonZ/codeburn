@@ -1,6 +1,11 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
 
 import { decodeCodexUsage, fetchCodexQuota } from './codex'
+import { getMergedQuota } from './index'
+
+const accountHash = (seed: string) => `codex-${createHash('sha256').update(`codex:${seed}`).digest('hex').slice(0, 12)}`
+const jwt = (payload: object) => `header.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.signature`
 
 const now = Date.parse('2026-07-12T00:00:00Z')
 const auth = {
@@ -11,6 +16,35 @@ const auth = {
 afterEach(() => vi.restoreAllMocks())
 
 describe('Codex quota', () => {
+  it('uses the successful credential identity to reconcile device quotas while keeping other accounts distinct', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ plan_type: 'pro_lite', rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18_000 } } }), { status: 200 })) as unknown as typeof globalThis.fetch
+    const { quota } = await fetchCodexQuota({ fetch, readFile: vi.fn(async () => JSON.stringify(auth)), now: () => now })
+    expect(quota.accountId).toBe(accountHash('acct_1'))
+    const rows = await getMergedQuota({ localFetcher: async () => [{ ...quota, updatedAt: '2026-07-15T10:00:00Z' }], remoteSnapshots: [
+      { ...quota, accountId: accountHash('acct_1'), deviceId: 'home', updatedAt: '2026-07-15T11:00:00Z', primary: { label: '5-hour', percent: 0.55, resetsAt: null } },
+      { ...quota, accountId: accountHash('another'), deviceId: 'home', updatedAt: '2026-07-15T11:00:00Z' },
+      { ...quota, accountId: undefined, deviceId: 'other', updatedAt: '2026-07-15T11:00:00Z' },
+    ] })
+    expect(rows).toHaveLength(3)
+    expect(rows.find(row => row.accountId === accountHash('acct_1'))?.deviceIds).toEqual(['home', 'local'])
+    expect(rows.find(row => row.accountId === accountHash('acct_1'))?.primary?.percent).toBe(0.55)
+  })
+
+  it('uses the same JWT identity precedence as the account resolver and leaves unidentifiable credentials unknown', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ plan_type: 'pro', rate_limit: {} }), { status: 200 })) as unknown as typeof globalThis.fetch
+    const tokenAuth = { ...auth, tokens: { access_token: jwt({ sub: 'access-sub' }), id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_account_id: 'jwt-account' }, sub: 'id-sub' }) } }
+    const result = await fetchCodexQuota({ fetch, readFile: vi.fn(async () => JSON.stringify(tokenAuth)), now: () => now })
+    expect(result.quota.accountId).toBe(accountHash('jwt-account'))
+    const unknown = await fetchCodexQuota({ fetch, readFile: vi.fn(async () => JSON.stringify({ ...auth, tokens: { access_token: 'opaque' } })), now: () => now })
+    expect(unknown.quota.accountId).toBeUndefined()
+  })
+
+  it('identifies the App Support source when the CLI credential file is absent', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ plan_type: 'pro', rate_limit: {} }), { status: 200 })) as unknown as typeof globalThis.fetch
+    const readFile = vi.fn(async (file: string) => file === '/app/auth.json' ? JSON.stringify({ ...auth, tokens: { ...auth.tokens, account_id: 'app-account' } }) : null)
+    const result = await fetchCodexQuota({ fetch, readFile, authPath: '/cli/auth.json', openaiAuthPath: '/app/auth.json', now: () => now })
+    expect(result.quota.accountId).toBe(accountHash('app-account'))
+  })
   it('decodes primary/secondary/additional windows, plan and numeric-string credits', () => {
     const quota = decodeCodexUsage({
       plan_type: 'pLuS',
@@ -239,6 +273,7 @@ describe('Codex menubar keychain source', () => {
     const result = await fetchCodexQuota({ fetch: fetchMock as unknown as typeof fetch, readFile: vi.fn(async () => null), writeFileSync, keychain, allowKeychain: true })
     expect(result.quota.connection).toBe('connected')
     expect(result.quota.planLabel).toBe('Pro')
+    expect(result.quota.accountId).toBe(accountHash('acct_mb'))
     const init = (fetchMock.mock.calls[0]! as unknown as [string, RequestInit])[1]
     expect(init.headers).toMatchObject({ Authorization: 'Bearer eyJmenubar.token.sig', 'ChatGPT-Account-Id': 'acct_mb' })
     expect(writeFileSync).not.toHaveBeenCalled()
@@ -246,7 +281,7 @@ describe('Codex menubar keychain source', () => {
   })
 
   it('re-reads the keychain once on a 401 and adopts a rotated token, never a refresh POST', async () => {
-    const rotated = JSON.stringify({ accessToken: 'eyJrotated.token.sig', refreshToken: 'mb-refresh2', idToken: 'mb-id', accountId: 'acct_mb' })
+    const rotated = JSON.stringify({ accessToken: 'eyJrotated.token.sig', refreshToken: 'mb-refresh2', idToken: 'mb-id', accountId: 'acct_rotated' })
     let reads = 0
     const keychain = vi.fn(async () => ({ status: 'found' as const, value: reads++ === 0 ? menubarRecord : rotated }))
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => (init?.headers as Record<string, string>).Authorization === 'Bearer eyJrotated.token.sig'
@@ -255,6 +290,7 @@ describe('Codex menubar keychain source', () => {
     const writeFileSync = vi.fn(() => undefined)
     const result = await fetchCodexQuota({ fetch: fetchMock as unknown as typeof fetch, readFile: vi.fn(async () => null), writeFileSync, keychain, allowKeychain: true })
     expect(result.quota.connection).toBe('connected')
+    expect(result.quota.accountId).toBe(accountHash('acct_rotated'))
     expect(fetchMock.mock.calls.every(call => String(call[0]).includes('/wham/usage'))).toBe(true)
     expect(keychain).toHaveBeenCalledTimes(2)
     expect(writeFileSync).not.toHaveBeenCalled()

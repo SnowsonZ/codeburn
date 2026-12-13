@@ -2,8 +2,42 @@
 // icon-color: green; icon-glyph: tachometer-alt;
 const settings = null // Replaced when exporting the configured script.
 
-const requestedFinish = String(args.widgetParameter ?? '').trim().toLowerCase()
-const fixedFinish = ['light', 'dark', 'walnut'].includes(requestedFinish) ? requestedFinish : null
+const requestedFinish = String(args.widgetParameter ?? '').trim()
+function parseWidgetParams(raw) {
+  const text = String(raw ?? '').trim()
+  const out = { finish: null, device: null, account: null }
+  if (!text) return out
+  const lower = text.toLowerCase()
+  if (['light', 'dark', 'walnut'].includes(lower)) {
+    out.finish = lower
+    return out
+  }
+  for (const part of text.split(';')) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const eq = trimmed.indexOf('=')
+    if (eq < 0) {
+      const tok = trimmed.toLowerCase()
+      if (['light', 'dark', 'walnut'].includes(tok)) out.finish = tok
+      continue
+    }
+    const key = trimmed.slice(0, eq).trim().toLowerCase()
+    const val = trimmed.slice(eq + 1).trim()
+    if (!val) continue
+    if (key === 'finish' && ['light', 'dark', 'walnut'].includes(val.toLowerCase())) {
+      out.finish = val.toLowerCase()
+    } else if (key === 'device' && val.toLowerCase() !== 'all') {
+      out.device = val
+    } else if (key === 'account' && val.toLowerCase() !== 'all') {
+      out.account = val
+    }
+  }
+  return out
+}
+const widgetParams = parseWidgetParams(requestedFinish)
+const fixedFinish = widgetParams.finish
+const requestedDevice = widgetParams.device
+const requestedAccount = widgetParams.account
 const automatic = !fixedFinish && config.runsInWidget
 const systemDarkFinish = 'walnut'
 // Device.isUsingDarkAppearance() is available in the Scriptable app, not on the Home Screen.
@@ -302,6 +336,24 @@ function rule(parent, width) {
   slot(parent, width, 1).backgroundColor = palette.rule
 }
 
+function expandedQuotaAgents(quota) {
+  if (!Array.isArray(quota?.entries) || !quota.entries.length) return quota.agents
+  const nonAgy = quota.entries.filter(entry => entry.agent !== 'antigravity')
+  const counts = new Map()
+  for (const entry of nonAgy) counts.set(entry.agent, (counts.get(entry.agent) ?? 0) + 1)
+  const hasMulti = [...counts.values()].some(count => count > 1)
+  if (!hasMulti) return quota.agents
+  const rows = nonAgy.map(entry => ({
+    id: entry.agent,
+    stale: entry.stale === true,
+    accountLabel: entry.accountLabel,
+    windows: entry.windows,
+  }))
+  const agy = quota.agents.find(agent => agent.id === 'antigravity')
+  if (agy) rows.push(agy)
+  return rows
+}
+
 function quotaRows(agents, capacity) {
   const groups = agents.filter(agent => agent.id !== 'antigravity').map(accountRows)
   const antigravity = agents.find(agent => agent.id === 'antigravity')
@@ -324,7 +376,7 @@ function quotaTable(widget, quota, now, width, tableBudget, large) {
   const headerGap = large ? 4 : 3
   const rowBudget = tableBudget - headerHeight - headerGap
   const minPitch = large ? 16 : 10
-  const { rows, hidden } = quotaRows(quota.agents, Math.floor(rowBudget / minPitch))
+  const { rows, hidden } = quotaRows(expandedQuotaAgents(quota), Math.floor(rowBudget / minPitch))
   if (!rows.length) {
     text(widget, '额度暂不可用', Font.mediumSystemFont(10), palette.secondary)
     return
@@ -405,28 +457,65 @@ function agentRows(rows, expected = agentIds) {
     expected.every(id => rows.filter(row => row?.id === id).length === 1)
 }
 
-function isCompleteSnapshot(value) {
-  if (value?.version !== 1 || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return false
-  const { usage, quota } = value
-  const quotaIds = Array.isArray(quota?.agents) && quota.agents.length === agentIds.length ? agentIds : quotaAgentIds
-  return usage?.updatedAt === value.updatedAt && quota?.updatedAt === value.updatedAt &&
-    validDay(usage.day) && agentRows(usage.agents) &&
-    usage.agents.every(row => knownCount(row.tokens) && knownCount(row.input) && knownCount(row.cached) &&
-      row.cached <= row.input && row.input <= row.tokens) &&
-    Array.isArray(usage.days) && usage.days.length === 7 && usage.days.at(-1)?.day === usage.day &&
-    new Set(usage.days.map(row => row?.day)).size === 7 &&
-    usage.days.every(row => validDay(row?.day) && knownCount(row.tokens)) &&
-    agentRows(quota.agents, quotaIds) && quota.agents.every(row => row.stale !== true &&
-      Array.isArray(row.windows) && row.windows.length > 0 &&
-      row.windows.length <= (row.id === 'antigravity' ? 24 : 2) &&
-      new Set(row.windows.map(window => window?.label)).size === row.windows.length &&
-      row.windows.every(window => typeof window?.label === 'string' && window.label.length <= 120 &&
-        Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1 &&
-        (window.resetsAt === null || (typeof window.resetsAt === 'string' && Number.isFinite(Date.parse(window.resetsAt))))))
+function validWindows(windows, agentId) {
+  return Array.isArray(windows) && windows.length > 0 &&
+    windows.length <= (agentId === 'antigravity' ? 24 : 2) &&
+    new Set(windows.map(window => window?.label)).size === windows.length &&
+    windows.every(window => typeof window?.label === 'string' && window.label.length <= 120 &&
+      Number.isFinite(window.percent) && window.percent >= 0 && window.percent <= 1 &&
+      (window.resetsAt === null || (typeof window.resetsAt === 'string' && Number.isFinite(Date.parse(window.resetsAt)))))
 }
 
-function endpoint(route) {
-  return settings.endpoint.replace(/\/codeburn-quota$/, route)
+function isCompleteSnapshot(value) {
+  if ((value?.version !== 1 && value?.version !== 2) || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return false
+  const { usage, quota } = value
+  if (usage?.updatedAt !== value.updatedAt || quota?.updatedAt !== value.updatedAt) return false
+  if (!validDay(usage.day) || !agentRows(usage.agents)) return false
+  if (!usage.agents.every(row => knownCount(row.tokens) && knownCount(row.input) && knownCount(row.cached) &&
+      row.cached <= row.input && row.input <= row.tokens)) return false
+  if (!Array.isArray(usage.days) || usage.days.length !== 7 || usage.days.at(-1)?.day !== usage.day ||
+      new Set(usage.days.map(row => row?.day)).size !== 7 ||
+      !usage.days.every(row => validDay(row?.day) && knownCount(row.tokens))) return false
+  if (value.version === 2) {
+    if (Array.isArray(usage.records) && !usage.records.every(rec =>
+        rec && validDay(rec.day) && typeof rec.deviceId === 'string' && typeof rec.accountId === 'string' &&
+        agentIds.includes(rec.agent) && knownCount(rec.tokens) && knownCount(rec.input) && knownCount(rec.cached) &&
+        rec.cached <= rec.input && rec.input <= rec.tokens)) return false
+    if (Array.isArray(quota?.entries) && quota.entries.length > 0) {
+      return quota.entries.every(entry => entry && agentIds.includes(entry.agent) && validWindows(entry.windows, entry.agent))
+    }
+    if (Array.isArray(quota?.entries)) return Array.isArray(quota.agents)
+  }
+  const quotaIds = Array.isArray(quota?.agents) && quota.agents.length === agentIds.length ? agentIds : quotaAgentIds
+  return agentRows(quota.agents, quotaIds) && quota.agents.every(row => row.stale !== true && validWindows(row.windows, row.id))
+}
+
+function endpoint(route, query = '') {
+  return settings.endpoint.replace(/\/codeburn-quota$/, route) + query
+}
+
+function snapshotQueryString() {
+  const parts = []
+  const dev = typeof requestedDevice === 'string' && requestedDevice ? requestedDevice : null
+  const acct = typeof requestedAccount === 'string' && requestedAccount ? requestedAccount : null
+  if (dev) parts.push('device=' + encodeURIComponent(dev))
+  if (acct) parts.push('account=' + encodeURIComponent(acct))
+  return parts.length ? '?' + parts.join('&') : ''
+}
+
+function resolveFilterBadge(snapshot) {
+  const parts = []
+  const dev = typeof requestedDevice === 'string' && requestedDevice ? requestedDevice : null
+  const acct = typeof requestedAccount === 'string' && requestedAccount ? requestedAccount : null
+  if (dev) {
+    const matched = Array.isArray(snapshot?.devices) ? snapshot.devices.find(d => d.id === dev || d.name?.toLowerCase() === dev.toLowerCase()) : null
+    parts.push(matched?.name ?? dev)
+  }
+  if (acct) {
+    const matched = Array.isArray(snapshot?.accounts) ? snapshot.accounts.find(a => a.id === acct || a.label?.toLowerCase() === acct.toLowerCase()) : null
+    parts.push(matched?.label ?? acct)
+  }
+  return parts.length ? parts.join(' · ') : null
 }
 
 function privateRequest(url) {
@@ -486,26 +575,26 @@ function snapshotCache(disk, url) {
 }
 
 async function loadData(card) {
-  if (!settings) return { data: null, status: '请先导入已配置的脚本' }
-  const url = endpoint('/codeburn-snapshot')
+  if (!settings) return { data: null, status: '请先导入已配置的脚本', filterBadge: null }
+  const url = endpoint('/codeburn-snapshot', snapshotQueryString())
   const cache = snapshotCache(FileManager.local(), url)
   const part = card === 'quota' ? 'quota' : 'usage'
   try {
     const request = privateRequest(url)
     const value = await request.loadJSON()
-    if (request.response.statusCode === 401) return { data: null, status: '请重新导入配对脚本' }
+    if (request.response.statusCode === 401) return { data: null, status: '请重新导入配对脚本', filterBadge: null }
     if (request.response.statusCode === 503) {
       const previous = cache.read()
-      return previous ? { data: previous[part], updatedAt: previous.updatedAt, status: '显示缓存' }
-        : { data: null, status: '等待首次完整同步' }
+      return previous ? { data: previous[part], updatedAt: previous.updatedAt, status: '显示缓存', filterBadge: resolveFilterBadge(previous) }
+        : { data: null, status: '等待首次完整同步', filterBadge: resolveFilterBadge(null) }
     }
     if (request.response.statusCode !== 200 || !isCompleteSnapshot(value)) throw new Error('Widget data unavailable')
     const latest = cache.accept(value)
-    return { data: latest.value[part], updatedAt: latest.value.updatedAt, status: latest.cached ? '显示缓存' : null }
+    return { data: latest.value[part], updatedAt: latest.value.updatedAt, status: latest.cached ? '显示缓存' : null, filterBadge: resolveFilterBadge(latest.value) }
   } catch {
     const previous = cache.read()
-    if (previous) return { data: previous[part], updatedAt: previous.updatedAt, status: '显示缓存' }
-    return { data: null, status: '等待同步，请检查 Mac 或 Tailscale' }
+    if (previous) return { data: previous[part], updatedAt: previous.updatedAt, status: '显示缓存', filterBadge: resolveFilterBadge(previous) }
+    return { data: null, status: '等待同步，请检查 Mac 或 Tailscale', filterBadge: resolveFilterBadge(null) }
   }
 }
 
@@ -777,7 +866,7 @@ function widgetStatus(card, data) {
   return { label: `Max ${value}`, unit }
 }
 
-function widgetMasthead(parent, card, title, status, family) {
+function widgetMasthead(parent, card, title, status, family, filterBadge = null) {
   const large = family === 'large'
   const titleHeight = large ? 18 : 13
   const captionHeight = large ? 12 : 9
@@ -787,7 +876,8 @@ function widgetMasthead(parent, card, title, status, family) {
   identity.layoutVertically()
   identity.spacing = 0
   text(slot(identity, 0, titleHeight), title, Font.boldSystemFont(large ? 15 : 11.5), palette.accent)
-  const name = { today: 'TURNTABLE', trend: 'LP CRATE', quota: 'DUAL CASSETTE DECK' }[card]
+  const baseName = { today: 'TURNTABLE', trend: 'LP CRATE', quota: 'DUAL CASSETTE DECK' }[card]
+  const name = filterBadge ? `${baseName} · ${filterBadge}` : baseName
   const caption = slot(identity, 0, captionHeight)
   text(caption, name, Font.mediumMonospacedSystemFont(large ? 9 : 7.5), palette.secondary).minimumScaleFactor = 0.7
   header.addSpacer()
@@ -835,7 +925,7 @@ function widgetSurface(widget, width, height, art, usage) {
   return content
 }
 
-function vinylWidget(card, data, updatedAt, status, now, family, art) {
+function vinylWidget(card, data, updatedAt, status, now, family, art, filterBadge = null) {
   const widget = new ListWidget()
   widget.spacing = 0
   widget.refreshAfterDate = new Date(now + refreshInterval)
@@ -847,7 +937,7 @@ function vinylWidget(card, data, updatedAt, status, now, family, art) {
   const pastUsage = card !== 'quota' && data && data.day !== calendarKey(now)
   const title = pastUsage ? (card === 'today' ? '用量 ' : '趋势截至 ') + data.day.slice(5)
     : {today:'今日用量', trend:'7 天趋势', quota:'套餐额度'}[card]
-  const mastheadHeight = widgetMasthead(content, card, title, widgetStatus(card, data), family)
+  const mastheadHeight = widgetMasthead(content, card, title, widgetStatus(card, data), family, filterBadge)
 
   content.addSpacer(4)
   if (!data) {
@@ -877,10 +967,10 @@ function vinylWidget(card, data, updatedAt, status, now, family, art) {
 
 const card = settings?.card ?? 'quota'
 const family = config.runsInWidget ? config.widgetFamily : card === 'quota' ? 'large' : 'small'
-const { data, updatedAt, status } = await loadData(card)
+const { data, updatedAt, status, filterBadge } = await loadData(card)
 const art = card === 'today' ? await readVinyl(data) : null
 const now = Date.now()
-const widget = vinylWidget(card, data, updatedAt, status, now, family, art)
+const widget = vinylWidget(card, data, updatedAt, status, now, family, art, filterBadge)
 if (config.runsInWidget) Script.setWidget(widget)
 else if (family === 'large') await widget.presentLarge()
 else await widget.presentSmall()

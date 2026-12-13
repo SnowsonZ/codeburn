@@ -3,18 +3,23 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, powerMonitor, s
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { createBridgeHandlers as createHandlers, NO_UPDATE_STATUS, type Deps, type Handler } from './bridge-handlers'
-import { killAll, reapOrphanServe, resolveCodeburnPath, serveUsage, shutdownAll, spawnCli, spawnCliAction, startServe } from './cli'
+import { createBridgeHandlers as createHandlers, hasConfiguredHubs, NO_UPDATE_STATUS, type Deps, type Handler } from './bridge-handlers'
+import { killAll, reapOrphanServe, resolveCodeburnPath, serveUsage, shutdownAll, spawnCli, spawnCliAction, startServe, setSourceChangedListener, setForegroundReadTracker } from './cli'
 import { MenubarCompanion, readDockEnabled, STARTUP_APPS_SETTINGS_URL } from './menubar'
 import { MacMenubar, type InstallPhase } from './mac-menubar'
-import { setBigModelApiKey } from './bigmodel-key'
+import { readBigModelApiKey, setBigModelApiKey } from './bigmodel-key'
 import { getQuota, quotaService } from './quota'
 import { Telemetry } from './telemetry'
 import { autoUpdateSupported, createAutoUpdateChecker, releaseFeedOverride, type AutoUpdateChecker } from './auto-update'
 import { createCompanionUpdater, type CompanionUpdater, type CompanionUpdateStatus } from './companion-update'
-import { reportWidgetDiagnostic, startWidgetSnapshots, type WidgetDiagnostic } from './widget-snapshot'
-import { createWidgetQuotaReader } from './quota/widget-refresh'
-import { fetchAntigravityCliQuota } from './quota/antigravity-cli'
+import { reportWidgetDiagnostic, type WidgetDiagnostic } from './widget-snapshot'
+import { widgetDiagnostic } from './widget-diagnostic'
+import { startBackgroundWork } from './background-work'
+import { createForegroundActivity } from './foreground-activity'
+import { mirrorDirectory, watchMirrorChanges } from './data-changes'
+import { startBackgroundOwnership } from './background-owner'
+import { focusOrCreateWindow, forwardBackgroundActivation } from './background-reopen'
+import { setBigModelKeyDirectory } from './bigmodel-key'
 import { createUpdateChecker, type UpdateChecker, type UpdateStatus } from './updates'
 
 // Initialized in bootstrap() once Electron paths exist; stays null under tests.
@@ -40,19 +45,29 @@ type BeforeQuitEvent = { preventDefault: () => void }
 type QuitFlushDeps = {
   getTelemetry: () => QuitTelemetry | null
   killAll: () => void | Promise<void>
+  /** Optional pre-shutdown hook (e.g., 3s Hub sync flush) executed BEFORE `killAll()` reaps CLI children. */
+  beforeKillAll?: () => void | Promise<void>
   timeoutMs?: number
 }
 type BeforeQuitDeps = QuitFlushDeps & { quit: () => void }
 
 const QUIT_FLUSH_TIMEOUT_MS = 1500
+const QUIT_FLUSH_WITH_SYNC_TIMEOUT_MS = 4500
+// shutdownAll has a 750 ms graceful period and a 250 ms forced-reap period.
+const QUIT_CLI_CLEANUP_RESERVE_MS = 1000
 
-/** Track app_close, flush telemetry and stop the CLI children, bounded by the timeout. Never rejects. */
+/** Track app_close, flush Hub sync + telemetry and stop the CLI children, bounded by the timeout. Never rejects. */
 export async function flushForQuit(deps: QuitFlushDeps): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
+  let hookTimer: ReturnType<typeof setTimeout> | undefined
+  let cleanup: Promise<unknown> | undefined
+  const startCleanup = (): Promise<unknown> => {
+    if (cleanup) return cleanup
+    try { cleanup = Promise.resolve(deps.killAll()).catch(() => undefined) }
+    catch { cleanup = Promise.resolve() }
+    return cleanup
+  }
   try {
-    let childCleanup: Promise<unknown> = Promise.resolve()
-    try { childCleanup = Promise.resolve(deps.killAll()).catch(() => undefined) } catch { /* child cleanup must not wedge quit */ }
-
     let telemetry: QuitTelemetry | null = null
     try { telemetry = deps.getTelemetry() } catch { /* telemetry lookup is best-effort */ }
 
@@ -62,15 +77,33 @@ export async function flushForQuit(deps: QuitFlushDeps): Promise<void> {
       try { flush = Promise.resolve(telemetry.flush()) } catch { /* use the resolved fallback */ }
     }
 
+    const effectiveTimeoutMs = deps.timeoutMs ?? (deps.beforeKillAll ? QUIT_FLUSH_WITH_SYNC_TIMEOUT_MS : QUIT_FLUSH_TIMEOUT_MS)
+    const lifecycleCleanup = (async () => {
+      if (deps.beforeKillAll) {
+        try {
+          const hook = Promise.resolve(deps.beforeKillAll()).catch(() => undefined)
+          const deadline = new Promise<void>(resolve => {
+            hookTimer = setTimeout(resolve, Math.max(0, effectiveTimeoutMs - QUIT_CLI_CLEANUP_RESERVE_MS))
+          })
+          await Promise.race([hook, deadline])
+        } catch { /* never wedge quit */ }
+        if (hookTimer !== undefined) { clearTimeout(hookTimer); hookTimer = undefined }
+      }
+      await startCleanup()
+    })()
+
     const timeout = new Promise<void>(resolve => {
-      timer = setTimeout(resolve, deps.timeoutMs ?? QUIT_FLUSH_TIMEOUT_MS)
+      timer = setTimeout(resolve, effectiveTimeoutMs)
     })
     await Promise.race([
-      Promise.all([flush.catch(() => false), childCleanup]),
+      Promise.all([flush.catch(() => false), lifecycleCleanup]),
       timeout,
     ])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
+    if (hookTimer !== undefined) clearTimeout(hookTimer)
+    // Even if the outer deadline wins, signal owned children before returning.
+    void startCleanup()
   }
 }
 
@@ -339,14 +372,13 @@ function bootstrap(): void {
   }
   app.on('second-instance', (_event, argv) => {
     if (argv.includes(UPDATE_FLAG)) void handOffUpdate(autoUpdate, broadcastUpdateStatus)
-    const [win] = BrowserWindow.getAllWindows()
-    if (!win) return
-    if (win.isMinimized()) win.restore()
-    win.focus()
+    void app.whenReady().then(() => focusOrCreateWindow(BrowserWindow.getAllWindows(), createWindow))
   })
 
+  let backgroundWork: { stop(): void | Promise<void>; flush(): Promise<void> } | null = null
   const quitPath = createQuitPath({
     getTelemetry: () => telemetryInstance,
+    beforeKillAll: () => backgroundWork?.flush(),
     killAll: shutdownAll,
     quit: () => app.quit(),
   })
@@ -358,20 +390,23 @@ function bootstrap(): void {
     // its progress through serve. Every later panel reuses that parsed cache.
     // A crash leaves no one to close the previous child's stdin, so reap it
     // first — orphans hold FSEvents handles and a stale cache refresh lock.
+    const foreground = createForegroundActivity(app.getPath('userData'))
+    setForegroundReadTracker(foreground.begin)
+    app.once('will-quit', () => { setForegroundReadTracker(undefined); foreground.stop() })
     const servePidFile = path.join(app.getPath('userData'), 'serve.pid')
     reapOrphanServe(servePidFile)
+    setSourceChangedListener(() => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send('codeburn:dataChanged', { source: 'local' })
+      }
+    })
+    app.once('will-quit', () => setSourceChangedListener(undefined))
     startServe(servePidFile)
     const widget = path.join(process.resourcesPath, '..', 'PlugIns', 'CodeBurnWidgets.appex')
-    const diagnostic: WidgetDiagnostic | undefined = process.env.CODEBURN_WIDGET_DIAGNOSTICS === '1'
-      ? reason => { console.error(JSON.stringify(reason)) }
-      : undefined
-    if (process.platform !== 'darwin' || !app.isPackaged) {
-      reportWidgetDiagnostic(diagnostic, { stage: 'startup', result: 'unsupported' })
-    } else if (!existsSync(widget)) {
+    const diagnostic: WidgetDiagnostic | undefined = process.env.CODEBURN_WIDGET_DIAGNOSTICS === '1' ? widgetDiagnostic : undefined
+    const widgetAvailable = process.platform === 'darwin' && app.isPackaged && existsSync(widget)
+    if (process.platform === 'darwin' && app.isPackaged && !existsSync(widget)) {
       reportWidgetDiagnostic(diagnostic, { stage: 'startup', result: 'extension_missing' })
-    } else {
-      app.once('will-quit', startWidgetSnapshots(app.getPath('home'), spawnCli,
-        createWidgetQuotaReader({ diagnostic, pollAntigravity: fetchAntigravityCliQuota }), { diagnostic }))
     }
     // Consent-gated anonymous telemetry (desktop only). Nothing transmits until
     // the onboarding consent screen is completed and the toggle is on; EU/EEA/
@@ -433,6 +468,12 @@ function bootstrap(): void {
       },
     })
     registerHandlers()
+    const stopMirrorWatch = watchMirrorChanges(mirrorDirectory(app.getPath('home')), () => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send('codeburn:dataChanged', { source: 'mirror' })
+      }
+    })
+    app.once('will-quit', stopMirrorWatch)
     // Power source, pushed to the renderer so the live cadence halves on
     // battery and restores on AC.
     const broadcastPower = () => {
@@ -443,10 +484,16 @@ function bootstrap(): void {
     }
     powerMonitor.on('on-battery', broadcastPower)
     powerMonitor.on('on-ac', broadcastPower)
+    const startWork = () => startBackgroundWork({ home: app.getPath('home'), widgetAvailable, diagnostic, powerMonitor, stateDir: app.getPath('userData') })
+    backgroundWork = process.platform === 'darwin' && app.isPackaged
+      ? startBackgroundOwnership({ home: app.getPath('home'), background: false, start: startWork })
+      : startWork()
+    app.once('will-quit', () => { void backgroundWork?.stop() })
     installApplicationMenu()
     // Seed the preload-readable app locale before any window loads. app.getLocale()
     // needs the ready state, so this runs inside bootstrap's whenReady.
     process.env.__CODEBURN_APP_LOCALE__ = app.getLocale()
+    process.env.__CODEBURN_HAS_HUBS__ = hasConfiguredHubs() ? '1' : '0'
     createWindow()
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -518,4 +565,34 @@ function bootstrap(): void {
   })
 }
 
-if (!process.env.VITEST) bootstrap()
+function bootstrapBackgroundAgent(): void {
+  // Isolate Chromium's runtime profile without changing the saved BigModel key source.
+  let stopping = false
+  app.on('activate', () => { if (!stopping) forwardBackgroundActivation(app) })
+  try { app.setActivationPolicy('accessory') } catch { /* retry after ready */ }
+  try { app.dock?.hide() } catch { /* retry after ready */ }
+  const guiUserData = app.getPath('userData')
+  setBigModelKeyDirectory(guiUserData)
+  app.setPath('userData', path.join(guiUserData, 'background-runtime'))
+  if (app.isPackaged) process.env.CODEBURN_BUNDLED_CLI = path.join(process.resourcesPath, 'cli', 'dist', 'launch.js')
+  void app.whenReady().then(() => {
+    app.setActivationPolicy('accessory')
+    app.dock?.hide()
+    const diagnostic: WidgetDiagnostic | undefined = process.env.CODEBURN_WIDGET_DIAGNOSTICS === '1' ? widgetDiagnostic : undefined
+    const widgetAvailable = app.isPackaged && existsSync(path.join(process.resourcesPath, '..', 'PlugIns', 'CodeBurnWidgets.appex'))
+    const stop = () => {
+      if (stopping) return
+      stopping = true
+      void owner.stop().finally(() => { void shutdownAll().finally(() => app.quit()) })
+    }
+    const owner = startBackgroundOwnership({ home: app.getPath('home'), background: true, onFailure: stop,
+      start: () => startBackgroundWork({ home: app.getPath('home'), widgetAvailable, diagnostic, powerMonitor, stateDir: guiUserData, immediateSync: true }) })
+    process.once('SIGTERM', stop)
+    process.once('SIGINT', stop)
+  }).catch(() => app.quit())
+}
+
+if (!process.env.VITEST) {
+  if (process.platform === 'darwin' && process.argv.includes('--codeburn-background-agent')) bootstrapBackgroundAgent()
+  else bootstrap()
+}

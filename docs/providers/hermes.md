@@ -30,7 +30,7 @@ Hermes stores durable token accounting at the session level, so CodeBurn emits o
 - reasoning tokens
 - actual or estimated cost when Hermes recorded one
 
-If Hermes recorded no positive cost, CodeBurn falls back to its normal model pricing table.
+CodeBurn preserves recorded charges, subscription-included usage, and Hermes estimates. For usage without a recorded amount, it uses the measured token counts and the model pricing table. Charges derived from a known rate are marked as calculated. Substitute rates retain the estimated marker.
 
 ## Billing route
 

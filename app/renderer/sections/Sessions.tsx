@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 
+import { accountLabel } from '../components/AccountUsage'
 import { CliErrorPanel } from '../components/CliErrorPanel'
 import { EmptyNote } from '../components/EmptyState'
 import { FilterChips } from '../components/FilterChips'
@@ -7,13 +8,16 @@ import { Panel } from '../components/Panel'
 import { ProviderLogo } from '../components/ProviderLogo'
 import { SectionSkeleton } from '../components/Skeleton'
 import { SegTabs } from '../components/SegTabs'
+import { PricedAmount, SpeedBadge } from '../components/SpeedUsage'
+import { hasPending } from '../lib/speedUsage'
 import { SessionDrawer } from '../components/SessionDrawer'
 import { StaleBanner } from '../components/StaleBanner'
 import { Icon } from '../components/icons'
-import { usePolled } from '../hooks/usePolled'
+import { hasPolledMemo, isPolledRequestPending, polledMemoTimestamp, usePolled } from '../hooks/usePolled'
 import { formatCompact, formatCount, formatDayLong, formatDayShort, formatUsd, isEstimatedCost, shortenProjectPath } from '../lib/format'
 import { Usd, tokensOf } from '../components/Usd'
 import { codeburn } from '../lib/ipc'
+import { fetchSessionReport, sessionReportState } from '../lib/sessionReport'
 import {
   applyInvestigation,
   EMPTY_FILTERS,
@@ -22,28 +26,36 @@ import {
   type IncludedRow,
   type InvestigationFilters,
 } from '../lib/investigation'
-import { reportMemoKey } from '../lib/reportMemoKey'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
 import { hasSessionView, SessionView } from './SessionView'
-import type { DateRange, Period, SessionDrillRow, SessionRow } from '../lib/types'
-import { t } from '../i18n'
+import type { AccountRef, DateRange, DeviceAccountScope, Period, SessionDrillRow, SessionRow } from '../lib/types'
+import { localeTag, t } from '../i18n'
 
 export const INITIAL_VISIBLE = 120
 const STEP = 120
 
 export type SessionSort = 'cost' | 'recent' | 'turns' | 'tokens' | 'cache'
 
-/** Composite identity of a session row: provider + project + sessionId. An id
- *  alone is not globally unique (another provider, or an imported transcript,
- *  can reuse it), so drawer selection and history restore key on the triple. */
-export function sessionRowKey(row: Pick<SessionRow, 'provider' | 'project' | 'sessionId'>): string {
-  return `${row.provider}\u0000${row.project}\u0000${row.sessionId}`
+/** Device distinguishes identical transcripts mirrored from different machines. */
+export function sessionRowKey(row: Pick<SessionRow, 'provider' | 'project' | 'sessionId'> & { device?: SessionRow['device'] }): string {
+  const base = `${row.provider}\u0000${row.project}\u0000${row.sessionId}`
+  return row.device?.id ? `${base}\u0000${row.device.id}` : base
 }
 
 /** The row a saved key opens: the row itself, or the parent a subagent session
  *  is folded into. */
 function rowForKey<T extends SessionRow>(rows: T[], key: string): T | undefined {
-  return rows.find(row => sessionRowKey(row) === key)
-    ?? rows.find(row => row.subagents?.some(child => sessionRowKey(child) === key))
+  const exact = rows.filter(row => sessionRowKey(row) === key
+    || row.subagents?.some(child => sessionRowKey({ ...child, device: child.device ?? row.device }) === key))
+  if (exact.length === 1) return exact[0]
+  if (exact.length > 1 || key.split('\u0000').length !== 3) return undefined
+  const legacy = rows.filter(row => sessionRowKey({ ...row, device: undefined }) === key
+    || row.subagents?.some(child => sessionRowKey({ ...child, device: undefined }) === key))
+  return legacy.length === 1 ? legacy[0] : undefined
+}
+
+function rowAccountsFor(row: SessionRow): AccountRef[] {
+  return row.accountBreakdown ?? (row.account ? [row.account] : [])
 }
 
 /** The CLI's own display name for a provider id ("kimicode" -> "Kimi Code"),
@@ -63,8 +75,17 @@ function endedAtTime(row: SessionRow): number {
   return Number.isNaN(time) ? 0 : time
 }
 
+function hasTokenBreakdown(row: SessionRow): boolean {
+  return [row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens].every(Number.isFinite)
+}
+
 function rowTokens(row: SessionRow): number {
-  return row.inputTokens + row.outputTokens
+  const inputOutput = (row.inputTokens ?? 0) + (row.outputTokens ?? 0)
+  return inputOutput + (row.cacheReadTokens ?? 0) + (row.cacheWriteTokens ?? 0)
+}
+
+function entryTokens(entry: IncludedRow, filtered: boolean): number {
+  return filtered ? entry.tokens : rowTokens(entry.row)
 }
 
 function rowCacheHit(row: SessionRow): number {
@@ -80,7 +101,7 @@ function entryCost(entry: IncludedRow, filtered: boolean): number {
 function compareEntries(sort: SessionSort, filtered: boolean, a: IncludedRow, b: IncludedRow): number {
   if (sort === 'cost') return entryCost(b, filtered) - entryCost(a, filtered)
   if (sort === 'turns') return b.row.turns - a.row.turns
-  if (sort === 'tokens') return rowTokens(b.row) - rowTokens(a.row)
+  if (sort === 'tokens') return entryTokens(b, filtered) - entryTokens(a, filtered)
   if (sort === 'cache') return rowCacheHit(b.row) - rowCacheHit(a.row)
   return endedAtTime(b.row) - endedAtTime(a.row)
 }
@@ -88,7 +109,7 @@ function compareEntries(sort: SessionSort, filtered: boolean, a: IncludedRow, b:
 function groupSortValue(sort: SessionSort, filtered: boolean, entries: IncludedRow[]): number {
   if (sort === 'cost') return entries.reduce((sum, entry) => sum + entryCost(entry, filtered), 0)
   if (sort === 'turns') return entries.reduce((sum, entry) => sum + entry.row.turns, 0)
-  if (sort === 'tokens') return entries.reduce((sum, entry) => sum + rowTokens(entry.row), 0)
+  if (sort === 'tokens') return entries.reduce((sum, entry) => sum + entryTokens(entry, filtered), 0)
   if (sort === 'cache') return entries.reduce((best, entry) => Math.max(best, rowCacheHit(entry.row)), -1)
   return entries.reduce((latest, entry) => Math.max(latest, endedAtTime(entry.row)), 0)
 }
@@ -146,6 +167,11 @@ export function Sessions({
   onSortChange,
   visibleCount: controlledVisibleCount,
   onVisibleCountChange,
+  deviceAccountScope,
+  availableAccounts = [],
+  hasCompleteOverview = false,
+  onBootstrapResolved,
+  overviewSessions,
 }: {
   period: Period
   provider: string
@@ -169,6 +195,11 @@ export function Sessions({
   onSortChange?: (sort: SessionSort) => void
   visibleCount?: number
   onVisibleCountChange?: (count: number) => void
+  deviceAccountScope?: DeviceAccountScope
+  availableAccounts?: AccountRef[]
+  hasCompleteOverview?: boolean
+  onBootstrapResolved?: () => void
+  overviewSessions?: { key: string; rows: SessionRow[]; capturedAt: number; asOf?: string }
 }) {
   const [internalSort, setInternalSort] = useState<SessionSort>('cost')
   const sort = controlledSort ?? internalSort
@@ -191,14 +222,40 @@ export function Sessions({
   const [grouped, setGrouped] = useState(true)
   const [query, setQuery] = useState('')
   const [identity, setIdentity] = useState('all')
+  const [deviceFilter, setDeviceFilter] = useState('all')
+  const [accountFilter, setAccountFilter] = useState('all')
   const investigating = filtersActive(filters)
   const filterKey = filtersToKey(filters)
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
+  const accountFilterScope = useRef(`${scopeKey}|${provider}`)
+  const allowedGlobalAccounts = deviceAccountScope?.accounts?.filter(id => id !== 'all') ?? []
+  const effectiveAccount = accountFilter !== 'all' && accountFilterScope.current === `${scopeKey}|${provider}` && (allowedGlobalAccounts.length === 0 || allowedGlobalAccounts.includes(accountFilter)) ? accountFilter : 'all'
+  const activeScope = useMemo<DeviceAccountScope | undefined>(() => effectiveAccount === 'all'
+    ? deviceAccountScope
+    : { ...deviceAccountScope, accounts: [effectiveAccount] }, [deviceAccountScope, effectiveAccount])
+  const activeScopeKey = deviceAccountScopeKey(activeScope)
   const lastOpenerRef = useRef<HTMLButtonElement | null>(null)
+  const sessionsKey = reportMemoKey('sessions', period, provider, range, '', undefined, activeScope)
+  // Only the first cold entry waits; a scope change, explicit refresh or an
+  // investigation is an active user request and must proceed immediately.
+  const seeded = activeScopeKey === 'd=all;a=' && overviewSessions?.key === sessionsKey && !overviewSessions.asOf
+  const initialEntry = useRef({ key: sessionsKey, refreshToken, abandoned: false,
+    deferred: !!codeburn.onDataChanged && ready && hasCompleteOverview && !investigating && !seeded
+      && !hasPolledMemo(sessionsKey) && !isPolledRequestPending(sessionsKey) })
+  const [entrySettled, setEntrySettled] = useState(!initialEntry.current.deferred)
+  if (sessionsKey !== initialEntry.current.key || refreshToken !== initialEntry.current.refreshToken || investigating)
+    initialEntry.current.abandoned = true
+  useEffect(() => {
+    if (!initialEntry.current.deferred || initialEntry.current.abandoned) return
+    const timer = setTimeout(() => setEntrySettled(true), 250)
+    return () => clearTimeout(timer)
+  }, [sessionsKey, refreshToken, investigating])
+  const entryReady = entrySettled || initialEntry.current.abandoned || isPolledRequestPending(sessionsKey)
 
   const plainReport = usePolled<SessionRow[]>(
-    () => range ? codeburn.getSessions(period, provider, range) : codeburn.getSessions(period, provider),
-    [period, provider, range?.from, range?.to, refreshToken],
-    { enabled: ready && !investigating, memoKey: reportMemoKey('sessions', period, provider, range) },
+    () => fetchSessionReport(period, provider, range ?? undefined, undefined, activeScope),
+    [period, provider, range?.from, range?.to, refreshToken, activeScopeKey],
+    { enabled: ready && !investigating && entryReady, memoKey: sessionsKey, subscribeChanges: true, retryIncomplete: !!codeburn.getSessionsWithStatus, retryIncompleteMax: 8, retryIncompleteDelayMs: 2500 },
   )
   // The contributions report is fetched only while a selection is active: one
   // CLI read per population. The population must COVER the selection: a day
@@ -215,54 +272,123 @@ export function Sessions({
     return { from, to }
   }, [filters.days, range?.from, range?.to])
   const contributionReport = usePolled<SessionDrillRow[]>(
-    () => fetchRange
-      ? codeburn.getSessionsContributions(period, provider, fetchRange)
-      : codeburn.getSessionsContributions(period, provider),
-    [period, provider, fetchRange?.from, fetchRange?.to, refreshToken],
-    { enabled: ready && investigating, memoKey: reportMemoKey('sessioncontrib-v2', period, provider, fetchRange) },
+    () => activeScope
+      ? codeburn.getSessionsContributions(period, provider, fetchRange ?? undefined, undefined, activeScope)
+      : fetchRange
+        ? codeburn.getSessionsContributions(period, provider, fetchRange)
+        : codeburn.getSessionsContributions(period, provider),
+    [period, provider, fetchRange?.from, fetchRange?.to, refreshToken, activeScopeKey],
+    { enabled: ready && investigating, subscribeChanges: true, memoKey: reportMemoKey('sessioncontrib-v2', period, provider, fetchRange, '', undefined, activeScope) },
   )
 
-  const report = investigating ? contributionReport : plainReport
+  const selectedReport = investigating ? contributionReport : plainReport
+  const expectedKey = investigating ? reportMemoKey('sessioncontrib-v2', period, provider, fetchRange, '', undefined, activeScope) : sessionsKey
+  const baseReport = selectedReport.dataKey && selectedReport.dataKey !== expectedKey ? { ...selectedReport, data: null, degraded: null } : selectedReport
+  useEffect(() => {
+    if (onBootstrapResolved && (baseReport.data != null || baseReport.error != null)) onBootstrapResolved()
+  }, [onBootstrapResolved, baseReport.data, baseReport.error])
+  const preview = !investigating && !effectiveOpenSessionId && overviewSessions?.key === sessionsKey ? overviewSessions.rows : undefined
+  const reportAt = polledMemoTimestamp(sessionsKey) ?? baseReport.lastSuccessAt
+  const usingPreview = preview !== undefined && (baseReport.data == null || reportAt == null || overviewSessions!.capturedAt > reportAt)
+  const report = usingPreview ? { ...baseReport, data: preview } : baseReport
+  const sessionState = sessionReportState(baseReport.degraded ?? baseReport.data)
+  const sessionNotice = codeburn.getSessionsWithStatus
+    ? investigating ? (baseReport.data ? t('sessions.report.unknown') : null)
+      : sessionState === 'incomplete' ? t('sessions.report.incomplete')
+      : sessionState === 'unknown' ? t('sessions.report.unknown')
+      : !usingPreview && baseReport.data && reportAt == null ? t('sessions.report.cached') : null
+    : null
+  const previewLabel = overviewSessions?.asOf
+    ? t('shell.overviewPreviewAt', { time: new Date(overviewSessions.asOf).toLocaleString(localeTag()) })
+    : t('shell.overviewPreview')
   const rows = (report.data ?? []) as SessionDrillRow[]
 
   // Selection math over the full population, memoized on the normalized
   // selection key + the report identity.
-  const selection = useMemo(() => applyInvestigation(rows, filters), [rows, filterKey])
+  const selection = useMemo(() => applyInvestigation(rows, filters, true), [rows, filterKey])
 
   // The search box is a view-level narrowing on top of the selection (it is
   // not part of the investigation state): it filters the list AND the summary
   // totals, exactly like the pre-drill sessions list did.
-  const identities = useMemo(() => [...new Map(rows.flatMap(row => row.identity ? [[row.identity.hash, row.identity] as const] : [])).values()], [rows])
+  const facets = useRef<{ scope: string; identities: NonNullable<SessionRow['identity']>[]; devices: NonNullable<SessionRow['device']>[] }>({ scope: '', identities: [], devices: [] })
+  const facetScope = `${scopeKey}|${provider}`
+  if (facets.current.scope !== facetScope) facets.current = { scope: facetScope, identities: [], devices: [] }
+  if (effectiveAccount === 'all' && report.data) {
+    facets.current.identities = [...new Map(rows.flatMap(row => row.identity ? [[row.identity.hash, row.identity] as const] : [])).values()]
+    facets.current.devices = [...new Map(rows.flatMap(row => row.device ? [[row.device.id, row.device] as const] : [])).values()]
+  }
+  const identities = facets.current.identities
+  const devices = facets.current.devices
+  const rowAccounts = useRef<{ scope: string; values: Map<string, AccountRef> }>({ scope: scopeKey, values: new Map() })
+  const accountScope = [scopeKey, provider, period, range?.from, range?.to, deviceFilter].join('|')
+  if (rowAccounts.current.scope !== accountScope) rowAccounts.current = { scope: accountScope, values: new Map() }
+  if (effectiveAccount === 'all' && report.data && !usingPreview) {
+    const visible = rows.filter(row => deviceFilter === 'all' || row.device?.id === deviceFilter)
+    rowAccounts.current.values = new Map(visible.flatMap(rowAccountsFor).map(account => [account.id, account]))
+  }
+  const accounts = useMemo(() => {
+    const allowedAccounts = deviceAccountScope?.accounts?.filter(id => id !== 'all') ?? []
+    const candidates = [
+      ...availableAccounts.filter(a => !('tools' in a) || (deviceFilter === 'all' && (provider === 'all' || (Array.isArray(a.tools) && a.tools.includes(provider))))),
+      ...rowAccounts.current.values.values(),
+      ...rows.filter(row => deviceFilter === 'all' || row.device?.id === deviceFilter)
+        .flatMap(rowAccountsFor),
+    ]
+    return [...new Map(candidates.filter(account => allowedAccounts.length === 0 || allowedAccounts.includes(account.id))
+      .map(account => [account.id, account] as const)).values()]
+  }, [rows, availableAccounts, scopeKey, deviceFilter, provider])
+  useEffect(() => {
+    setIdentity('all')
+    setDeviceFilter('all')
+    setAccountFilter('all')
+  }, [scopeKey, provider])
+  useEffect(() => {
+    if (accountFilter !== 'all' && !accounts.some(account => account.id === accountFilter)) setAccountFilter('all')
+  }, [accountFilter, accounts])
+  useEffect(() => {
+    if (accountFilter !== 'all' || !report.data) return
+    if (identity !== 'all' && !identities.some(item => item.hash === identity)) setIdentity('all')
+    if (deviceFilter !== 'all' && !devices.some(item => item.id === deviceFilter)) setDeviceFilter('all')
+  }, [identity, identities, deviceFilter, devices, accountFilter, report.data])
   const q = query.trim().toLowerCase()
   const searched = useMemo(() => {
-    const scoped = identity === 'all' || identities.length < 2 ? selection.included : selection.included.filter(({ row }) => row.identity?.hash === identity)
+    let scoped = identity === 'all' ? selection.included : selection.included.filter(({ row }) => row.identity?.hash === identity)
+    if (deviceFilter !== 'all') scoped = scoped.filter(({ row }) => row.device?.id === deviceFilter)
     if (q === '') return scoped
     return scoped.filter(({ row }) => [
       row.title ?? '',
       row.project,
       row.sessionId,
       row.models.join(' '),
+      row.device?.name ?? '',
+      rowAccountsFor(row).map(accountLabel).join(' '),
       ...(row.subagents ?? []).flatMap(child => [child.title ?? '', child.sessionId]),
     ].some(value => value.toLowerCase().includes(q)))
-  }, [selection, q, identity, identities.length])
+  }, [selection, q, identity, identities.length, deviceFilter, devices.length, accountFilter, accounts.length])
 
   // "Your usual" for the drawer's lead sentence: the median over the rows the
   // list is actually showing. Under five rows a median is noise, so the drawer
   // drops the comparison instead.
   const medianCost = useMemo(() => {
-    if (searched.length < 5) return undefined
-    const sorted = searched.map(({ row }) => row.cost).sort((left, right) => left - right)
+    const priced = searched.filter(entry => !hasPending(entry.row.speedBreakdown))
+    if (priced.length < 5) return undefined
+    const sorted = priced.map(({ row }) => row.cost).sort((left, right) => left - right)
     const mid = sorted.length >> 1
     return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2
   }, [searched])
 
   const summary = useMemo(() => {
     if (investigating) {
+      const completeTokens = searched.every(entry => entry.tokensComplete === true)
       return {
         included: searched,
         cost: searched.reduce((sum, entry) => sum + entry.cost, 0),
         calls: searched.reduce((sum, entry) => sum + entry.calls, 0),
-        tokens: searched.reduce((sum, entry) => sum + entry.tokens, 0),
+        tokens: searched.reduce((sum, entry) => sum + entryTokens(entry, true), 0),
+        inputOutput: searched.reduce((sum, entry) => sum + (entry.inputOutputTokens ?? entry.tokens), 0),
+        cacheRead: searched.reduce((sum, entry) => sum + (entry.cacheReadTokens ?? 0), 0),
+        cacheWrite: searched.reduce((sum, entry) => sum + (entry.cacheWriteTokens ?? 0), 0),
+        cacheReadKnown: completeTokens, cacheWriteKnown: completeTokens, completeTokens,
         fullCost: searched.reduce((sum, entry) => sum + entry.row.cost, 0),
         unattributable: selection.unattributable,
       }
@@ -272,11 +398,18 @@ export function Sessions({
       cost: searched.reduce((sum, entry) => sum + entry.row.cost, 0),
       calls: 0,
       tokens: searched.reduce((sum, entry) => sum + rowTokens(entry.row), 0),
+      inputOutput: searched.reduce((sum, entry) => sum + (entry.row.inputTokens ?? 0) + (entry.row.outputTokens ?? 0), 0),
+      cacheRead: searched.reduce((sum, entry) => sum + (entry.row.cacheReadTokens ?? 0), 0),
+      cacheWrite: searched.reduce((sum, entry) => sum + (entry.row.cacheWriteTokens ?? 0), 0),
+      cacheReadKnown: searched.every(entry => Number.isFinite(entry.row.cacheReadTokens)),
+      cacheWriteKnown: searched.every(entry => Number.isFinite(entry.row.cacheWriteTokens)),
+      completeTokens: searched.every(entry => hasTokenBreakdown(entry.row)),
       fullCost: 0,
       unattributable: 0,
     }
   }, [investigating, searched, selection.unattributable])
   const included = summary.included
+  const pendingPricing = useMemo(() => included.some(entry => hasPending(entry.speedBreakdown)), [included])
 
   // Back to the first page when the list is reordered or re-populated under the
   // reader. This writes the INTERNAL depth, so it applies to the uncontrolled
@@ -309,19 +442,20 @@ export function Sessions({
       .map(([groupProvider, providerRows]) => ({
         provider: groupProvider,
         rows: [...providerRows].sort((a, b) => compareEntries(sort, investigating, a, b)),
+        pending: providerRows.some(entry => hasPending(entry.speedBreakdown)),
         cost: providerRows.reduce((sum, entry) => sum + entryCost(entry, investigating), 0),
         sortValue: groupSortValue(sort, investigating, providerRows),
       }))
       .sort((a, b) => b.sortValue - a.sortValue || a.provider.localeCompare(b.provider))
       .flatMap(group => [
-        { type: 'header' as const, provider: group.provider, count: group.rows.length, cost: group.cost },
+        { type: 'header' as const, provider: group.provider, count: group.rows.length, cost: group.cost, pending: group.pending },
         ...group.rows.map(entry => ({ type: 'row' as const, entry })),
       ])
-  }, [included, grouped, sort, investigating])
+  }, [included, grouped, sort, investigating, summary.completeTokens])
 
   const renderedSequence: Array<SequenceEntry> = []
   let renderedRows = 0
-  let pendingHeader: { type: 'header'; provider: string; count: number; cost: number } | null = null
+  let pendingHeader: Extract<SequenceEntry, { type: 'header' }> | null = null
   for (const entry of sequence) {
     if (entry.type === 'header') {
       pendingHeader = entry
@@ -340,7 +474,7 @@ export function Sessions({
   // population (data refreshed away, provider/project scope changed), the
   // drawer closes rather than showing a session that no longer reconciles.
   useEffect(() => {
-    if (!effectiveOpenSessionId || !report.data) return
+    if (!effectiveOpenSessionId || !baseReport.data) return
     if (!rowForKey(rows, effectiveOpenSessionId)) closeDrawer()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveOpenSessionId, report.data, rows])
@@ -360,16 +494,19 @@ export function Sessions({
     return <SectionSkeleton label={t('sessions.skeleton.label')} rows={5} />
   }
 
-  if (!report.data.length) {
+  if (!report.data.length && accounts.length === 0) {
     return (
       <>
+        {usingPreview && <div role="status">{previewLabel}</div>}
+        {sessionNotice && <div role="status">{sessionNotice}</div>}
+        {report.error && <StaleBanner error={report.error} />}
         <Panel title={t('sessions.panel.title')}>
           <ProviderFilterRow provider={provider} detectedProviders={detectedProviders} onProviderChange={onProviderChange} />
           {investigating && <FilterChips filters={filters} onChange={next => onFiltersChange?.(next)} />}
           <EmptyNote>
-            {investigating
-              ? t('sessions.empty.noMatchSelection')
-              : t('sessions.empty.noneInRange')}
+            {!investigating && !usingPreview && reportAt == null && (sessionState === 'unknown' || sessionState === 'incomplete')
+              ? t('sessions.report.noVerifiedData')
+              : investigating ? t('sessions.empty.noMatchSelection') : t('sessions.empty.noneInRange')}
           </EmptyNote>
         </Panel>
       </>
@@ -388,6 +525,8 @@ export function Sessions({
 
   return (
     <div className="sessions-list-view">
+      {usingPreview && <div role="status">{previewLabel}</div>}
+      {sessionNotice && <div role="status">{sessionNotice}</div>}
       {report.error && <StaleBanner error={report.error} />}
       <ProviderFilterRow provider={provider} detectedProviders={detectedProviders} onProviderChange={onProviderChange} />
       {identities.length > 1 && (
@@ -395,6 +534,24 @@ export function Sessions({
           {[{ hash: 'all', label: t('sessions.providerFilter.all') }, ...identities].map(entry => (
             <button key={entry.hash} type="button" className={identity === entry.hash ? 'on' : undefined} aria-pressed={identity === entry.hash} onClick={() => setIdentity(entry.hash)}>
               {entry.label}
+            </button>
+          ))}
+        </div>
+      )}
+      {devices.length > 1 && (
+        <div className="seg session-provider-filter" role="group" aria-label={t('shell.device.ariaLabel')}>
+          {[{ id: 'all', name: t('sessions.providerFilter.all') }, ...devices].map(entry => (
+            <button key={entry.id} type="button" className={deviceFilter === entry.id ? 'on' : undefined} aria-pressed={deviceFilter === entry.id} onClick={() => { setAccountFilter('all'); setDeviceFilter(entry.id) }}>
+              {entry.name}
+            </button>
+          ))}
+        </div>
+      )}
+      {accounts.length > 0 && (
+        <div className="seg session-provider-filter" role="group" aria-label={t(accounts.some(a => a.id.startsWith('family:')) ? 'families.label' : 'shell.account.ariaLabel')} style={{ maxWidth: '100%', maxHeight: '12rem', overflowY: 'auto', overflowX: 'hidden' }}>
+          {[{ id: 'all', label: t('sessions.providerFilter.all') }, ...accounts].map(entry => (
+            <button key={entry.id} type="button" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'left' }} className={accountFilter === entry.id ? 'on' : undefined} aria-pressed={accountFilter === entry.id} onClick={() => { accountFilterScope.current = `${scopeKey}|${provider}`; setAccountFilter(entry.id) }}>
+              {accountLabel(entry)}
             </button>
           ))}
         </div>
@@ -428,13 +585,14 @@ export function Sessions({
           {t('sessions.toolbar.groupByProvider')}
         </button>
       </div>
-      <div className="sessions-summary">
+      <div className="sessions-summary" title={period === 'today' && provider === 'all' && !investigating ? t('sessions.tokens.widgetNote') : undefined}>
         {investigating
           ? (
               <>
-                {formatCount(included.length, 'session')}{subagentSuffix} {t('sessions.summary.inSelection')} · <strong>{formatUsd(selectionCost)}</strong> {t('sessions.summary.inSelection')}
+                {formatCount(included.length, 'session')}{subagentSuffix} {t('sessions.summary.inSelection')} · <strong><PricedAmount value={selectionCost} pending={pendingPricing} /></strong> {t('sessions.summary.inSelection')}
                 {summary.fullCost > selectionCost + 1e-9 && <> · {t('sessions.summary.fullCostOfSessions')} {formatUsd(summary.fullCost)}</>}
-                {summary.tokens > 0 && <> · {formatCompact(summary.tokens)} {t('sessions.summary.tokensInSelection')}</>}
+                {summary.tokens > 0 && <> · {!summary.completeTokens ? '≥' : ''}{formatCompact(summary.tokens)} {t(summary.completeTokens ? 'sessions.summary.tokensInSelection' : 'sessions.tokens.selectionOnly')}
+                  <span> · {t('sessions.tokens.breakdown', { inputOutput: formatCompact(summary.inputOutput), cacheRead: summary.completeTokens ? formatCompact(summary.cacheRead) : `≥${formatCompact(summary.cacheRead)}`, cacheWrite: summary.completeTokens ? formatCompact(summary.cacheWrite) : `≥${formatCompact(summary.cacheWrite)}` })}</span></>}
                 {summary.unattributable > 0 && (
                   <span className="sessions-unattributed"> · {formatCount(summary.unattributable, 'session')} {t('sessions.summary.unattributedSuffix')}</span>
                 )}
@@ -442,19 +600,28 @@ export function Sessions({
             )
           : (
               <>
-                {formatCount(included.length, 'session')}{subagentSuffix} · {formatUsd(selectionCost)} · {formatCompact(summary.tokens)} {t('sessions.summary.tokens')}
+                {formatCount(included.length, 'session')}{subagentSuffix} · <PricedAmount value={selectionCost} pending={pendingPricing} /> · {!summary.completeTokens ? '≥' : ''}{formatCompact(summary.tokens)} {t('sessions.summary.tokens')}
+                <span> · {t('sessions.tokens.breakdown', { inputOutput: formatCompact(summary.inputOutput), cacheRead: summary.cacheReadKnown ? formatCompact(summary.cacheRead) : summary.cacheRead > 0 ? `≥${formatCompact(summary.cacheRead)}` : '—', cacheWrite: summary.cacheWriteKnown ? formatCompact(summary.cacheWrite) : summary.cacheWrite > 0 ? `≥${formatCompact(summary.cacheWrite)}` : '—' })}{!summary.completeTokens && ` · ${t('sessions.tokens.missingCache')}`}</span>
               </>
             )}
+        <span> · {t('sessions.summary.detailsOnly')}</span>
       </div>
       {included.length === 0 ? (
         <div className="sessions-empty">
           <EmptyNote>
-            {investigating
+            {accountFilter !== 'all'
+              ? t(accountFilter.startsWith('family:') ? 'families.empty' : 'sessions.empty.noAccountSessions')
+              : !investigating && !usingPreview && reportAt == null && (sessionState === 'unknown' || sessionState === 'incomplete')
+                ? t('sessions.report.noVerifiedData')
+                : investigating
               ? t('sessions.empty.noneContribute')
               : q
                 ? t('sessions.empty.noMatchQuery', { query })
                 : t('sessions.empty.noneInRange')}
           </EmptyNote>
+          {accountFilter !== 'all' && (
+            <button className="sessions-clear" type="button" onClick={() => setAccountFilter('all')}>{t(accountFilter.startsWith('family:') ? 'families.all' : 'sessions.empty.clearAccount')}</button>
+          )}
           {investigating && onFiltersChange && (
             <button className="sessions-clear" type="button" onClick={() => onFiltersChange(EMPTY_FILTERS)}>{t('sessions.empty.clearSelection')}</button>
           )}
@@ -470,13 +637,14 @@ export function Sessions({
                 <div className="provider-h" key={`provider-${entry.provider}`}>
                   <span className="provider-h-name"><ProviderLogo provider={entry.provider} size={13} />{providerName(entry.provider, detectedProviders)}</span>
                   <span className="provider-count">{formatCount(entry.count, 'session')}</span>
-                  <span className="provider-cost">{formatUsd(entry.cost)}</span>
+                  <span className="provider-cost"><PricedAmount value={entry.cost} pending={entry.pending} /></span>
                 </div>
               ) : (
                 <Fragment key={sessionRowKey(entry.entry.row)}>
                   <button
                     className="session-row"
                     type="button"
+                    disabled={usingPreview}
                     aria-expanded={openRow === entry.entry.row}
                     onClick={event => {
                       lastOpenerRef.current = event.currentTarget
@@ -487,9 +655,15 @@ export function Sessions({
                     <span className="session-primary">
                       <span className="session-chevron" aria-hidden="true"><Icon name="chevron-right" /></span>
                       <span className="session-project-copy">
-                        <span className="session-title" title={entry.entry.row.title || undefined}>{entry.entry.row.title || shortenProjectPath(entry.entry.row.project)}</span>
+                        <span className="session-label-line">
+                          <span className="session-title" title={entry.entry.row.title || undefined}>{entry.entry.row.title || shortenProjectPath(entry.entry.row.project)}</span>
+                          <SpeedBadge usage={entry.entry.speedBreakdown} />
+                        </span>
                         <span className="session-project">
                           {entry.entry.row.sessionId.slice(0, 18)}
+                          {entry.entry.row.device ? <span className="device-badge"> · {entry.entry.row.device.name}</span> : null}
+                          {(entry.entry.row.account || entry.entry.row.accountBreakdown) &&
+                            <span className="account-badge"> · {rowAccountsFor(entry.entry.row).map(accountLabel).join(' / ')}</span>}
                           {entry.entry.row.subagents?.length ? ` · ${t(`sessions.list.subagents.${entry.entry.row.subagents.length === 1 ? 'one' : 'other'}`, { count: entry.entry.row.subagents.length })}` : null}
                           {entry.entry.row.retained ? ` · ${t('sessions.list.retainedNote', { date: formatDayLong(`${entry.entry.row.retained.since}T00:00`) })}` : null}
                         </span>
@@ -500,15 +674,21 @@ export function Sessions({
                     <span>{entry.entry.row.turns}</span>
                     {investigating ? (
                       <span className="session-cost-split">
-                        <strong>{formatUsd(entry.entry.cost)}</strong>
+                        <strong><PricedAmount value={entry.entry.cost} pending={hasPending(entry.entry.speedBreakdown)} /></strong>
                         {entry.entry.cost < entry.entry.row.cost - 1e-9 && (
                           <small title={t('sessions.list.fullCostTooltip')}> {t('sessions.list.ofConnector')} <Usd value={entry.entry.row.cost} tokens={tokensOf(entry.entry.row)} nested estimated={isEstimatedCost(entry.entry.row.cost, entry.entry.row.estimatedCost)} /></small>
                         )}
                       </span>
                     ) : (
-                      <span><Usd value={entry.entry.row.cost} tokens={tokensOf(entry.entry.row)} nested estimated={isEstimatedCost(entry.entry.row.cost, entry.entry.row.estimatedCost)} /></span>
+                      <span className="session-charge">
+                        <PricedAmount value={entry.entry.row.cost} pending={hasPending(entry.entry.speedBreakdown)}>
+                          <Usd value={entry.entry.row.cost} tokens={tokensOf(entry.entry.row)} nested estimated={isEstimatedCost(entry.entry.row.cost, entry.entry.row.estimatedCost)} />
+                        </PricedAmount>
+                      </span>
                     )}
-                    <span>{formatCompact(rowTokens(entry.entry.row))}</span>
+                    <span title={investigating && !summary.completeTokens ? t('sessions.tokens.selectionOnly') : !investigating && !hasTokenBreakdown(entry.entry.row) ? t('sessions.tokens.missingCache')
+                      : t('sessions.tokens.breakdown', { inputOutput: formatCompact(investigating ? entry.entry.inputOutputTokens ?? 0 : (entry.entry.row.inputTokens ?? 0) + (entry.entry.row.outputTokens ?? 0)), cacheRead: formatCompact(investigating ? entry.entry.cacheReadTokens ?? 0 : entry.entry.row.cacheReadTokens), cacheWrite: formatCompact(investigating ? entry.entry.cacheWriteTokens ?? 0 : entry.entry.row.cacheWriteTokens) })}>
+                      {(investigating ? !entry.entry.tokensComplete : !hasTokenBreakdown(entry.entry.row)) ? '≥' : ''}{formatCompact(entryTokens(entry.entry, investigating))}</span>
                     <span title={t('sessions.sort.cache')}>{entry.entry.row.cacheHitPercent == null ? '—' : `${Math.round(entry.entry.row.cacheHitPercent)}%`}</span>
                   </button>
                 </Fragment>
@@ -539,5 +719,5 @@ export function Sessions({
 }
 
 type SequenceEntry =
-  | { type: 'header'; provider: string; count: number; cost: number }
+  | { type: 'header'; provider: string; count: number; cost: number; pending: boolean }
   | { type: 'row'; entry: IncludedRow }

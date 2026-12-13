@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { compressToUTF16, decompressFromUTF16 } from 'lz-string'
 
-import { normalizeCliError } from '../lib/ipc'
+import { codeburn, normalizeCliError } from '../lib/ipc'
 import { RefreshCadenceContext } from '../lib/refreshCadence'
 import type { CliError } from '../lib/types'
 
@@ -49,10 +49,11 @@ const MAX_SNAPSHOT_CHARS = 2_500_000
 // memory LRU; it simply is not eligible for best-effort restart persistence.
 const MAX_SNAPSHOT_SOURCE_CHARS = 300_000
 const MAX_STORED_SNAPSHOTS = 72
-type MemoEntry = { value: unknown; at: number; durable?: boolean; sizeChars?: number }
+type MemoEntry = { compressionId?: number; value: unknown; at: number; durable?: boolean; sizeChars?: number }
 const memoStore = new Map<string, MemoEntry>()
 let memoSizeChars = 0
 let memoEpoch = 0
+export function polledMemoEpoch(): number { return memoEpoch }
 let persistencePaused = false
 
 /** Keep new results in memory only. On while the top bar scopes the app to one
@@ -179,7 +180,7 @@ function memoSet(key: string, value: unknown): void {
   // resurface as the answer long after the producer had converged.
   const held = memoStore.get(key)
   if (!isCompleteReport(value) && held && isCompleteReport(held.value)) return
-  const entry = { value, at, sizeChars: json?.length }
+  const entry: MemoEntry = { value, at, sizeChars: json?.length }
   memoPut(key, entry)
   // Partial hydration and stale read-only reports are useful last-good data for
   // the current renderer, but must never become the restart-time exact answer.
@@ -188,22 +189,53 @@ function memoSet(key: string, value: unknown): void {
     const storage = globalThis.localStorage
     if (!storage) return
     if (json === undefined) return
-    if (json.length > MAX_SNAPSHOT_SOURCE_CHARS) return
+    // Desktop's overview may carry a full model preview. It stays in the
+    // memory snapshot but is not duplicated in durable overview storage.
+    let durableJson = json
+    if (value && typeof value === 'object' && !Array.isArray(value) && ['desktopModels', 'desktopSessions', 'desktopSessionsAsOf', 'desktopTodaySessions', 'desktopTodaySessionsAsOf', 'desktopSpendFlow'].some(field => Object.hasOwn(value, field))) {
+      const { desktopModels: _models, desktopSessions: _sessions, desktopSessionsAsOf: _sessionsAt, desktopTodaySessions: _todaySessions, desktopTodaySessionsAsOf: _todayAt, desktopSpendFlow: _flow, ...withoutPreview } = value as Record<string, unknown>
+      durableJson = JSON.stringify(withoutPreview)
+    }
+    if (durableJson.length > MAX_SNAPSHOT_SOURCE_CHARS) return
     const generation = snapshotGeneration()
-    const fingerprint = snapshotFingerprint(json)
+    const fingerprint = snapshotFingerprint(durableJson)
     const storageKey = snapshotStorageKey(key)
     const previous = snapshotHeader(storage.getItem(storageKey))
     // Polls commonly return byte-identical reports. Keep the existing durable
     // body instead of re-stringifying it into an envelope and recompressing it
     // every cadence tick; the in-memory timestamp above still records success.
     if (previous?.generation === generation && previous.fingerprint === fingerprint) return
-    const raw = JSON.stringify({
-      at,
-      generation,
-      fingerprint,
-      encoding: 'lz-utf16',
-      data: compressToUTF16(json),
-    })
+    const header = { at, generation, fingerprint }
+    if (durableJson.length >= 32_768 && typeof Worker !== 'undefined') {
+      const id = ++nextCompressionId
+      entry.compressionId = id
+      compressionWorker ??= createCompressionWorker()
+      compressionWorker.postMessage({ id, key, header, json: durableJson })
+      return
+    }
+    storeSnapshot(storageKey, header, compressToUTF16(durableJson))
+  } catch { /* A disabled store or worker leaves the in-memory report intact. */ }
+}
+
+type SnapshotHeader = { at: number; generation: number; fingerprint: string }
+let nextCompressionId = 0
+let compressionWorker: Worker | undefined
+
+function createCompressionWorker(): Worker {
+  const worker = new Worker(new URL('./reportCompression.worker.ts', import.meta.url), { type: 'module' })
+  worker.onmessage = ({ data: { id, key, header, data } }) => {
+    // A newer fetch, an eviction or a settings change retires any queued write.
+    if (persistencePaused || memoStore.get(key)?.compressionId !== id || header.generation !== snapshotGeneration()) return
+    storeSnapshot(snapshotStorageKey(key), header, data)
+  }
+  worker.onerror = () => { worker.terminate(); compressionWorker = undefined }
+  return worker
+}
+
+function storeSnapshot(storageKey: string, header: SnapshotHeader, data: string): void {
+  try {
+    const storage = globalThis.localStorage
+    const raw = JSON.stringify({ ...header, encoding: 'lz-utf16', data })
     if (raw.length > MAX_SNAPSHOT_CHARS) return
     // localStorage quotas differ by Electron/Chromium release. On quota pressure,
     // evict the oldest report and retry; the selected/latest snapshots win.
@@ -249,6 +281,30 @@ function removeOldestDurableSnapshot(storage: Storage, except: string): boolean 
 
 // Every CLI-backed fetch in the app routes through load() below, so one counter
 // here is the whole app's "a refresh is in flight" signal.
+// Shared only for the new desktop contract. In particular a foreground visit
+// can consume a speculative request already in progress for the same report.
+const sharedPending = new Map<string, Promise<unknown>>()
+export function isPolledRequestPending(key: string): boolean { return sharedPending.has(key) }
+const sharedVersions = new Map<string, number>()
+let nextSharedVersion = 0
+const sharedConsumers = new Map<Promise<unknown>, Set<symbol>>()
+export function sharedPolledVersion(key: string): number { return sharedVersions.get(key) ?? 0 }
+export function sharedPolledRequest<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
+  const existing = sharedPending.get(key) as Promise<T> | undefined
+  if (existing) return existing
+  sharedVersions.delete(key)
+  sharedVersions.set(key, ++nextSharedVersion)
+  if (sharedVersions.size > 256) sharedVersions.delete(sharedVersions.keys().next().value!)
+  const promise = Promise.resolve().then(fetcher)
+  sharedPending.set(key, promise)
+  void promise.then(() => {
+    if (sharedPending.get(key) === promise) sharedPending.delete(key)
+  }, () => {
+    if (sharedPending.get(key) === promise) sharedPending.delete(key)
+  })
+  return promise
+}
+
 let inFlight = 0
 const inFlightListeners = new Set<() => void>()
 
@@ -271,7 +327,10 @@ export function usePolledInFlight(): boolean {
 /** Test-only: clear the module-level memo between renders so cached results from
  *  one test never bleed into the next. */
 export function __resetPolledMemo(): void {
+  compressionWorker?.terminate()
+  compressionWorker = undefined
   memoStore.clear()
+  sharedPending.clear()
   memoSizeChars = 0
   memoEpoch++
   addInFlight(-inFlight)
@@ -282,7 +341,10 @@ export function __resetPolledMemo(): void {
  *  a later provider/period switch must never paint a payload cached under the OLD
  *  config, which is what stuck the display on the previous currency. */
 export function clearPolledMemo(): void {
+  compressionWorker?.terminate()
+  compressionWorker = undefined
   memoStore.clear()
+  sharedPending.clear()
   memoSizeChars = 0
   memoEpoch++
   try {
@@ -308,6 +370,13 @@ export function primePolledMemo(key: string, value: unknown): void {
   memoSet(key, value)
 }
 
+/** Seed the in-memory memo with a non-fresh placeholder so switching to `key`
+ *  keeps painting the prior payload while still triggering a fresh fetch. */
+export function primeStalePolledMemo(key: string, value: unknown): void {
+  if (memoGet(key) !== undefined) return
+  memoPut(key, { value, at: Date.now(), durable: true })
+}
+
 /** Whether a live result is already memoized for `key`. A durable hit is promoted
  *  into the bounded memory LRU so the prefetcher can skip work already warmed. */
 export function hasPolledMemo(key: string): boolean {
@@ -322,7 +391,7 @@ export function hasPolledMemo(key: string): boolean {
  * changes data. */
 export function polledMemoTimestamp(key: string): number | null {
   const entry = memoGet(key)
-  return entry && !entry.durable ? entry.at : null
+  return entry && !entry.durable && isCompleteReport(entry.value) ? entry.at : null
 }
 
 /**
@@ -355,7 +424,12 @@ export function usePolled<T>(
     intervalMs?: number | null
     enabled?: boolean
     memoKey?: string
+    coalescePending?: boolean
     cadence?: 'live' | { slowMs: number }
+    subscribeChanges?: boolean
+    retryIncomplete?: boolean
+    retryIncompleteMax?: number
+    retryIncompleteDelayMs?: number
   } = {},
 ): Polled<T> {
   const cadence = useContext(RefreshCadenceContext)
@@ -376,6 +450,7 @@ export function usePolled<T>(
   const [switching, setSwitching] = useState(false)
   const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null)
   const [degraded, setDegraded] = useState<T | null>(null)
+  const [incompleteRevision, setIncompleteRevision] = useState(0)
   // Whether the value currently displayed is a finished answer, and the key it
   // belongs to. Refs because the resolve handler must read the CURRENT state,
   // not the one captured when the fetch started.
@@ -391,6 +466,11 @@ export function usePolled<T>(
   const lastSuccessRef = useRef<number | null>(null)
   // memoKey of the previous load, so a switch can be told from a same-key reload.
   const lastKeyRef = useRef<string | undefined>(undefined)
+  const pendingByKey = useRef(new Map<string, Promise<T>>())
+  const incompleteRetries = useRef(0)
+  const flightReleases = useRef(new Set<() => void>())
+  const activeRequest = useRef<Promise<T> | null>(null)
+  const consumer = useRef(Symbol())
 
   const load = useCallback(() => {
     if (!enabled) return
@@ -399,6 +479,9 @@ export function usePolled<T>(
     // A switch (new memoKey) may serve a still-fresh cached payload without
     // fetching; a reload on the same key never may.
     const keyChanged = memoKey !== undefined && memoKey !== lastKeyRef.current
+    // The old key may be cancelled by the bridge on a scope switch. Never
+    // rejoin that promise if the user immediately switches back.
+    if (keyChanged) { pendingByKey.current.clear(); incompleteRetries.current = 0 }
     lastKeyRef.current = memoKey
     // Instant paint: on a deps/key change, if a last-good result for the new key
     // is cached, show it immediately and flag `switching` while the fresh fetch
@@ -420,16 +503,19 @@ export function usePolled<T>(
         // not this hook instance's last fetch of some other key. A durable entry
         // is a snapshot from an earlier app run, not a refresh this one made, so
         // it stamps nothing: the fetch below is what sets the clock.
-        if (!cached.durable) {
+        if (!cached.durable && isCompleteReport(cached.value)) {
           setLastSuccessAt(cached.at)
           lastSuccessRef.current = cached.at
+        } else if (keyChanged) {
+          setLastSuccessAt(null)
+          lastSuccessRef.current = null
         }
         // Still fresh, and this is a switch rather than a poll/manual refresh:
         // the painted answer is good enough, so skip the CLI spawn entirely.
         // A durable entry came from an earlier renderer lifetime. Paint it, but
         // always revalidate once even when it is only seconds old; disk data is
         // a snapshot, not proof that provider files have not changed meanwhile.
-        if (keyChanged && !cached.durable && Date.now() - cached.at < POLLED_FRESH_MS) {
+        if (!codeburn?.onDataChanged && keyChanged && !cached.durable && Date.now() - cached.at < POLLED_FRESH_MS) {
           setError(null)
           setErrorKey(null)
           setLoading(false)
@@ -437,6 +523,7 @@ export function usePolled<T>(
           return
         }
       } else {
+        if (keyChanged) { setLastSuccessAt(null); lastSuccessRef.current = null }
         setData(null)
         setDataKey(null)
         dataKeyRef.current = null
@@ -450,14 +537,45 @@ export function usePolled<T>(
     // shows a stale banner while it is still in flight; last-good `data` stays.
     setError(null)
     setErrorKey(null)
-    addInFlight(1)
-    let pending: Promise<T>
-    try {
-      pending = fetcher()
-    } catch (err) {
-      addInFlight(-1)
-      throw err
+    const pendingKey = opts.coalescePending && memoKey ? `${loadMemoEpoch}|${memoKey}` : null
+    let pending = pendingKey ? pendingByKey.current.get(pendingKey) : undefined
+    if (!pending) {
+      addInFlight(1)
+      try {
+        pending = codeburn?.onDataChanged && memoKey
+          ? sharedPolledRequest(memoKey, fetcher)
+          : fetcher()
+      } catch (err) {
+        addInFlight(-1)
+        throw err
+      }
+      const tracked = pending
+      let counted = true
+      const finishFlight = () => {
+        if (!counted) return
+        counted = false
+        flightReleases.current.delete(finishFlight)
+        addInFlight(-1)
+      }
+      flightReleases.current.add(finishFlight)
+      if (pendingKey) pendingByKey.current.set(pendingKey, tracked)
+      void tracked.then(() => {
+        finishFlight()
+        if (pendingKey && pendingByKey.current.get(pendingKey) === tracked) pendingByKey.current.delete(pendingKey)
+      }, () => {
+        finishFlight()
+        if (pendingKey && pendingByKey.current.get(pendingKey) === tracked) pendingByKey.current.delete(pendingKey)
+      })
     }
+    activeRequest.current = pending
+    if (codeburn?.onDataChanged && memoKey) {
+      const consumers = sharedConsumers.get(pending) ?? new Set<symbol>()
+      consumers.add(consumer.current)
+      sharedConsumers.set(pending, consumers)
+      const release = () => { consumers.delete(consumer.current); if (!consumers.size) sharedConsumers.delete(pending) }
+      void pending.then(release, release)
+    }
+    void pending.then(() => { if (activeRequest.current === pending) activeRequest.current = null }, () => { if (activeRequest.current === pending) activeRequest.current = null })
     pending
       .then(result => {
         if (epochRef.current !== epoch || memoEpoch !== loadMemoEpoch) return
@@ -468,16 +586,25 @@ export function usePolled<T>(
         // keeps the complete numbers and says indexing is still running.
         if (!isCompleteReport(result) && completeRef.current && dataKeyRef.current === (memoKey ?? null)) {
           setDegraded(result)
+          setIncompleteRevision(n => n + 1)
           return
         }
-        setDegraded(null)
+        if (!isCompleteReport(result) && opts.retryIncomplete && codeburn?.onDataChanged) {
+          setDegraded(result)
+          setIncompleteRevision(n => n + 1)
+        } else {
+          setDegraded(null)
+        }
+        if (isCompleteReport(result)) incompleteRetries.current = 0
         setData(result)
         setDataKey(memoKey ?? null)
         dataKeyRef.current = memoKey ?? null
         completeRef.current = isCompleteReport(result)
         const at = Date.now()
-        setLastSuccessAt(at)
-        lastSuccessRef.current = at
+        if (isCompleteReport(result)) {
+          setLastSuccessAt(at)
+          lastSuccessRef.current = at
+        }
         if (memoKey) memoSet(memoKey, result)
       })
       .catch(err => {
@@ -486,7 +613,6 @@ export function usePolled<T>(
         setErrorKey(memoKey ?? null)
       })
       .finally(() => {
-        addInFlight(-1)
         if (epochRef.current !== epoch) return
         setLoading(false)
         setSwitching(false)
@@ -495,7 +621,7 @@ export function usePolled<T>(
     // `memoKey` are prepended so flipping the gate / key re-creates load and
     // fires immediately.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, memoKey, ...deps])
+  }, [enabled, memoKey, opts.coalescePending, opts.retryIncomplete, ...deps])
 
   // FETCHING. Mount, and every change of the fetcher itself (deps, `enabled`,
   // `memoKey`). Deliberately NOT keyed on the cadence: changing how OFTEN to
@@ -509,8 +635,21 @@ export function usePolled<T>(
       // Retire this generation so an in-flight fetch can't resolve into state
       // after unmount or a deps change.
       epochRef.current++
+      if (codeburn?.onDataChanged) {
+        pendingByKey.current.clear()
+        for (const release of [...flightReleases.current]) release()
+      }
+      const pending = activeRequest.current
+      if (memoKey && pending) {
+        const consumers = sharedConsumers.get(pending)
+        consumers?.delete(consumer.current)
+        if (consumers?.size === 0) {
+          sharedConsumers.delete(pending)
+          if (sharedPending.get(memoKey) === pending) sharedPending.delete(memoKey)
+        }
+      }
     }
-  }, [load])
+  }, [load, memoKey])
 
   // TIMING. Arms (and re-arms) the interval and the visibility gate. Re-running
   // this on a cadence change restarts the timer at the new interval without
@@ -546,7 +685,71 @@ export function usePolled<T>(
     }
   }, [load, intervalMs])
 
+  // A partial result can be transient. A consumed unverified prefetch gets
+  // one immediate foreground attempt even in Manual; later retries follow the
+  // normal cadence policy and all retries remain bounded.
+  useEffect(() => {
+    if (!codeburn?.onDataChanged || !opts.retryIncomplete || !enabled || !degraded || loading || incompleteRetries.current >= (opts.retryIncompleteMax ?? 3)) return
+    const prefetched = typeof degraded === 'object' && (degraded as { fromPrefetch?: boolean }).fromPrefetch === true
+    if (intervalMs == null && !prefetched) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const schedule = () => {
+      if (timer != null || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+      timer = setTimeout(() => { timer = null; incompleteRetries.current++; load() }, prefetched ? 0 : (opts.retryIncompleteDelayMs ?? 1000))
+    }
+    document.addEventListener('visibilitychange', schedule)
+    schedule()
+    return () => { if (timer != null) clearTimeout(timer); document.removeEventListener('visibilitychange', schedule) }
+  }, [degraded, enabled, incompleteRevision, intervalMs, load, loading, opts.retryIncomplete, opts.retryIncompleteMax, opts.retryIncompleteDelayMs])
+
+  // Merge bursts and defer an event that arrives during a request until that
+  // request has finished. Hidden windows catch up on return; Manual stays manual.
+  useEffect(() => {
+    if (!enabled || !opts.subscribeChanges || intervalMs == null || !codeburn?.onDataChanged) return
+    let dirty: 'local' | 'mirror' | null = null
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let dueAt = 0
+    let lastEventLoad = 0
+    const drain = () => {
+      timer = null
+      if (stopped || !dirty || document.visibilityState === 'hidden') return
+      const pending = activeRequest.current
+      if (pending) {
+        void pending.then(schedule, schedule)
+        return
+      }
+      dirty = null
+      lastEventLoad = Date.now()
+      load()
+    }
+    const schedule = () => {
+      if (stopped || !dirty) return
+      // Local transcripts can stream continuously. A mirror publication
+      // already represents a batch and can advance a pending local refresh.
+      const now = Date.now()
+      const next = Math.max(now + 200, lastEventLoad + (dirty === 'mirror' ? 1000 : 5000))
+      if (timer != null && dueAt <= next) return
+      if (timer != null) clearTimeout(timer)
+      dueAt = next
+      timer = setTimeout(drain, next - now)
+    }
+    const unsubscribe = codeburn.onDataChanged(event => {
+      if (dirty !== 'mirror') dirty = event.source
+      schedule()
+    })
+    const visible = () => { if (document.visibilityState === 'visible' && dirty) schedule() }
+    document.addEventListener('visibilitychange', visible)
+    return () => {
+      stopped = true
+      if (timer != null) clearTimeout(timer)
+      document.removeEventListener('visibilitychange', visible)
+      unsubscribe()
+    }
+  }, [enabled, intervalMs, load, opts.subscribeChanges])
+
   const refresh = useCallback(() => {
+    incompleteRetries.current = 0
     load()
   }, [load])
 
@@ -561,9 +764,10 @@ export function usePolled<T>(
   const renderedDataKey = keyMismatch ? (renderMemo ? memoKey : null) : dataKey
   // A durable entry dates from an earlier app run, so it stamps no refresh time
   // here either — same rule as `polledMemoTimestamp`.
-  const renderedLastSuccessAt = keyMismatch && renderMemo ? (renderMemo.durable ? null : renderMemo.at) : lastSuccessAt
-  const renderedLoading = keyMismatch ? true : loading
-  const renderedSwitching = keyMismatch ? renderMemo !== undefined : switching
+  const renderedLastSuccessAt = keyMismatch ? (renderMemo && !renderMemo.durable && isCompleteReport(renderMemo.value) ? renderMemo.at : null) : lastSuccessAt
+  const inactiveDesktop = !enabled && !!codeburn?.onDataChanged
+  const renderedLoading = inactiveDesktop ? false : keyMismatch ? true : loading
+  const renderedSwitching = inactiveDesktop ? false : keyMismatch ? renderMemo !== undefined : switching
   const renderedError = memoKey !== undefined && errorKey !== memoKey ? null : error
 
   return {
@@ -573,7 +777,7 @@ export function usePolled<T>(
     loading: renderedLoading,
     // A refused partial means the producer is still working, which reads as
     // in-flight to every consumer of `switching`.
-    switching: renderedSwitching || (keyMismatch ? false : degraded !== null),
+    switching: !inactiveDesktop && (renderedSwitching || (!codeburn?.onDataChanged && (keyMismatch ? false : degraded !== null))),
     lastSuccessAt: renderedLastSuccessAt,
     degraded: keyMismatch ? null : degraded,
     refresh,

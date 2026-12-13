@@ -19,6 +19,7 @@ import {
   closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
+import { execFileSync } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 
 export type TraySettingsFile = 'app' | 'dock'
@@ -129,7 +130,7 @@ const LOCK_POLL_MS = 50
 const LOCK_WAIT_MS = 2_000
 const LOCK_STALE_MS = 30_000
 
-export type TrayLockOptions = { waitMs?: number; pollMs?: number; staleMs?: number }
+export type TrayLockOptions = { waitMs?: number; pollMs?: number; staleMs?: number; protectLive?: boolean }
 
 function lockPathFor(target: string): string {
   const stem = basename(target).replace(/\.json$/, '')
@@ -152,17 +153,31 @@ function holderAlive(pid: number): boolean {
   catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM' }
 }
 
-function lockAbandoned(lockPath: string, staleMs: number): boolean {
+export function processStartIdentity(pid: number): string | undefined {
+  try {
+    const value = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 1000 }).trim()
+    return value || undefined
+  } catch { return undefined }
+}
+
+function lockAbandoned(lockPath: string, staleMs: number, protectLive = false): boolean {
   let mtimeMs: number
   try { mtimeMs = statSync(lockPath).mtimeMs }
   catch { return false } // vanished between the failed create and this check; just retry create
-  if (Date.now() - mtimeMs > staleMs) return true
   let pid: number | undefined
+  let start: string | undefined
   try {
-    const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown }
+    const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown; start?: unknown }
     if (typeof parsed?.pid === 'number') pid = parsed.pid
+    if (typeof parsed?.start === 'string') start = parsed.start
   } catch { /* empty or unparseable body: only the age gate can free it */ }
-  return pid !== undefined && pid !== process.pid && !holderAlive(pid)
+  if (protectLive && pid !== undefined && start) {
+    const current = processStartIdentity(pid)
+    if (current && current !== start) return true
+  }
+  if (protectLive && !start) return (pid !== undefined && !holderAlive(pid)) || Date.now() - mtimeMs > staleMs
+  if (pid !== undefined && holderAlive(pid)) return !protectLive && Date.now() - mtimeMs > staleMs
+  return pid !== undefined || Date.now() - mtimeMs > staleMs
 }
 
 /**
@@ -182,7 +197,7 @@ function lockAbandoned(lockPath: string, staleMs: number): boolean {
  *
  * Returns whether the caller should retry the exclusive create at once.
  */
-function reclaimAbandoned(lockPath: string, staleMs: number): boolean {
+function reclaimAbandoned(lockPath: string, staleMs: number, protectLive = false): boolean {
   const takeoverPath = `${lockPath}.takeover`
   let fd: number
   try {
@@ -191,14 +206,14 @@ function reclaimAbandoned(lockPath: string, staleMs: number): boolean {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
     // Somebody else is reclaiming, or a dead reclaimer left this behind. The lock itself is
     // never touched from here; the most this does is free the takeover file for a later try.
-    if (lockAbandoned(takeoverPath, staleMs)) {
+    if (lockAbandoned(takeoverPath, staleMs, protectLive)) {
       try { unlinkSync(takeoverPath) } catch { /* already gone */ }
     }
     return false
   }
   try {
     try { writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() })) } catch { /* advisory */ }
-    if (!lockAbandoned(lockPath, staleMs)) return false
+    if (!lockAbandoned(lockPath, staleMs, protectLive)) return false
     try { unlinkSync(lockPath) } catch { return false }
     return true
   } finally {
@@ -216,9 +231,12 @@ export function acquireTrayFileLock(target: string, options: TrayLockOptions = {
   const waitMs = options.waitMs ?? LOCK_WAIT_MS
   const pollMs = options.pollMs ?? LOCK_POLL_MS
   const staleMs = options.staleMs ?? LOCK_STALE_MS
+  const protectLive = options.protectLive ?? false
   mkdirSync(dirname(target), { recursive: true })
   const lockPath = lockPathFor(target)
-  const body = JSON.stringify({ pid: process.pid, at: Date.now() })
+  const start = protectLive ? processStartIdentity(process.pid) : undefined
+  if (protectLive && !start) throw new Error('Cannot identify lock owner')
+  const body = JSON.stringify({ pid: process.pid, at: Date.now(), ...(start ? { start } : {}) })
   const deadline = Date.now() + waitMs
   for (;;) {
     let fd: number
@@ -229,7 +247,7 @@ export function acquireTrayFileLock(target: string, options: TrayLockOptions = {
       // A successful reclaim means the holder was genuinely abandoned and this process won the
       // right to remove its lock; retry the create at once. Anything else (a live holder, a
       // contender already reclaiming, an unlink that failed) falls through to the wait.
-      if (lockAbandoned(lockPath, staleMs) && reclaimAbandoned(lockPath, staleMs)) continue
+      if (lockAbandoned(lockPath, staleMs, protectLive) && reclaimAbandoned(lockPath, staleMs, protectLive)) continue
       if (Date.now() >= deadline) {
         throw new Error(
           `could not lock ${basename(lockPath)} within ${waitMs}ms; another process is writing ` +

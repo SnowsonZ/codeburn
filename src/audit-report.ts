@@ -1,5 +1,6 @@
+import { addSpeedUsage, type SpeedBreakdown } from './speed-usage.js'
 import { behavioralCallWeight } from './behavioral-weight.js'
-import { billableOutputTokens, cacheWriteCostPerToken, fallbackRawModelDisplayName, getModelCosts, getShortModelName, pricingModelAt, sanitizeModelForDisplay, tieredCostsFor, type ModelCosts } from './models.js'
+import { billableOutputTokens, emptyCostComponents, type CostComponents, fallbackRawModelDisplayName, getModelCosts, getShortModelName, pricingModelAt, sanitizeModelForDisplay, type ModelCosts } from './models.js'
 import { getProvider } from './providers/index.js'
 import { formatCost, formatTokens } from './format.js'
 import { renderTable, type TableColumn } from './text-table.js'
@@ -34,17 +35,8 @@ export type AuditRow = {
   }
   // Per-token rates used for pricing; null when the model has no pricing entry.
   rates: ModelCosts | null
-  // Cost split by component (displayed tokens x rate), plus the recomputed
-  // total. recomputedTotalUSD should track attributedCostUSD; a gap points at
-  // fast-mode multipliers or the 1-hour cache rate that calculateCost applies.
-  cost: {
-    input: number
-    output: number
-    cacheWrite: number
-    cacheRead: number
-    webSearch: number
-    recomputedTotalUSD: number
-  }
+  cost: CostComponents
+  speedBreakdown: SpeedBreakdown
   // The cost codeburn actually attributed to these calls (sum of call.costUSD).
   attributedCostUSD: number
 }
@@ -57,10 +49,8 @@ export async function aggregateAudit(projects: ProjectSummary[]): Promise<AuditR
     attributedCostUSD: number
     cacheReadDisplayed: number
     raw: AuditRow['raw']
-    /** Per-call recomputed components, each priced with THAT call's tier swap —
-     *  a (provider, model) bucket's summed tokens must never cross the
-     *  per-call 272k threshold on their own (review: a $4,979 phantom gap). */
-    recomputed: { input: number, output: number, cacheWrite: number, cacheRead: number, webSearch: number }
+    recomputed: CostComponents
+    speedBreakdown: SpeedBreakdown
     /** Resolved rates for the bucket's model, fetched once per bucket. */
     rates: ModelCosts | null
   }
@@ -81,7 +71,8 @@ export async function aggregateAudit(projects: ProjectSummary[]): Promise<AuditR
               calls: 0,
               attributedCostUSD: 0,
               cacheReadDisplayed: 0,
-              recomputed: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, webSearch: 0 },
+              recomputed: emptyCostComponents(),
+              speedBreakdown: {},
               rates: null,
               raw: {
                 inputTokens: 0,
@@ -109,26 +100,7 @@ export async function aggregateAudit(projects: ProjectSummary[]): Promise<AuditR
           const cacheReadForCall = Math.max(u.cacheReadInputTokens, u.cachedInputTokens)
           bucket.cacheReadDisplayed += cacheReadForCall
           bucket.attributedCostUSD += call.costUSD
-          // Recompute per call through the same tier swap calculateCost applies
-          // (prompt tokens = input + cache read + cache write of THIS call), so a
-          // long-context request shows the rates that priced it while a bucket
-          // of small calls never crosses the threshold on the sum. Fast-mode
-          // and the 1-hour cache-write rate remain visible gaps on purpose.
-          // A dated alias (codex-auto-review) prices each call by its own date;
-          // the row's `rates` show the forward default.
-          const pricingModel = pricingModelAt(bucket.model, call.timestamp)
-          const rates = pricingModel === bucket.model ? bucket.rates : getModelCosts(pricingModel)
-          if (rates) {
-            const promptTokens = u.inputTokens + cacheReadForCall + u.cacheCreationInputTokens
-            const tiered = tieredCostsFor(pricingModel, rates, promptTokens, bucket.provider)
-            const outputForCall = billableOutputTokens(bucket.provider, u.outputTokens, u.reasoningTokens)
-            bucket.recomputed.input += u.inputTokens * tiered.inputCostPerToken
-            bucket.recomputed.output += outputForCall * tiered.outputCostPerToken
-            bucket.recomputed.cacheWrite += u.cacheCreationInputTokens * cacheWriteCostPerToken(pricingModel, tiered)
-            bucket.recomputed.cacheRead += cacheReadForCall * tiered.cacheReadCostPerToken
-            // Web search never participates in a tier; keep it on the base row.
-            bucket.recomputed.webSearch += u.webSearchRequests * rates.webSearchCostPerRequest
-          }
+          addSpeedUsage(bucket.speedBreakdown, call, bucket.recomputed)
           // Supplementary accounting calls keep their tokens and cost above but are not
           // distinct requests, so they add no call weight (see behavioral-weight.ts).
           bucket.calls += behavioralCallWeight(call)
@@ -164,14 +136,6 @@ export async function aggregateAudit(projects: ProjectSummary[]): Promise<AuditR
       cacheWriteTokens: bucket.raw.cacheCreationInputTokens,
       cacheReadTokens: bucket.cacheReadDisplayed,
     }
-    const cost = {
-      input: bucket.recomputed.input,
-      output: bucket.recomputed.output,
-      cacheWrite: bucket.recomputed.cacheWrite,
-      cacheRead: bucket.recomputed.cacheRead,
-      webSearch: bucket.recomputed.webSearch,
-      recomputedTotalUSD: bucket.recomputed.input + bucket.recomputed.output + bucket.recomputed.cacheWrite + bucket.recomputed.cacheRead + bucket.recomputed.webSearch,
-    }
     const rates = bucket.rates
     rows.push({
       provider: bucket.provider,
@@ -182,7 +146,8 @@ export async function aggregateAudit(projects: ProjectSummary[]): Promise<AuditR
       raw: bucket.raw,
       displayed,
       rates,
-      cost,
+      cost: bucket.recomputed,
+      speedBreakdown: bucket.speedBreakdown,
       attributedCostUSD: bucket.attributedCostUSD,
     })
   }
@@ -244,9 +209,9 @@ export function renderAuditTable(rows: AuditRow[]): string {
   const legend = [
     '',
     'Columns are the raw token fields each provider records. codeburn then normalizes for pricing:',
-    '  - Reason folds into Output (priced output = output + reasoning), except copilot, whose reasoning is already inside its output',
+    '  - Output includes reasoning once, using the reporting rules for each provider.',
     '  - Cache rd = max(Anthropic cacheReadInput, OpenAI cached), since providers fill one or both',
-    '  - Cache wr is priced at 1.25x the input rate, Cache rd at 0.1x, when a model omits explicit cache rates',
+    '  - Costs use per-call tiers and cache rates. Fast premium is shown separately in the JSON breakdown.',
     'Use --format json for per-component cost, the rates applied, and both raw cache-read fields.',
   ].join('\n')
   return table + '\n' + legend

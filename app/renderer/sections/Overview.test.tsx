@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -195,6 +198,104 @@ describe('Overview', () => {
     __resetGeneration()
   })
 
+  it('shows Fast shares of observed calls, tokens and cost and keeps the premium inside spend', () => {
+    const payload = makePayload(new Date())
+    Object.assign(payload.current, { calls: 10, cost: 50, inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+      speedBreakdown: { standard: { calls: 6, tokens: 700, costUSD: 30 }, fast: { calls: 4, tokens: 300, costUSD: 20, premiumUSD: 10 } } })
+    const { container } = render(<OverviewContent period="week" provider="all" overview={polled(payload)} ready={false} />)
+    const summary = screen.getByRole('region', { name: 'Fast mode' })
+    expect(summary).toHaveTextContent('40%')
+    expect(summary).toHaveTextContent('30%')
+    expect(summary).toHaveTextContent('$20.00')
+    expect(summary).toHaveTextContent('$10.00')
+    expect(container.querySelector('.ov-hero-num')).toHaveTextContent('$50.00')
+  })
+
+  it('shows model families and keeps unknown model names separate from pricing gaps', () => {
+    const payload = makePayload(new Date())
+    payload.current.accountUsage = [
+      { id: 'family:glm', label: 'GLM', provider: 'model', calls: 31, tokens: 6000, costUSD: 1.15, tools: [
+        { provider: 'hermes', calls: 25, tokens: 5000, costUSD: 1.04 },
+        { provider: 'zcode', calls: 6, tokens: 1000, costUSD: 0.11 },
+      ] },
+      { id: 'family:unknown', label: 'Unknown', provider: 'model', calls: 1, tokens: 30, costUSD: 0,
+        tools: [{ provider: 'claude', calls: 1, tokens: 30, costUSD: 0 }] },
+    ]
+    render(<OverviewContent period="today" provider="all" overview={polled(payload)} ready={false} />)
+    const card = within(screen.getByRole('region', { name: 'Usage by model family' }))
+    expect(card.getByText('Unknown model')).toBeInTheDocument()
+    expect(card.queryByText('Pending pricing')).not.toBeInTheDocument()
+    fireEvent.click(card.getByRole('button', { name: /GLM/ }))
+    expect(card.getByText('$0.11')).toBeInTheDocument()
+    expect(card.getByText('$1.04')).toBeInTheDocument()
+  })
+
+  it('expands a single account into tool totals without another request and distinguishes pending charges', () => {
+    const payload = makePayload(new Date())
+    payload.current.accountUsage = [
+      { id: 'a', label: 'MiniMax', provider: 'minimax', calls: 8, tokens: 6000, costUSD: 34, tools: [
+        { provider: 'codex', calls: 6, tokens: 5000, costUSD: 30 },
+        { provider: 'pi', calls: 2, tokens: 1000, costUSD: 4 },
+      ] },
+      { id: 'local:models', label: 'Local models', provider: 'local', calls: 1, tokens: 120, costUSD: 0, unpricedCalls: 1,
+        tools: [{ provider: 'opencode', calls: 1, tokens: 120, costUSD: 0, unpricedCalls: 1 }] },
+    ]
+    render(<OverviewContent period="week" provider="all" overview={polled(payload)} ready={false} />)
+    const card = within(screen.getByRole('region', { name: 'Usage by account' }))
+    expect(card.getByText('$34.00')).toBeInTheDocument()
+    expect(card.getByText('Pending pricing')).toBeInTheDocument()
+    const button = card.getByRole('button', { name: /MiniMax/ })
+    fireEvent.click(button)
+    expect(card.getByText('$30.00')).toBeInTheDocument()
+    expect(card.getByText('$4.00')).toBeInTheDocument()
+    expect(card.getByText('Pi')).toBeInTheDocument()
+    fireEvent.click(button)
+    expect(card.queryByText('$4.00')).toBeNull()
+    expect(getOverview).not.toHaveBeenCalled()
+  })
+
+  it('leaves the spacing above and below Fast mode to the overview grid', () => {
+    const styles = join(dirname(fileURLToPath(import.meta.url)), '../styles')
+    const payload = makePayload(new Date())
+    payload.current.speedBreakdown = { fast: { calls: 1, tokens: 300, costUSD: 20, premiumUSD: 10 } }
+    render(<>
+      <style>{readFileSync(join(styles, 'indigo.css'), 'utf8')}</style>
+      <style>{readFileSync(join(styles, 'plain.css'), 'utf8')}</style>
+      <OverviewContent period="week" provider="all" overview={polled(payload)} ready={false} />
+    </>)
+    const card = screen.getByRole('region', { name: 'Fast mode' })
+    const style = getComputedStyle(card)
+    expect(getComputedStyle(card.parentElement!).gap).toBe('12px')
+    expect(style.marginTop).toBe('0px')
+    expect(style.marginBottom).toBe('0px')
+  })
+
+  it('makes the Fast denominator visible when only some of the period still has line items', () => {
+    const payload = makePayload(new Date())
+    Object.assign(payload.current, { calls: 20, cost: 80, speedBreakdown: {
+      standard: { calls: 6, tokens: 700, costUSD: 30 }, fast: { calls: 4, tokens: 300, costUSD: 20, premiumUSD: 10 },
+    } })
+    render(<OverviewContent period="week" provider="all" overview={polled(payload)} ready={false} />)
+    const summary = screen.getByRole('region', { name: 'Fast mode' })
+    expect(summary).toHaveTextContent('40%')
+    expect(summary).toHaveTextContent('10 / 20 calls')
+  })
+
+  it('does not claim zero spend when a model is still waiting for pricing', () => {
+    const payload = makePayload(new Date())
+    Object.assign(payload.current, { calls: 12, cost: 0,
+      topModels: [{ name: 'unknown', calls: 12, cost: 0, inputTokens: 9000 }],
+      unpricedModels: [{ model: 'unknown', calls: 12, tokens: 9000 }],
+      speedBreakdown: {
+        fast: { calls: 12, tokens: 9000, costUSD: 0, premiumUSD: null, unpricedCalls: 12, unpricedTokens: 9000 },
+      },
+    })
+    const { container } = render(<OverviewContent period="week" provider="all" overview={polled(payload)} ready={false} />)
+    expect(container.querySelector('.ov-hero-num')).toHaveTextContent('Pending pricing')
+    expect(container.querySelector('.ov-models tbody')).toHaveTextContent('Pending pricing')
+    expect(screen.getByRole('region', { name: 'Fast mode' })).not.toHaveTextContent('$0.00')
+  })
+
   it('counts the streak from yesterday when today has no spend yet', async () => {
     const now = new Date()
     const daily = consecutiveDays(now, 12, index => (index === 11 ? 0 : 5))
@@ -223,7 +324,7 @@ describe('Overview', () => {
     const kpis = screen.getByLabelText('Key performance indicators')
     expect(within(kpis).getAllByText('74%')).toHaveLength(1)
     expect(within(kpis).getAllByText('63%')).toHaveLength(1)
-    expect(within(kpis).getByText('$84.20')).toBeInTheDocument()
+    expect(await within(kpis).findByText('$84.20')).toBeInTheDocument()
     expect(within(kpis).getByLabelText('Efficiency grade B')).toHaveTextContent('B')
     expect(kpis.querySelector(':scope > .ov-efficiency')).toBeInTheDocument()
     expect(kpis.querySelector('.ov-efficiency.ov-card')).not.toBeInTheDocument()
@@ -323,9 +424,9 @@ describe('Overview', () => {
   })
 
   it.each([
-    ['marks', 12.4, '~$312.40'],
-    ['does not mark', 2, '$312.40'],
-  ])('%s the hero total by the shared 1%% estimated rule', async (_label, estimatedCostUSD, shown) => {
+    ['above', 12.4, '$312.40'],
+    ['below', 2, '$312.40'],
+  ])('shows a single plain total %s the old estimate threshold', async (_label, estimatedCostUSD, shown) => {
     const payload = makePayload(new Date())
     payload.current.providerDetails = [
       { id: 'claude', label: 'Claude', cost: 300 - estimatedCostUSD },
@@ -339,7 +440,7 @@ describe('Overview', () => {
     await waitFor(() => expect(container.querySelector('.ov-hero-num')).toHaveTextContent(new RegExp(`^${shown.replace(/[$.]/g, '\\$&')}$`)))
   })
 
-  it.each(['poll', 'period switch'] as const)('survives estimate-marker changes during a %s (#1760)', (change) => {
+  it.each(['poll', 'period switch'] as const)('keeps the plain total and token tooltip during a %s (#1760)', (change) => {
     const payload = makePayload(new Date())
     const estimated = {
       ...payload,
@@ -357,10 +458,10 @@ describe('Overview', () => {
     const period = change === 'period switch' ? 'week' : '30days'
     rerender(<OverviewContent period={period} provider="all" overview={polled(estimated)} />)
     const hero = container.querySelector('.ov-hero-num')!
-    expect(hero).toHaveTextContent(/^~\$320\.00$/)
-    // The original outer trigger still anchors the token/estimate popover.
+    expect(hero).toHaveTextContent(/^\$320\.00$/)
+    // The original outer trigger still anchors the token popover.
     fireEvent.focus(hero)
-    expect(screen.getByRole('tooltip')).toHaveTextContent(/estimated/i)
+    expect(screen.getByRole('tooltip')).not.toHaveTextContent(/estimated/i)
     fireEvent.blur(hero)
 
     rerender(<OverviewContent period="30days" provider="all" overview={polled(payload)} />)
@@ -403,7 +504,7 @@ describe('Overview', () => {
     expect(await screen.findByLabelText('Efficiency grade B')).toHaveTextContent('B')
     const outcome = screen.getByText('Cost per outcome').closest('.ov-panel')
     expect(outcome).not.toBeNull()
-    expect(within(outcome as HTMLElement).getByText('$25.00')).toBeInTheDocument()
+    expect(await within(outcome as HTMLElement).findByText('$25.00')).toBeInTheDocument()
     expect(within(outcome as HTMLElement).getByText('$40.00')).toBeInTheDocument()
     // The weekday-spike anomaly is absorbed into the Signals card as a risk.
     const signals = screen.getByLabelText('Coaching signals')
@@ -704,6 +805,21 @@ describe('Overview', () => {
     expect(within(rows[1] as HTMLElement).getAllByText('—')).toHaveLength(1)
   })
 
+  it('aggregates available daily model cache counts and marks mixed legacy data unavailable', async () => {
+    const payload = makePayload(new Date())
+    for (const day of payload.history.daily) {
+      for (const model of day.topModels) {
+        model.cacheReadTokens = 1000
+        model.cacheWriteTokens = 10
+      }
+    }
+    delete payload.history.daily[0].topModels[1].cacheReadTokens
+    render(<OverviewContent period="30days" provider="all" overview={polled(payload)} />)
+    const rows = within(await screen.findByRole('table', { name: 'Models this period' })).getAllByRole('row')
+    expect(rows[1]).toHaveTextContent('30K')
+    expect(rows[2]).toHaveTextContent('—')
+  })
+
   it('suppresses the week-over-week signal and MTD card for a custom range', async () => {
     const now = new Date()
     const overview = polled(makePayload(now))
@@ -881,7 +997,8 @@ describe('Overview', () => {
     // A fresh 30days generation: its total and its models come from one pass.
     const fresh = makePayload(now)
     fresh.periodTotals = { '30days': { cost: 500, calls: 9000 } }
-    fresh.current = { ...fresh.current, cost: 500, calls: 9000, topModels: [
+    fresh.current = { ...fresh.current, cost: 500, calls: 9000,
+      speedBreakdown: { fast: { calls: 9000, costUSD: 500, tokens: 5000, premiumUSD: 250 } }, topModels: [
       { name: 'gen-opus', cost: 400, savingsUSD: 0, savingsBaselineModel: '', calls: 200 },
       { name: 'gen-haiku', cost: 100, savingsUSD: 0, savingsBaselineModel: '', calls: 50 },
     ] }
@@ -902,6 +1019,7 @@ describe('Overview', () => {
     expect(within(container.querySelector('.ov-hero-main') as HTMLElement).getByText('$500.00')).toBeInTheDocument()
     const table = within(container.querySelector('.ov-models') as HTMLElement)
     expect(table.getByText('gen-opus')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Fast mode' })).toHaveTextContent('$250.00')
     expect(table.queryByText('stale-sonnet')).not.toBeInTheDocument()
   })
 
@@ -941,7 +1059,8 @@ describe('Overview', () => {
     const daily = consecutiveDays(now, 800, index => (index === 100 ? 500 : index >= 700 && index <= 706 ? 85 : 5))
     const payload = { ...makePayload(now), history: { daily } }
 
-    const { container } = render(<OverviewContent period="lifetime" provider="all" overview={polled(payload)} />)
+    const onInvestigate = vi.fn()
+    const { container } = render(<OverviewContent period="lifetime" provider="all" overview={polled(payload)} onInvestigate={onInvestigate} />)
 
     const bars = Array.from(container.querySelectorAll('.chart .col')) as HTMLElement[]
     const drawn = bars.reduce((total, bar) => total + Number(bar.dataset.cost), 0)
@@ -956,8 +1075,22 @@ describe('Overview', () => {
     // A week's sum is never presented against one date.
     const peakBar = bars.find(bar => Number(bar.dataset.cost) === 595) as HTMLElement
     expect(peakBar.getAttribute('aria-label')).toMatch(/^\d{4}-\d{2}-\d{2} to \d{4}-\d{2}-\d{2}: \$595\.00/)
+    fireEvent.click(peakBar)
+    expect(onInvestigate).toHaveBeenCalledWith(expect.objectContaining({ filters: expect.objectContaining({ days: daily.slice(700, 707).map(day => day.date) }) }))
     fireEvent.mouseEnter(peakBar, { clientX: 10, clientY: 10 })
     expect(document.querySelector('.chart-tip-d')).toHaveTextContent(' to ')
+  })
+
+  it('opens the expensive session on its own device', async () => {
+    const payload = makePayload(new Date())
+    payload.current.topSessions = [{ project: 'display', projectKey: '/work/kit', sessionId: 'same', provider: 'claude', device: { id: 'device-b', name: 'private-name' }, cost: 5, savingsUSD: 0, calls: 1, date: '2026-09-10' }]
+    const onInvestigate = vi.fn()
+    render(<OverviewContent period="30days" provider="all" overview={polled(payload)} onInvestigate={onInvestigate} />)
+    fireEvent.click(await screen.findByText('display'))
+    expect(onInvestigate).toHaveBeenCalledWith({
+      filters: expect.objectContaining({ sessions: [{ provider: 'claude', sessionId: 'same', deviceId: 'device-b' }] }),
+      sessionId: 'claude\u0000/work/kit\u0000same\u0000device-b',
+    })
   })
 
   it('keeps local hero totals when scope is local even if a combined payload is present', async () => {
@@ -1170,7 +1303,7 @@ describe('Overview', () => {
     // Cost per outcome sources raw-USD yield values: $/commit = 150/6 = 25 → €22.50,
     // $/productive session = 120/3 = 40 → €36.00 (rate applied exactly once).
     const outcome = (await screen.findByText('Cost per outcome')).closest('.ov-panel') as HTMLElement
-    expect(within(outcome).getByText('€22.50')).toBeInTheDocument()
+    expect(await within(outcome).findByText('€22.50')).toBeInTheDocument()
     expect(within(outcome).getByText('€36.00')).toBeInTheDocument()
   })
 
@@ -1208,7 +1341,7 @@ describe('Overview', () => {
     expect(screen.getByText('exact Aug 26 at 2:30 PM')).toBeInTheDocument()
   })
 
-  it('suppresses only the persisted-headline handoff, not later filter animations', () => {
+  it('suppresses the snapshot handoff and period switches but preserves other filter animations', () => {
     const now = new Date(2026, 7, 28, 10, 0, 0)
     const payload = makePayload(now)
     const snapshot: OverviewHeadlineSnapshot = {
@@ -1241,6 +1374,15 @@ describe('Overview', () => {
     expect(container.querySelector('[data-countup-animation]')).toHaveAttribute('data-countup-animation', 'suppressed')
 
     rerender(<OverviewContent period="week" provider="all" overview={polled(payload)} headlineSnapshot={snapshot} />)
+    expect(container.querySelector('[data-countup-animation]')).toHaveAttribute('data-countup-animation', 'suppressed')
+    expect(container.querySelector('.ov-hero-num span')).toHaveTextContent('$312.40')
+
+    rerender(<OverviewContent period="week" provider="claude" overview={polled(payload)} />)
+    expect(container.querySelector('[data-countup-animation]')).toHaveAttribute('data-countup-animation', 'enabled')
+  })
+
+  it('keeps the initial hero count-up enabled', () => {
+    const { container } = render(<OverviewContent period="30days" overview={polled(makePayload(new Date()))} />)
     expect(container.querySelector('[data-countup-animation]')).toHaveAttribute('data-countup-animation', 'enabled')
   })
 })
@@ -1366,6 +1508,43 @@ describe('Overview refresh tiers', () => {
   afterEach(() => {
     vi.useRealTimers()
     __resetGeneration()
+  })
+
+  it('waits for a complete selected overview and pauses secondary work during a transition', async () => {
+    getOptimizeSnapshot.mockResolvedValue(snapshot({ findingCount: 1, savingsUSD: 31.5, topFindings: [] }))
+    const payload = makePayload(new Date())
+    const pending = { ...polled(payload), data: null, loading: true }
+    const { rerender } = render(<OverviewContent period="week" overview={pending} />)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    expect(getActReport).not.toHaveBeenCalled()
+    expect(getYield).not.toHaveBeenCalled()
+    expect(getOptimizeSnapshot).not.toHaveBeenCalled()
+
+    const partial = { ...payload, hydration: { complete: false, indexedFiles: 1, totalFiles: 2 } }
+    rerender(<OverviewContent period="week" overview={polled(partial)} />)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    expect(getYield).not.toHaveBeenCalled()
+    expect(getOptimizeSnapshot).not.toHaveBeenCalled()
+
+    rerender(<OverviewContent period="week" overview={polled(payload)} />)
+    await waitFor(() => expect(getOptimizeSnapshot).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.getByText('$31.50')).toBeInTheDocument())
+    expect(getYield).toHaveBeenCalledTimes(1)
+    const actCalls = getActReport.mock.calls.length
+    rerender(<OverviewContent period="week" overview={polled(payload)} transitioning refreshToken={1} />)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    expect(getActReport).toHaveBeenCalledTimes(actCalls)
+    expect(getYield).toHaveBeenCalledTimes(1)
+    expect(getOptimizeSnapshot).toHaveBeenCalledTimes(1)
+    expect(screen.getByText('$31.50')).toBeInTheDocument()
+
+    rerender(<OverviewContent period="30days" overview={pending} refreshToken={1} />)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    expect(getYield).toHaveBeenCalledTimes(1)
+    expect(getOptimizeSnapshot).toHaveBeenCalledTimes(1)
+    rerender(<OverviewContent period="30days" overview={polled(payload)} refreshToken={1} />)
+    await waitFor(() => expect(getYield).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(getOptimizeSnapshot).toHaveBeenCalledTimes(2))
   })
 
   it('shows the stored savings with its age, never as a live figure', async () => {

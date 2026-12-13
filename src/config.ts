@@ -3,6 +3,14 @@ import { join } from 'path'
 import { homedir } from 'os'
 import { randomBytes } from 'crypto'
 import { PLAN_PROVIDERS } from './plans.js'
+import type { AccountBackfillRule, AccountRule } from './types.js'
+
+export type HubConfig = {
+  id: string
+  name: string
+  url: string
+  fingerprint?: string
+}
 
 export type PlanId = 'claude-pro' | 'claude-max' | 'claude-max-5x' | 'cursor-pro' | 'supergrok' | 'supergrok-heavy' | 'copilot-pro' | 'copilot-pro-plus' | 'copilot-max' | 'google-ai-pro' | 'google-ai-ultra-5x' | 'google-ai-ultra-20x' | 'custom' | 'none'
 export type PlanProvider = 'claude' | 'codex' | 'cursor' | 'grok' | 'copilot' | 'antigravity' | 'all'
@@ -87,6 +95,30 @@ export type CodeburnConfig = {
   // false stops the automatic download of the Cursor account's own usage
   // export (src/cursor-sync.ts). `codeburn import cursor --sync` still works.
   cursorSync?: boolean
+  // Multi-device hub endpoints (ordered by failover priority; primary is `home`).
+  hubs?: HubConfig[]
+  // Friendly display name for this device (defaults to hostname when omitted).
+  deviceName?: string
+  // Explicit account attribution rules (supports core providers and future opencode/pi).
+  accountRules?: AccountRule[]
+  /** Report grouping by model family or by confirmed account bindings across tools. */
+  billingLinks?: import('./billing-links.js').BillingLinks
+  // Explicitly bounded, device-specific historical attribution. Kept separate
+  // so older versions cannot interpret it as an unbounded account rule.
+  accountBackfillRules?: AccountBackfillRule[]
+  /** Report-only fallback for otherwise unassigned usage with a recorded harness. */
+  harnessAccountFallback?: boolean
+  // User-attested single-account providers; excluded devices retain their
+  // existing explicit attribution rules instead of receiving this fallback.
+  singleAccountProviders?: Partial<Record<'codex' | 'zcode', { id: string; excludeDevices?: string[] }>>
+  /** User-confirmed exact Hermes billing channels to canonical account IDs. */
+  hermesBillingAccounts?: Partial<Record<'zai' | 'openai-codex', string>>
+  /** Explicit local fallback when Antigravity has no verified account identity. */
+  antigravityFallbackAccount?: { id: string; deviceIds: string[] }
+  // Custom display labels keyed by accountId (overrides auto-observed labels).
+  accountAliases?: Record<string, string>
+  // Fallback accountId per (deviceId -> provider -> accountId) when attribution cannot be inferred.
+  deviceDefaultAccounts?: Record<string, Record<string, string>>
 }
 
 // Read synchronously by the aggregator on every period build, so it is set

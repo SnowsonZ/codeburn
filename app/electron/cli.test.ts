@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, isAbsolute, relative, win32, posix } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 // Passthrough spy: lets a test reach the resident child's stdout and feed it chunks.
 vi.mock('node:child_process', async importOriginal => {
@@ -11,7 +12,8 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, spawn: vi.fn(actual.spawn) }
 })
 
-import { spawnCli, spawnCliAction, spawnEnvFor, spawnSpecFor, startServe, killAll, serveUsage, shutdownAll, CliError, cmdShimArgs, escapeForCmd, nodeManagerDirs, notFoundStage, reapOrphanServe, resolveCodeburnPath, resolveTarget } from './cli'
+import { createBridgeHandlers } from './bridge-handlers'
+import { setSourceChangedListener, spawnCli, spawnCliAction, spawnEnvFor, spawnSpecFor, startServe, startHubWhyWorker, killAll, serveUsage, shutdownAll, CliError, cmdShimArgs, escapeForCmd, nodeManagerDirs, notFoundStage, reapOrphanServe, resolveCodeburnPath, resolveTarget } from './cli'
 
 let dir: string
 const originalBin = process.env.CODEBURN_BIN
@@ -967,6 +969,38 @@ describe('resident serve single-flight', { timeout: 30_000 }, () => {
     expect(queuedResult).toMatchObject({ via: 'serve' })
   })
 
+  it('enables desktop reports only for the GUI resident child', async () => {
+    const previous = process.env.CODEBURN_DESKTOP_REPORTS
+    delete process.env.CODEBURN_DESKTOP_REPORTS
+    try {
+      fakeResidentBin()
+      startServe()
+      const resident = vi.mocked(spawn).mock.calls.at(-1)!
+      expect((resident[2] as { env: NodeJS.ProcessEnv }).env.CODEBURN_DESKTOP_REPORTS).toBe('1')
+      const why = startHubWhyWorker()
+      const worker = vi.mocked(spawn).mock.calls.at(-1)!
+      expect((worker[2] as { env: NodeJS.ProcessEnv }).env.CODEBURN_DESKTOP_REPORTS).toBeUndefined()
+      why?.stop()
+      await spawnCliAction(['currency', 'USD'])
+      const action = vi.mocked(spawn).mock.calls.findLast(call => Array.isArray(call[1]) && call[1].includes('currency'))!
+      expect((action[2] as { env: NodeJS.ProcessEnv }).env.CODEBURN_DESKTOP_REPORTS).toBeUndefined()
+    } finally {
+      if (previous === undefined) delete process.env.CODEBURN_DESKTOP_REPORTS
+      else process.env.CODEBURN_DESKTOP_REPORTS = previous
+    }
+  })
+
+  it('keeps the resident warm when the local background hub sync finishes', async () => {
+    const files = fakeResidentBin()
+    startServe()
+    const before = await spawnCli(['status'], { timeoutMs: 5000 })
+    expect(await spawnCliAction(['hub', 'sync', '--format', 'json'])).toMatchObject({ ok: true })
+    const after = await spawnCli(['models'], { timeoutMs: 5000 })
+    expect(before).toMatchObject({ via: 'serve', generation: 1 })
+    expect(after).toMatchObject({ via: 'serve', generation: 1 })
+    expect(readMaybe(files.startsFile)).toBe('s')
+  })
+
   it('uses the first real request as the only heavy execution, even before ready', async () => {
     const files = fakeResidentBin()
     startServe()
@@ -995,6 +1029,166 @@ describe('resident serve single-flight', { timeout: 30_000 }, () => {
 
     expect(result).toMatchObject({ via: 'serve' })
     expect(readMaybe(files.oneShotsFile)).toBe('')
+  })
+
+  it('forwards the path-free source change frame without affecting requests', async () => {
+    fakeResidentBin()
+    const changed = vi.fn()
+    setSourceChangedListener(changed)
+    try {
+      startServe()
+      const child = vi.mocked(spawn).mock.results.at(-1)!.value as ChildProcess
+      child.stdout!.emit('data', '{"event":"sources-changed"}\n')
+      expect(changed).toHaveBeenCalledTimes(1)
+      expect(await spawnCli(['status'])).toMatchObject({ via: 'serve' })
+    } finally { setSourceChangedListener(undefined) }
+  })
+
+  it('lets an almost complete cancelled request finish without killing the next request', async () => {
+    const started = join(dir, 'grace-started')
+    const starts = join(dir, 'grace-generations')
+    fakeBin('grace.js', `const fs = require('node:fs'); const readline = require('node:readline');
+      fs.appendFileSync(${JSON.stringify(starts)}, 's');
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const request = JSON.parse(line);
+        if (request.args[0] === 'status') fs.writeFileSync(${JSON.stringify(started)}, '1');
+        const delay = request.args[0] === 'status' ? 80 : 300;
+        setTimeout(() => process.stdout.write(JSON.stringify({ id: request.id, ok: true, output: '[]' }) + '\\n'), delay);
+      });`)
+    startServe()
+    const controller = new AbortController()
+    const old = spawnCli(['status'], { signal: controller.signal, cancellableServe: true }).catch(() => undefined)
+    await waitFor(() => readMaybe(started) === '1')
+    controller.abort()
+    await old
+    expect(await spawnCli(['sessions'], { signal: new AbortController().signal, cancellableServe: true })).toEqual([])
+    expect(readMaybe(starts)).toBe('s')
+  })
+
+  it('preserves the warm resident through a short sessions to spend to models burst', async () => {
+    const started = join(dir, 'burst-started')
+    const starts = join(dir, 'burst-generations')
+    const commands = join(dir, 'burst-commands')
+    fakeBin('burst.js', `const fs = require('node:fs'); const readline = require('node:readline');
+      fs.appendFileSync(${JSON.stringify(starts)}, 's');
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const request = JSON.parse(line), command = request.args[0];
+        fs.appendFileSync(${JSON.stringify(commands)}, command + ',');
+        if (command === 'sessions') fs.writeFileSync(${JSON.stringify(started)}, '1');
+        setTimeout(() => process.stdout.write(JSON.stringify({ id: request.id, ok: true, output: '[]' }) + '\\n'), command === 'sessions' ? 550 : 0);
+      });`)
+    startServe()
+    const sessions = new AbortController()
+    const spend = new AbortController()
+    const old = spawnCli(['sessions'], { signal: sessions.signal, cancellableServe: true }).catch(() => undefined)
+    await waitFor(() => readMaybe(started) === '1')
+    sessions.abort()
+    const middle = spawnCli(['spend'], { signal: spend.signal, cancellableServe: true }).catch(() => undefined)
+    spend.abort()
+    const latest = spawnCli(['models'], { signal: new AbortController().signal, cancellableServe: true })
+    expect(await latest).toEqual([])
+    await Promise.all([old, middle])
+    expect(readMaybe(starts)).toBe('s')
+    expect(readMaybe(commands)).toBe('sessions,models,')
+  })
+
+  it('keeps the same resident when a superseded query acknowledges cancellation', async () => {
+    const started = join(dir, 'cancel-started')
+    const starts = join(dir, 'cancel-generations')
+    fakeBin('cooperative.js', `const fs = require('node:fs'); const readline = require('node:readline');
+      fs.appendFileSync(${JSON.stringify(starts)}, 's');
+      const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+      send({ ready: true, cancellable: true });
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const request = JSON.parse(line);
+        if (request.cancel) return send({ id: request.cancel, ok: false, error: 'cancelled' });
+        if (request.args.includes('all')) fs.writeFileSync(${JSON.stringify(started)}, '1');
+        else send({ id: request.id, ok: true, output: '[]' });
+      });`)
+    startServe()
+    const controller = new AbortController()
+    const old = spawnCli(['status', '--period', 'all'], { signal: controller.signal, cancellableServe: true }).catch(() => undefined)
+    await waitFor(() => readMaybe(started) === '1')
+    controller.abort()
+    await old
+    expect(await spawnCli(['status', '--period', 'week'])).toEqual([])
+    expect(readMaybe(starts)).toBe('s')
+  })
+
+  it('recycles a stuck cancelled detail after the bounded grace', async () => {
+    const started = join(dir, 'stuck-detail-started')
+    const starts = join(dir, 'stuck-detail-generations')
+    fakeBin('stuck-detail.js', `const fs = require('node:fs'); const readline = require('node:readline');
+      fs.appendFileSync(${JSON.stringify(starts)}, 's');
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const request = JSON.parse(line);
+        if (request.args[0] === 'sessions') { fs.writeFileSync(${JSON.stringify(started)}, '1'); return; }
+        process.stdout.write(JSON.stringify({ id: request.id, ok: true, output: '[]' }) + '\\n');
+      });`)
+    startServe()
+    const controller = new AbortController()
+    const old = spawnCli(['sessions'], { signal: controller.signal, cancellableServe: true }).catch(() => undefined)
+    await waitFor(() => readMaybe(started) === '1')
+    controller.abort()
+    const result = await Promise.race([
+      spawnCli(['models'], { signal: new AbortController().signal, cancellableServe: true }),
+      new Promise(resolve => setTimeout(() => resolve('blocked'), 2000)),
+    ])
+    expect(result).toEqual([])
+    expect(readMaybe(starts)).toBe('ss')
+    await old
+  })
+
+  it('lets a new page finish after cancelling an old overview and snapshot', async () => {
+    const started = join(dir, 'old-overview-started')
+    fakeBin('page-priority.js', `const fs = require('node:fs'); const readline = require('node:readline');
+      if (process.argv[2] === 'serve') {
+        const rl = readline.createInterface({ input: process.stdin });
+        rl.on('line', line => {
+          const request = JSON.parse(line);
+          if (request.args[0] === 'status') { fs.writeFileSync(${JSON.stringify(started)}, '1'); return; }
+          process.stdout.write(JSON.stringify({ id: request.id, ok: true, output: '[]' }) + '\\n');
+        });
+      } else { setInterval(() => {}, 1000); }`)
+    startServe()
+    const handlers = createBridgeHandlers({ spawnCli, spawnCliAction, resolveCodeburnPath, getQuota: vi.fn(async () => []) })
+    await handlers['codeburn:setActivePage']!('overview')
+    const overview = handlers['codeburn:getOverview']!('week', 'all')
+    await waitFor(() => readMaybe(started) === '1')
+    const snapshot = handlers['codeburn:getOptimizeSnapshot']!('week', 'all')
+    await handlers['codeburn:setActivePage']!('sessions')
+    const result = await Promise.race([
+      handlers['codeburn:getSessions']!('week', 'all'),
+      new Promise(resolve => setTimeout(() => resolve('blocked'), 2000)),
+    ])
+    expect(result).toEqual({ ok: true, value: [] })
+    await Promise.all([overview, snapshot])
+  })
+
+  it('passes sessions completeness to the opt-in bridge and leaves fallback unknown', async () => {
+    fakeBin('session-status.js', `const readline = require('node:readline');
+      if (process.argv[2] === 'serve') {
+        const rl = readline.createInterface({ input: process.stdin });
+        rl.on('line', line => {
+          const request = JSON.parse(line), period = request.args[request.args.indexOf('--period') + 1];
+          const frame = { id: request.id, ok: true, output: '[1]' };
+          if (period === 'week') frame.reportComplete = true;
+          if (period === 'month') frame.reportComplete = false;
+          process.stdout.write(JSON.stringify(frame) + '\\n');
+        });
+      } else process.stdout.write('[1]');`)
+    startServe()
+    const handlers = createBridgeHandlers({ spawnCli, spawnCliAction, resolveCodeburnPath, getQuota: vi.fn(async () => []) })
+    await handlers['codeburn:setActivePage']!('sessions')
+    expect(await handlers['codeburn:getSessionsWithStatus']!('week', 'all')).toEqual({ ok: true, value: { rows: [1], reportComplete: true } })
+    expect(await handlers['codeburn:getSessionsWithStatus']!('month', 'all')).toEqual({ ok: true, value: { rows: [1], reportComplete: false } })
+    expect(await handlers['codeburn:getSessionsWithStatus']!('today', 'all')).toEqual({ ok: true, value: { rows: [1] } })
+    expect(await handlers['codeburn:getSessionsWithStatus']!('week', 'all', undefined, true)).toEqual({ ok: true, value: { rows: [1] } })
+    expect(await handlers['codeburn:getSessions']!('week', 'all')).toEqual({ ok: true, value: [1] })
   })
 
   it('forwards serve progress frames through the read onStderr callback', async () => {
@@ -1978,5 +2172,132 @@ describe('nodeManagerDirs (nvm resolution)', () => {
     } finally {
       rmSync(nvm, { recursive: true, force: true })
     }
+  })
+})
+
+
+describe('Why worker stdin', () => {
+  posixOnly('handles a closed child read end and late pipe errors during stop', async () => {
+    const ready = join(dir, 'why-closed')
+    fakeBin('why-worker.js', `require('node:fs').closeSync(0); require('node:fs').writeFileSync(${JSON.stringify(ready)}, 'ready'); setInterval(() => {}, 1000)`)
+    const worker = startHubWhyWorker()!
+    const child = vi.mocked(spawn).mock.results.at(-1)!.value as ChildProcess
+    await waitFor(() => readMaybe(ready) === 'ready')
+    worker.stop()
+    for (const code of ['EPIPE', 'ERR_STREAM_DESTROYED']) {
+      const error = Object.assign(new Error(code), { code })
+      expect(() => child.stdin!.emit('error', error)).not.toThrow()
+    }
+    await waitFor(() => !worker.running())
+  })
+})
+
+describe('superseded resident overview', () => {
+  posixOnly('keeps a new same-argv request independent of an aborted predecessor', async () => {
+    const starts = join(dir, 'same-scope-starts')
+    fakeBin('same-scope.js', `
+      const fs = require('node:fs');
+      const file = ${JSON.stringify(starts)};
+      fs.appendFileSync(file, 's');
+      if (fs.readFileSync(file, 'utf8').length === 1) setInterval(() => {}, 1000);
+      else process.stdout.write(JSON.stringify({ latest: true }));
+    `)
+    const a = new AbortController()
+    const old = spawnCli(['status', '--period', 'all'], { signal: a.signal, cancellableServe: true })
+    const rejected = expect(old).rejects.toBeDefined()
+    await waitFor(() => readMaybe(starts).length === 1)
+    a.abort()
+    const fresh = spawnCli(['status', '--period', 'all'], { signal: new AbortController().signal, cancellableServe: true })
+    await rejected
+    await expect(fresh).resolves.toEqual({ latest: true })
+  })
+
+  posixOnly('cancels a one-shot fallback after the resident exits', async () => {
+    const started = join(dir, 'fallback-started')
+    const terminated = join(dir, 'fallback-terminated')
+    fakeBin('fallback-cancel.js', `
+      const fs = require('node:fs');
+      if (process.argv[2] === 'serve') process.exit(1);
+      process.on('SIGTERM', () => { fs.writeFileSync(${JSON.stringify(terminated)}, 'yes'); process.exit(0); });
+      fs.writeFileSync(${JSON.stringify(started)}, 'yes');
+      setInterval(() => {}, 1000);
+    `)
+    startServe()
+    const controller = new AbortController()
+    const request = spawnCli(['status', '--period', 'all'], { signal: controller.signal, cancellableServe: true })
+    const rejected = expect(request).rejects.toBeDefined()
+    await waitFor(() => readMaybe(started) === 'yes')
+    controller.abort()
+    await rejected
+    await waitFor(() => readMaybe(terminated) === 'yes')
+  })
+
+  posixOnly('releases its real refresh lock and serves the latest range in a fresh resident', async () => {
+    const cacheDir = join(dir, 'overview-cache')
+    const lock = join(cacheDir, 'session-refresh.lock')
+    const worker = join(dir, 'overview-worker.mjs')
+    const oldCacheDir = process.env.CODEBURN_CACHE_DIR
+    process.env.CODEBURN_CACHE_DIR = cacheDir
+    writeFileSync(worker, `
+      import { createInterface } from 'node:readline';
+      import { acquireCacheRefreshLock } from ${JSON.stringify(new URL('../../src/cache-refresh-lock.ts', import.meta.url).href)};
+      if (process.argv[2] !== 'serve') process.exit(4);
+      const rl = createInterface({ input: process.stdin });
+      rl.on('line', async line => {
+        const request = JSON.parse(line);
+        const result = await acquireCacheRefreshLock({ cacheDir: process.env.CODEBURN_CACHE_DIR, pollMs: 10 });
+        if (result.outcome !== 'acquired') process.exit(3);
+        if (request.args.includes('all')) return;
+        await result.handle.release();
+        process.stdout.write(JSON.stringify({ id: request.id, ok: true, output: JSON.stringify({ period: 'week' }) }) + '\\n');
+      });
+    `)
+    const bin = join(dir, 'overview-worker')
+    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" --import "${fileURLToPath(new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url))}" "${worker}" "$@"\n`, { mode: 0o755 })
+    chmodSync(bin, 0o755)
+    process.env.CODEBURN_BIN = bin
+    try {
+      startServe()
+      const controller = new AbortController()
+      const old = spawnCli(['status', '--period', 'all'], { signal: controller.signal, cancellableServe: true })
+      const rejected = expect(old).rejects.toBeDefined()
+      await waitFor(() => readMaybe(lock).length > 0)
+      controller.abort()
+      await rejected
+      const latest = await spawnCli(['status', '--period', 'week'], { signal: new AbortController().signal, cancellableServe: true, timeoutMs: 5_000 })
+      expect(latest).toEqual({ period: 'week' })
+      expect(readMaybe(lock)).toBe('')
+    } finally {
+      if (oldCacheDir === undefined) delete process.env.CODEBURN_CACHE_DIR
+      else process.env.CODEBURN_CACHE_DIR = oldCacheDir
+    }
+  })
+})
+
+describe('cancelled detail refresh lock', () => {
+  posixOnly('releases the real refresh lock so the next overview can complete', async () => {
+    const cacheDir = join(dir, 'detail-cache')
+    const lock = join(cacheDir, 'session-refresh.lock')
+    const worker = join(dir, 'lock-worker.mjs')
+    writeFileSync(worker, `
+      import { acquireCacheRefreshLock } from ${JSON.stringify(new URL('../../src/cache-refresh-lock.ts', import.meta.url).href)};
+      const result = await acquireCacheRefreshLock({ cacheDir: process.env.CODEBURN_CACHE_DIR, pollMs: 10 });
+      if (result.outcome !== 'acquired') process.exit(2);
+      if (process.argv[2] === 'yield') { setInterval(() => {}, 1000); }
+      else { await result.handle.release(); process.stdout.write(JSON.stringify({ ok: true })); }
+    `)
+    const bin = join(dir, 'lock-worker')
+    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" --import "${fileURLToPath(new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url))}" "${worker}" "$@"\n`, { mode: 0o755 })
+    chmodSync(bin, 0o755)
+    process.env.CODEBURN_BIN = bin
+    const controller = new AbortController()
+    const oldDetail = spawnCli(['yield'], { signal: controller.signal, cancellableServe: true, extraEnv: { CODEBURN_CACHE_DIR: cacheDir } })
+    const rejected = expect(oldDetail).rejects.toBeDefined()
+    await waitFor(() => readMaybe(lock).length > 0)
+    controller.abort()
+    await rejected
+    const result = await spawnCli(['status'], { extraEnv: { CODEBURN_CACHE_DIR: cacheDir }, timeoutMs: 5_000 })
+    expect(result).toEqual({ ok: true })
+    expect(readMaybe(lock)).toBe('')
   })
 })

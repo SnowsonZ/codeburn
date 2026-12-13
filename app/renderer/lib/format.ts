@@ -12,6 +12,16 @@ export function setActiveCurrency(currency: ActiveCurrency): void {
   activeCurrency = currency
 }
 
+// One formatter per active locale instead of constructing one per cell.
+let moneyFormat: { locale: string; formatter: Intl.NumberFormat } | undefined
+function amount(value: number): string {
+  const locale = localeTag()
+  if (moneyFormat?.locale !== locale) {
+    moneyFormat = { locale, formatter: new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }
+  }
+  return moneyFormat.formatter.format(value)
+}
+
 /** Raw-USD input: multiplies by the active FX rate, then prefixes the symbol. */
 export function formatUsd(n: number): string {
   return formatUsdWithCurrency(n, activeCurrency)
@@ -43,7 +53,7 @@ export function sessionCacheHitPercent(input: number, reads: number, writes: num
  * persisted exact snapshot correct on its very first paint, before App's
  * global active-currency effect has had a chance to run. */
 export function formatUsdWithCurrency(n: number, currency: ActiveCurrency): string {
-  return `${currency.symbol}${(n * currency.rate).toLocaleString(localeTag(), { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  return `${currency.symbol}${amount(n * currency.rate)}`
 }
 
 /** a − b as displayed: the difference of the two rounded figures, so shown numbers add up. */
@@ -57,7 +67,7 @@ export function formatUsdDifference(a: number, b: number): string {
  * prefixes the active symbol and formats the magnitude — never re-applies the rate.
  */
 export function formatConverted(n: number): string {
-  return `${activeCurrency.symbol}${n.toLocaleString(localeTag(), { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  return `${activeCurrency.symbol}${amount(n)}`
 }
 
 /** Shorten filesystem and CLI-mangled project paths to their useful trailing segments. */

@@ -119,3 +119,29 @@ it.skipIf(!isSqliteAvailable())('drops the recorded cost once the user declares 
   clearSessionCache()
   expect((await costByRow())['vertex-private-model-x (Vertex)']).toBe(0)
 })
+
+it.skipIf(!isSqliteAvailable())('keeps zero-priced official OpenCode free requests separate from paid and local requests on cache reload', async () => {
+  const { DatabaseSync } = require('node:sqlite')
+  const db = new DatabaseSync(join(DATA_DIR, 'opencode.db'))
+  const insert = db.prepare("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, 'ses_vertex', 'assistant', ?, ?, ?, ?)")
+  for (const [i, [providerID, id, cost]] of [
+    ['opencode', 'deepseek-v4.1-flash-free', 0], ['other', 'deepseek-v4.1-flash-free', 0],
+    ['opencode', 'deepseek-v4.1-flash-free', 0.4], ['opencode', 'glm-5.3', 0],
+    ['local', 'local-engine', 0],
+  ].entries()) {
+    const stamp = Date.UTC(2026, 8, 23, 10, 1, i)
+    insert.run('check-' + i, i + 5, stamp, stamp, JSON.stringify({ model: { id, providerID }, cost, tokens: tokens(1200, 100) }))
+  }
+  db.close()
+  setPriceOverrides({ 'deepseek-v4.1-flash-free': { input: 1, output: 2 }, 'glm-5.3': { input: 1, output: 2 } })
+  for (let pass = 0; pass < 2; pass++) {
+    clearSessionCache()
+    const projects = await parseAllSessions(undefined, 'opencode')
+    const rows = projects.flatMap(p => p.sessions.flatMap(s => s.turns.flatMap(t => t.assistantCalls)))
+      .filter(c => c.deduplicationKey?.includes('check-')).sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+    expect(rows.map(c => c.billingChannel)).toEqual(['opencode-free', undefined, undefined, undefined, 'local'])
+    expect(rows[0]!.costUSD).toBe(0)
+    expect(rows[0]!.costBasis).toBe('included')
+    expect(rows.slice(1, 4).every(c => c.costUSD > 0)).toBe(true)
+  }
+})

@@ -16,6 +16,7 @@
 import { readdir, readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 
 import { quotaRequestSignal, sanitizeError } from './security'
 import type { QuotaProvider, QuotaWindow } from './types'
@@ -255,7 +256,7 @@ export function decodeZcodeUsage(body: unknown): ZcodeDecoded {
   }
 }
 
-export type ZcodeResult = { quota: QuotaProvider; retryAfterSeconds?: number }
+export type ZcodeResult = { quota: QuotaProvider; retryAfterSeconds?: number; accountId?: string }
 
 export async function fetchZcodeQuota(options: Partial<ZcodeDeps> & {
   signal?: AbortSignal
@@ -300,7 +301,10 @@ export async function fetchZcodeQuota(options: Partial<ZcodeDeps> & {
     const decoded = decodeZcodeUsage(await response.json())
     if (decoded === 'rejected') return { quota: empty('terminalFailure', rejectedFooter) }
     if (decoded && isBigModel) decoded.footerLines = [BIGMODEL_SOURCE]
-    return { quota: decoded ?? empty('transientFailure', parseFooter) }
+    return {
+      quota: decoded ?? empty('transientFailure', parseFooter),
+      ...(decoded && isBigModel ? { accountId: `zcode-${createHash('sha256').update(`zcode:${token.trim()}`).digest('hex').slice(0, 12)}` } : {}),
+    }
   } catch (error) {
     if (options.signal?.aborted) return { quota: empty('transientFailure') }
     if (isBigModel) console.warn('BigModel quota unavailable')

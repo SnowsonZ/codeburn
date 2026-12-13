@@ -968,4 +968,89 @@ describe('Settings', () => {
     await user.click(await screen.findByRole("button", { name: "Menu bar" }))
     expect(await screen.findByRole("heading", { name: "Capacity Dock" })).toBeInTheDocument()
   })
+
+  it('renders Hub sync status and triggers manual sync in the Devices pane', async () => {
+    const extMocks = mocks as Record<string, unknown>
+    const hubStatus = vi.fn().mockResolvedValue({
+      configured: true,
+      hubs: [{ id: 'home', name: 'home-hub', url: 'https://hub.example.test', reachable: true }],
+      lastSyncAt: '2026-12-09T12:00:00.000Z',
+      devices: [
+        { id: 'home-intel', name: 'home', online: true, lastSyncAt: '2026-12-09T12:00:00.000Z', local: false },
+        { id: 'mbp-m4', name: 'MacBook Pro', online: true, lastSyncAt: '2026-12-09T12:00:00.000Z', local: true },
+      ],
+    })
+    const hubSyncNow = vi.fn().mockResolvedValue({ ok: true, lastSyncAt: '2026-12-09T12:01:00.000Z' })
+    const hubRegister = vi.fn().mockResolvedValue({ ok: true })
+    extMocks.hubStatus = hubStatus
+    extMocks.hubSyncNow = hubSyncNow
+    extMocks.hubRegister = hubRegister
+
+    try {
+      const user = userEvent.setup()
+      const onConfigMutated = vi.fn()
+      render(<Settings period="month" onConfigMutated={onConfigMutated} />)
+      await user.click(screen.getByRole('button', { name: 'Devices' }))
+
+      expect(await screen.findByText('Multi-device Hub')).toBeInTheDocument()
+      expect(await screen.findByText('https://hub.example.test')).toBeInTheDocument()
+      expect(screen.getByText('home')).toBeInTheDocument()
+
+      await user.click(screen.getByRole('button', { name: 'Sync now' }))
+      await waitFor(() => expect(hubSyncNow).toHaveBeenCalledWith(true))
+      expect(await screen.findByText('Hub sync complete')).toBeInTheDocument()
+      expect(onConfigMutated).toHaveBeenCalled()
+    } finally {
+      delete extMocks.hubStatus
+      delete extMocks.hubSyncNow
+      delete extMocks.hubRegister
+    }
+  })
+
+  it('renders and saves account aliases and provider rules in the Providers pane', async () => {
+    const extMocks = mocks as Record<string, unknown>
+    const getAccountConfig = vi.fn().mockResolvedValue({
+      accountAliases: { 'codex:aaa111': 'Work Codex' },
+      accountRules: [],
+      deviceDefaultAccounts: {},
+    })
+    const saveAccountConfig = vi.fn().mockImplementation(async cfg => cfg)
+    extMocks.getAccountConfig = getAccountConfig
+    extMocks.saveAccountConfig = saveAccountConfig
+
+    try {
+      const user = userEvent.setup()
+      const onConfigMutated = vi.fn()
+      render(<Settings period="month" onConfigMutated={onConfigMutated} />)
+      await user.click(screen.getByRole('button', { name: 'Providers' }))
+
+      expect(await screen.findByText('Accounts & Attribution Rules')).toBeInTheDocument()
+      expect(await screen.findByText('Work Codex')).toBeInTheDocument()
+
+      await user.type(screen.getByPlaceholderText('Rule ID'), 'opencode-work')
+      await user.type(screen.getByPlaceholderText('Account label'), 'OpenCode Work')
+      await user.type(screen.getByPlaceholderText('Provider (e.g. opencode, pi, codex)'), 'opencode')
+      await user.type(screen.getByPlaceholderText('Model prefix (optional)'), 'glm-')
+
+      const addButtons = screen.getAllByRole('button', { name: 'Add' })
+      await user.click(addButtons[1]!)
+
+      await waitFor(() => expect(saveAccountConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          accountRules: [
+            expect.objectContaining({
+              id: 'opencode-work',
+              label: 'OpenCode Work',
+              provider: 'opencode',
+              modelPrefix: 'glm-',
+            }),
+          ],
+        }),
+      ))
+      expect(onConfigMutated).toHaveBeenCalled()
+    } finally {
+      delete extMocks.getAccountConfig
+      delete extMocks.saveAccountConfig
+    }
+  })
 })

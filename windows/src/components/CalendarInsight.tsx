@@ -19,7 +19,7 @@ type Day = {
   date: string
   cost: number
   calls: number
-  tokens: number
+  tokens: number | null
   level: number
   isToday: boolean
   isFuture: boolean
@@ -71,7 +71,8 @@ export function buildWeeks(entries: DailyEntry[], weekCount: number, now = new D
         date: key,
         cost,
         calls: isFuture ? 0 : entry?.calls ?? 0,
-        tokens: isFuture ? 0 : (entry?.inputTokens ?? 0) + (entry?.outputTokens ?? 0),
+        tokens: isFuture || !entry ? 0 : [entry.inputTokens, entry.outputTokens, entry.cacheReadTokens, entry.cacheWriteTokens].every(Number.isFinite)
+          ? entry.inputTokens + entry.outputTokens + entry.cacheReadTokens + entry.cacheWriteTokens : null,
         level: isFuture ? 0 : contributionLevel(cost, maxCost),
         isToday: key === tk,
         isFuture,
@@ -179,7 +180,7 @@ export function CalendarInsight({ days, currency }: { days: DailyEntry[]; curren
         <div className="heat-detail-metric">
           <div className="heat-detail-label">Tokens</div>
           <div className="heat-detail-num">
-            {hoveredDay && !hoveredDay.isFuture ? formatTokens(hoveredDay.tokens) : '-'}
+            {hoveredDay && !hoveredDay.isFuture && hoveredDay.tokens !== null ? formatTokens(hoveredDay.tokens) : '-'}
           </div>
         </div>
       </div>
@@ -224,5 +225,5 @@ function detailValue(day: Day | null, currency: CurrencyState): string {
 function helpText(day: Day, currency: CurrencyState): string {
   if (day.isFuture) return `${prettyDate(day.date)}: future day`
   if (day.cost <= 0 && day.calls === 0) return `${prettyDate(day.date)}: no tracked usage`
-  return `${prettyDate(day.date)}: ${formatCompactCurrency(day.cost, currency)}, ${day.calls} calls, ${formatTokens(day.tokens)} tokens`
+  return `${prettyDate(day.date)}: ${formatCompactCurrency(day.cost, currency)}, ${day.calls} calls, ${day.tokens === null ? 'token data unavailable' : `${formatTokens(day.tokens)} tokens`}`
 }

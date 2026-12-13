@@ -74,6 +74,24 @@ function makeProject(): ProjectSummary {
 }
 
 describe('sessions JSON emitter', () => {
+  it('splits mixed accounts by metered calls, including a supplementary charge without another call', () => {
+    const p = makeProject()
+    const s = p.sessions[0]!
+    const a = { provider: 'claude', id: 'user-a', label: 'Claude' }
+    const b = { provider: 'minimax', id: 'user-b', label: 'MiniMax' }
+    s.account = a
+    const calls = s.turns[0]!.assistantCalls
+    calls.push({ ...calls[0]!, account: b, costUSD: 1, deduplicationKey: 'two' },
+      { ...calls[0]!, account: b, costUSD: 0.5, deduplicationKey: 'third', supplementaryAccounting: true })
+    s.totalCostUSD = 1.62
+    s.apiCalls = 2
+    const [report] = aggregateSessions([p])
+    expect(report!.accountBreakdown).toEqual([
+      { ...b, costUSD: 1.5, calls: 1, tokens: 1100 }, { ...a, costUSD: 0.12, calls: 1, tokens: 550 },
+    ])
+    expect(report!.account).toBeUndefined()
+  })
+
   it('flattens SessionSummary fields into the exact JSON row shape', () => {
     const rows = aggregateSessions([makeProject()])
     const parsed = JSON.parse(renderJson(rows))
@@ -99,6 +117,7 @@ describe('sessions JSON emitter', () => {
       estimatedCost: 0,
       isEstimated: false,
       costBasis: { calculated: 1 },
+      speedBreakdown: { standard: { calls: 1, tokens: 550, costUSD: 0.12 } },
     }])
   })
 

@@ -9,7 +9,7 @@ import type { SessionDrillRow, SessionRow } from '../lib/types'
 import { INITIAL_VISIBLE, sessionRowKey, Sessions } from './Sessions'
 
 const { getSessions, getSessionsContributions } = vi.hoisted(() => ({
-  getSessions: vi.fn<(period: string, provider: string) => Promise<SessionRow[]>>(),
+  getSessions: vi.fn<(period: string, provider: string, range?: unknown, background?: boolean, scope?: { accounts?: string[] }) => Promise<SessionRow[]>>(),
   getSessionsContributions: vi.fn<(period: string, provider: string) => Promise<SessionRow[]>>(),
 }))
 vi.mock('../lib/ipc', async orig => {
@@ -134,7 +134,7 @@ describe('Sessions', () => {
     getSessions.mockResolvedValue(rows)
     const { container } = render(<Sessions period="30days" provider="all" />)
 
-    expect(await screen.findByText('6 sessions · $21.93 · 4.2M tokens')).toBeInTheDocument()
+    expect(await screen.findByText('6 sessions · $21.93 · 5.4M tokens')).toBeInTheDocument()
     expect(screen.getByText('Claude').closest('.provider-h')).toHaveTextContent('Claude3 sessions$10.01')
     expect(screen.getByText('Codex').closest('.provider-h')).toHaveTextContent('Codex3 sessions$11.92')
     expect(container.querySelectorAll('.session-row')).toHaveLength(6)
@@ -149,7 +149,7 @@ describe('Sessions', () => {
     const search = await screen.findByRole('textbox', { name: 'Search sessions' })
 
     await user.type(search, 'codeb')
-    expect(screen.getByText('1 session · $8.41 · 1.5M tokens')).toBeInTheDocument()
+    expect(screen.getByText('1 session · $8.41 · 2.6M tokens')).toBeInTheDocument()
     expect(container.querySelectorAll('.session-row')).toHaveLength(1)
     expect(screen.getByText('projects/codeburn')).toBeInTheDocument()
     expect(screen.queryByText('client-api')).not.toBeInTheDocument()
@@ -160,7 +160,7 @@ describe('Sessions', () => {
     expect(container.querySelectorAll('.session-row')).toHaveLength(0)
 
     await user.click(screen.getByRole('button', { name: 'Clear search' }))
-    expect(screen.getByText('6 sessions · $21.93 · 4.2M tokens')).toBeInTheDocument()
+    expect(screen.getByText('6 sessions · $21.93 · 5.4M tokens')).toBeInTheDocument()
     expect(container.querySelectorAll('.session-row')).toHaveLength(6)
   })
 
@@ -186,11 +186,101 @@ describe('Sessions', () => {
     expect(screen.queryByRole('group', { name: 'Filter sessions by Claude account' })).not.toBeInTheDocument()
   })
 
+  it('offers catalog accounts without usage, deduplicates row identities, and returns from the empty selection', async () => {
+    const user = userEvent.setup()
+    const codex = { id: 'codex-1', provider: 'codex', label: 'Codex' }
+    const idle = { id: 'hermes-1', provider: 'hermes', label: 'Hermes' }
+    const active = session({ sessionId: 'active', project: 'active', provider: 'codex', account: codex })
+    getSessions.mockImplementation(async (_period, _provider, _range, _background, scope) => scope?.accounts?.includes('hermes-1') ? [] : [active])
+    const { container, rerender } = render(<Sessions period="30days" provider="all" availableAccounts={[codex, idle]} />)
+    const group = await screen.findByRole('group', { name: 'Accounts' })
+    expect(within(group).getAllByRole('button', { name: 'Codex' })).toHaveLength(1)
+    await user.click(within(group).getByRole('button', { name: 'Hermes' }))
+    expect(await screen.findByText('No sessions for this account in the current selection.')).toBeInTheDocument()
+    expect(getSessions).toHaveBeenCalledWith('30days', 'all', undefined, undefined, { accounts: ['hermes-1'] })
+    expect(container.querySelectorAll('.session-row')).toHaveLength(0)
+    await user.click(screen.getByRole('button', { name: 'Show all accounts' }))
+    await waitFor(() => expect(container.querySelectorAll('.session-row')).toHaveLength(1))
+    rerender(<Sessions period="30days" provider="all" availableAccounts={[codex, idle]} deviceAccountScope={{ accounts: ['codex-1'] }} />)
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Hermes' })).not.toBeInTheDocument())
+  })
+
+  it('offers a single catalog account on an empty report', async () => {
+    getSessions.mockResolvedValue([])
+    const user = userEvent.setup()
+    render(<Sessions period="30days" provider="all" availableAccounts={[{ id: 'one', provider: 'claude', label: 'Claude' }]} />)
+    const group = await screen.findByRole('group', { name: 'Accounts' })
+    await user.click(within(group).getByRole('button', { name: 'Claude' }))
+    expect(screen.getByText('No sessions for this account in the current selection.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Show all accounts' }))
+    expect(screen.getByText('No sessions in this range yet.')).toBeInTheDocument()
+  })
+
+  it('requests an account slice and never paints the prior scope while it loads', async () => {
+    const user = userEvent.setup()
+    const account = { id: 'billing', provider: 'codex', label: 'Billing' }
+    const mixed = session({ sessionId: 'mixed', project: 'mixed', provider: 'hermes', title: 'Whole session', account: { id: 'other', provider: 'zcode', label: 'Other' }, cost: 10 })
+    let finish!: (rows: SessionRow[]) => void
+    getSessions.mockImplementation((_period, _provider, _range, _background, scope) => scope?.accounts?.includes('billing')
+      ? new Promise(resolve => { finish = resolve }) : Promise.resolve([mixed]))
+    render(<Sessions period="30days" provider="all" availableAccounts={[account]} />)
+    await screen.findByText('Whole session')
+    await user.click(screen.getByRole('button', { name: 'Billing' }))
+    await waitFor(() => expect(getSessions).toHaveBeenCalledWith('30days', 'all', undefined, undefined, { accounts: ['billing'] }))
+    expect(screen.queryByText('Whole session')).not.toBeInTheDocument()
+    finish([{ ...mixed, title: 'Sliced session', cost: 2, account: undefined }])
+    expect(await screen.findByText('Sliced session')).toBeInTheDocument()
+    expect(screen.getByText(/1 session · \$2.00/)).toBeInTheDocument()
+  })
+
+  it('keeps device controls available on an empty account slice and clears that account when changing device', async () => {
+    const user = userEvent.setup()
+    const accounts = [{ id: 'idle', provider: 'codex', label: 'Idle' }]
+    const data = ['a', 'b'].map(id => session({ sessionId: id, project: id, provider: 'codex', device: { id, name: `Device ${id}` } }))
+    getSessions.mockImplementation(async (_period, _provider, _range, _background, scope) => scope?.accounts ? [] : data)
+    const view = render(<Sessions period="30days" provider="all" availableAccounts={accounts} />)
+    const deviceGroup = await screen.findByRole('group', { name: 'Devices' })
+    await user.click(within(deviceGroup).getByRole('button', { name: 'Device a' }))
+    await user.click(screen.getByRole('button', { name: 'Idle' }))
+    expect(await screen.findByText('No sessions for this account in the current selection.')).toBeInTheDocument()
+    view.rerender(<Sessions period="week" provider="all" availableAccounts={accounts} />)
+    expect(await screen.findByText('No sessions for this account in the current selection.')).toBeInTheDocument()
+    const stillDevices = screen.getByRole('group', { name: 'Devices' })
+    expect(within(stillDevices).getByRole('button', { name: 'Device a' })).toHaveAttribute('aria-pressed', 'true')
+    await user.click(within(stillDevices).getByRole('button', { name: 'All' }))
+    await waitFor(() => expect(screen.getAllByRole('button', { name: /^Device [ab]/ })).toHaveLength(2))
+    expect(screen.getByRole('button', { name: 'Idle' })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('never requests a stale local account after the global account changes', async () => {
+    const user = userEvent.setup()
+    const accounts = [{ id: 'a', provider: 'codex', label: 'Account A' }, { id: 'b', provider: 'codex', label: 'Account B' }]
+    getSessions.mockResolvedValue([session({ sessionId: 'row', project: 'row', provider: 'codex' })])
+    const { rerender } = render(<Sessions period="30days" provider="all" availableAccounts={accounts} />)
+    await user.click(await screen.findByRole('button', { name: 'Account A' }))
+    await waitFor(() => expect(getSessions).toHaveBeenCalledWith('30days', 'all', undefined, undefined, { accounts: ['a'] }))
+    getSessions.mockClear()
+    rerender(<Sessions period="30days" provider="all" availableAccounts={accounts} deviceAccountScope={{ accounts: ['b'] }} />)
+    await waitFor(() => expect(getSessions).toHaveBeenCalled())
+    expect(getSessions.mock.calls.every(call => JSON.stringify(call[4]?.accounts) === JSON.stringify(['b']))).toBe(true)
+  })
+
+  it('opens only the matching device and rejects ambiguous legacy session keys', async () => {
+    const a = session({ sessionId: 'same', project: 'project', provider: 'codex', device: { id: 'a', name: 'A' }, title: 'Device A' })
+    const b = { ...a, device: { id: 'b', name: 'B' }, title: 'Device B' }
+    getSessions.mockResolvedValue([a, b])
+    const { rerender } = render(<Sessions period="30days" provider="all" openSessionId={sessionRowKey(b)} />)
+    const drawer = await screen.findByRole('dialog')
+    expect(within(drawer).getByText('Device B')).toBeInTheDocument()
+    rerender(<Sessions period="30days" provider="all" openSessionId={sessionRowKey({ ...a, device: undefined })} />)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  })
+
   it('reorders rows when the sort changes', async () => {
     const user = userEvent.setup()
     getSessions.mockResolvedValue(rows)
     const { container } = render(<Sessions period="30days" provider="all" />)
-    await screen.findByText('6 sessions · $21.93 · 4.2M tokens')
+    await screen.findByText('6 sessions · $21.93 · 5.4M tokens')
 
     expect(container.querySelector('.session-row .session-title')).toHaveTextContent('zeta/search')
     await user.click(screen.getByRole('tab', { name: 'Turns' }))
@@ -260,7 +350,7 @@ describe('Sessions', () => {
     const user = userEvent.setup()
     getSessions.mockResolvedValue(rows)
     render(<Sessions period="30days" provider="all" />)
-    await screen.findByText('6 sessions · $21.93 · 4.2M tokens')
+    await screen.findByText('6 sessions · $21.93 · 5.4M tokens')
 
     const row = screen.getByRole('button', { name: /projects\/codeburn/ })
     // The cost breakdown inside the row is not its own tab stop.
@@ -277,7 +367,7 @@ describe('Sessions', () => {
     const user = userEvent.setup()
     getSessions.mockResolvedValue(rows)
     const { container } = render(<Sessions period="30days" provider="all" />)
-    await screen.findByText('6 sessions · $21.93 · 4.2M tokens')
+    await screen.findByText('6 sessions · $21.93 · 5.4M tokens')
 
     const row = screen.getByRole('button', { name: /projects\/codeburn/ })
     await user.click(row)
@@ -320,7 +410,7 @@ describe('Sessions', () => {
     const folds = container.querySelectorAll('.session-drawer details')
     expect(folds).toHaveLength(1)
     const fold = folds[0]!
-    expect(fold).toHaveTextContent('Tokens: 1.4M in, 64K out, 12K written to cache, 44% cache hits')
+    expect(fold).toHaveTextContent('Tokens: 1.4M in, 64K out, 1.1M read from cache, 12K written to cache, 44% cache hits')
     expect(fold).not.toHaveAttribute('open')
 
     await user.click(container.querySelector('.session-drawer summary')!)
@@ -443,7 +533,7 @@ describe('Sessions', () => {
     const onSessionClose = vi.fn()
     const openKey = sessionRowKey(rows[0]!)
     const view = render(<Sessions period="30days" provider="all" openSessionId={openKey} onSessionClose={onSessionClose} />)
-    await screen.findByText('6 sessions · $21.93 · 4.2M tokens')
+    await screen.findByText('6 sessions · $21.93 · 5.4M tokens')
     expect(screen.getByRole('dialog', { name: /session details/i })).toBeInTheDocument()
 
     // The session disappears from the refreshed population (a manual refresh
@@ -589,7 +679,7 @@ describe('Sessions', () => {
       { id: 'codex', label: 'Codex' },
     ]
     render(<Sessions period="30days" provider="all" detectedProviders={detected} onProviderChange={onProviderChange} />)
-    await screen.findByText('6 sessions · $21.93 · 4.2M tokens')
+    await screen.findByText('6 sessions · $21.93 · 5.4M tokens')
 
     const filter = screen.getByRole('group', { name: /provider/i })
     expect(within(filter).getAllByRole('button')).toHaveLength(3)
@@ -611,7 +701,7 @@ describe('Sessions', () => {
     ]
     const detected = providerDetails.filter(p => p.cost > 0).map(({ id, label }) => ({ id, label }))
     render(<Sessions period="30days" provider="codex" detectedProviders={detected} onProviderChange={() => {}} />)
-    await screen.findByText('6 sessions · $21.93 · 4.2M tokens')
+    await screen.findByText('6 sessions · $21.93 · 5.4M tokens')
 
     const filter = screen.getByRole('group', { name: /provider/i })
     expect(within(filter).getByRole('button', { name: 'Claude' })).toBeInTheDocument()
@@ -669,5 +759,41 @@ describe('Sessions', () => {
     await user.type(search, 'webhook')
     expect(container.querySelectorAll('.session-row')).toHaveLength(1)
     expect(container.querySelector('.session-row .session-title')).toHaveTextContent('Add billing webhook')
+  })
+
+  it('renders device and account badges, filters locally, and forwards deviceAccountScope', async () => {
+    const user = userEvent.setup()
+    getSessions.mockResolvedValue([
+      session({
+        sessionId: 'claude-dev1',
+        project: 'codeburn',
+        provider: 'claude',
+        title: 'Work laptop task',
+        cost: 5,
+        device: { id: 'dev-1', name: 'MBP' },
+        account: { id: 'acc-1', provider: 'claude', label: 'Work' },
+      }),
+      session({
+        sessionId: 'codex-dev2',
+        project: 'client-api',
+        provider: 'codex',
+        title: 'Home mini task',
+        cost: 3,
+        device: { id: 'dev-2', name: 'Home Mini' },
+        account: { id: 'acc-2', provider: 'codex', label: 'Personal' },
+      }),
+    ])
+    const scope = { devices: ['dev-1'], accounts: ['acc-1'] }
+    const { container } = render(<Sessions period="30days" provider="all" deviceAccountScope={scope} />)
+    await screen.findByText('Work laptop task')
+
+    expect(getSessions).toHaveBeenCalledWith('30days', 'all', undefined, undefined, scope)
+    expect(container.querySelectorAll('.device-badge')).toHaveLength(2)
+    expect(container.querySelectorAll('.account-badge')).toHaveLength(2)
+
+    const deviceGroup = screen.getByRole('group', { name: 'Devices' })
+    await user.click(within(deviceGroup).getByRole('button', { name: 'MBP' }))
+    expect(container.querySelectorAll('.session-row')).toHaveLength(1)
+    expect(screen.getByText('Work laptop task')).toBeInTheDocument()
   })
 })

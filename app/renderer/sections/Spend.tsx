@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 
 import { BranchBreakdown } from '../components/BranchBreakdown'
 import { CliErrorPanel, CliErrorText } from '../components/CliErrorPanel'
@@ -10,14 +10,14 @@ import { Sankey } from '../components/Sankey'
 import { SectionSkeleton } from '../components/Skeleton'
 import { StackedBars } from '../components/StackedBars'
 import { StaleBanner } from '../components/StaleBanner'
-import { type Polled, usePolled } from '../hooks/usePolled'
+import { type Polled, polledMemoTimestamp, usePolled } from '../hooks/usePolled'
 import { formatCount, formatUsd, shortenProjectPath } from '../lib/format'
 import { codeburn } from '../lib/ipc'
 import { contiguousDailyWindow, dataStartKey, localDateKey } from '../lib/period'
-import { reportMemoKey } from '../lib/reportMemoKey'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
 import { projectFilters } from '../lib/investigation'
 import { formatSessionCount, sessionCountHelp } from '../lib/session-count-label'
-import type { CliError, DateRange, MenubarPayload, Period, SpendFlow } from '../lib/types'
+import type { CliError, DateRange, DeviceAccountScope, MenubarPayload, Period, SpendFlow } from '../lib/types'
 import { localeTag, t } from '../i18n'
 
 import type { InvestigateRequest } from './Overview'
@@ -45,10 +45,13 @@ function providerLabel(provider: string): string {
     .join(' ')
 }
 
-function SpendPunchcard({ period, provider, range }: { period: Period; provider: string; range: DateRange | null }) {
+function SpendPunchcard({ period, provider, range, deviceAccountScope }: { period: Period; provider: string; range: DateRange | null; deviceAccountScope?: DeviceAccountScope }) {
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
   const payload = usePolled<MenubarPayload>(
-    () => range ? codeburn.getTimeline(period, provider, range) : codeburn.getTimeline(period, provider),
-    [period, provider, range?.from, range?.to],
+    () => deviceAccountScope
+      ? codeburn.getTimeline(period, provider, range ?? undefined, deviceAccountScope)
+      : range ? codeburn.getTimeline(period, provider, range) : codeburn.getTimeline(period, provider),
+    [period, provider, range?.from, range?.to, daKey],
   )
   const timeline = payload.data?.history.timeline
   if (!timeline) return null
@@ -59,12 +62,15 @@ function SpendPunchcard({ period, provider, range }: { period: Period; provider:
   )
 }
 
-export function Spend({ period, provider, range = null }: { period: Period; provider: string; range?: DateRange | null }) {
+export function Spend({ period, provider, range = null, deviceAccountScope }: { period: Period; provider: string; range?: DateRange | null; deviceAccountScope?: DeviceAccountScope }) {
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
   const overview = usePolled<MenubarPayload>(
-    () => range ? codeburn.getOverview(period, provider, range) : codeburn.getOverview(period, provider),
-    [period, provider, range?.from, range?.to],
+    () => deviceAccountScope
+      ? codeburn.getOverview(period, provider, range ?? undefined, undefined, undefined, 'local', deviceAccountScope)
+      : range ? codeburn.getOverview(period, provider, range) : codeburn.getOverview(period, provider),
+    [period, provider, range?.from, range?.to, daKey],
   )
-  return <SpendContent period={period} provider={provider} range={range} overview={overview} />
+  return <SpendContent period={period} provider={provider} range={range} overview={overview} deviceAccountScope={deviceAccountScope} />
 }
 
 export function SpendContent({
@@ -75,21 +81,38 @@ export function SpendContent({
   refreshToken = 0,
   ready = true,
   onInvestigate,
+  deviceAccountScope,
+  overviewSpendFlow,
 }: {
   period: Period
   provider: string
   range?: DateRange | null
   overview: Polled<MenubarPayload>
+  overviewSpendFlow?: { key: string; value: SpendFlow; capturedAt: number }
   refreshToken?: number
   ready?: boolean
   onInvestigate?: (request: InvestigateRequest) => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
+  const secondaryKey = JSON.stringify([period, provider, range?.from, range?.to, daKey])
+  const [settledKey, setSettledKey] = useState<string | null>(null)
+  useEffect(() => {
+    if (!codeburn.onDataChanged) return
+    const timer = setTimeout(() => setSettledKey(secondaryKey), 250)
+    return () => clearTimeout(timer)
+  }, [secondaryKey])
+  const secondaryReady = !codeburn.onDataChanged || settledKey === secondaryKey
+  const flowKey = reportMemoKey('spendflow', period, provider, range, '', undefined, deviceAccountScope)
   // Gate on app-level readiness so boot hydrates the cache once (default true
   // keeps standalone renders/tests polling normally).
+  const seeded = daKey === 'd=all;a=' && overviewSpendFlow?.key === flowKey
   const flow = usePolled<SpendFlow>(
-    () => range ? codeburn.getSpendFlow(period, provider, range) : codeburn.getSpendFlow(period, provider),
-    [period, provider, range?.from, range?.to, refreshToken],
-    { enabled: ready, memoKey: reportMemoKey('spendflow', period, provider, range) },
+    () => deviceAccountScope
+      ? codeburn.getSpendFlow(period, provider, range ?? undefined, undefined, deviceAccountScope)
+      : range ? codeburn.getSpendFlow(period, provider, range) : codeburn.getSpendFlow(period, provider),
+    [period, provider, range?.from, range?.to, refreshToken, daKey],
+    { enabled: ready && (seeded || secondaryReady), memoKey: flowKey, subscribeChanges: true },
   )
 
   if (!overview.data) {
@@ -97,8 +120,12 @@ export function SpendContent({
     return <SectionSkeleton label={t('spend.loading.scanning')} rows={3} chart />
   }
 
-  const animateKey = `${period}|${provider}|${range?.from ?? ''}|${range?.to ?? ''}`
-  return <SpendPage data={overview.data} flow={flow} period={period} provider={provider} range={range} staleError={overview.error} animateKey={animateKey} onInvestigate={onInvestigate} />
+  const preview = overviewSpendFlow?.key === flowKey ? overviewSpendFlow.value : undefined
+  const reportAt = polledMemoTimestamp(flowKey) ?? flow.lastSuccessAt
+  const usingPreview = preview !== undefined && (flow.data == null || reportAt == null || overviewSpendFlow!.capturedAt > reportAt)
+  const displayedFlow = usingPreview ? { ...flow, data: preview } : flow
+  const animateKey = `${period}|${provider}|${range?.from ?? ''}|${range?.to ?? ''}|${daKey}`
+  return <SpendPage data={overview.data} flow={displayedFlow} usingFlowPreview={usingPreview} period={period} provider={provider} range={range} staleError={overview.error} animateKey={animateKey} onInvestigate={onInvestigate} deviceAccountScope={deviceAccountScope} secondaryReady={secondaryReady} />
 }
 
 function SpendPage({
@@ -110,8 +137,13 @@ function SpendPage({
   staleError,
   animateKey,
   onInvestigate,
+  deviceAccountScope,
+  secondaryReady,
+  usingFlowPreview,
 }: {
   data: MenubarPayload
+  secondaryReady: boolean
+  usingFlowPreview: boolean
   flow: ReturnType<typeof usePolled<SpendFlow>>
   period: Period
   provider: string
@@ -119,6 +151,7 @@ function SpendPage({
   staleError: CliError | null
   animateKey: string
   onInvestigate?: (request: InvestigateRequest) => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
   // `history.daily` is SPARSE (active days only), so zero-fill a contiguous
   // calendar window client-side; date keys are localDateKey / the CLI dateKey,
@@ -191,19 +224,21 @@ function SpendPage({
         <ProjectBreakdown projects={projects} onInvestigate={onInvestigate} />
       </div>
 
-      <BranchBreakdown period={period} provider={provider} range={range} />
+      {secondaryReady && <BranchBreakdown period={period} provider={provider} range={range} deviceAccountScope={deviceAccountScope} />}
 
+      {usingFlowPreview && <div role="status">{t('shell.overviewPreview')}</div>}
+      {usingFlowPreview && flow.error && <StaleBanner error={flow.error} />}
       <Panel title={t('spend.flow.title')} right={t('spend.flow.right')} className="scroll-x">
         {flow.data && flow.data.links.length ? (
           <Sankey flow={flow.data} />
         ) : flow.error ? (
           <CliErrorText error={flow.error} />
         ) : (
-          <EmptyNote>{flow.loading ? t('spend.flow.loading') : t('spend.flow.empty')}</EmptyNote>
+          <EmptyNote>{flow.loading || !secondaryReady ? t('spend.flow.loading') : t('spend.flow.empty')}</EmptyNote>
         )}
       </Panel>
 
-      <SpendPunchcard period={period} provider={provider} range={range} />
+      {secondaryReady && <SpendPunchcard period={period} provider={provider} range={range} deviceAccountScope={deviceAccountScope} />}
 
       <div className="spend-breakdowns">
         {breakdowns.length ? (

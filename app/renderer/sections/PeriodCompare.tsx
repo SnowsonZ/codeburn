@@ -13,9 +13,9 @@ import { formatCompact, formatUsd, shortenProjectPath } from '../lib/format'
 import { Usd, tokensOf } from '../components/Usd'
 import { localeTag, t } from '../i18n'
 import { codeburn } from '../lib/ipc'
-import { reportMemoKey } from '../lib/reportMemoKey'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
 import { trackEvent } from '../lib/track'
-import type { DateRange, PeriodContribution, PeriodDiffReport, PeriodRangeInfo, PeriodSessionDiff } from '../lib/types'
+import type { DateRange, DeviceAccountScope, PeriodContribution, PeriodDiffReport, PeriodRangeInfo, PeriodSessionDiff } from '../lib/types'
 import { Icon } from '../components/icons'
 
 // Compare periods: two ranges, one deterministic difference. A is the
@@ -203,6 +203,7 @@ export function PeriodCompare({
   refreshToken = 0,
   ready = true,
   onInspectContribution,
+  deviceAccountScope,
 }: {
   provider: string
   refreshToken?: number
@@ -210,6 +211,7 @@ export function PeriodCompare({
   /** Navigation adapter (until the goal-8 navigation lands): open the existing
    *  Sessions section scoped to one of the compared ranges. */
   onInspectContribution?: (range: DateRange, dimension: 'project' | 'model', key: string) => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
   const saved = useMemo(readPersisted, [])
   const defaults = useMemo(() => defaultSevenRanges(), [])
@@ -219,15 +221,18 @@ export function PeriodCompare({
   const [lens, setLens] = useState<Lens>(saved?.lens ?? 'projects')
   const [view, setView] = useState<View>(saved?.view ?? 'raw')
   const [drill, setDrill] = useState<{ dimension: 'project' | 'model'; key: string } | null>(null)
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
 
   useEffect(() => {
     persist({ preset, rangeA, rangeB, lens, view })
   }, [preset, rangeA, rangeB, lens, view])
 
   const report = usePolled<PeriodDiffReport>(
-    () => codeburn.getPeriodCompare(rangeA, rangeB, provider),
-    [rangeA.from, rangeA.to, rangeB.from, rangeB.to, provider, refreshToken],
-    { enabled: ready, memoKey: reportMemoKey('periodcompare-v2', 'week', provider, rangeA, `${rangeB.from}..${rangeB.to}`) },
+    () => deviceAccountScope
+      ? codeburn.getPeriodCompare(rangeA, rangeB, provider, undefined, deviceAccountScope)
+      : codeburn.getPeriodCompare(rangeA, rangeB, provider),
+    [rangeA.from, rangeA.to, rangeB.from, rangeB.to, provider, refreshToken, scopeKey],
+    { enabled: ready, memoKey: reportMemoKey('periodcompare-v2', 'week', provider, rangeA, `${rangeB.from}..${rangeB.to}`, undefined, deviceAccountScope) },
   )
 
   // One event per distinct (lens, view) actually put on screen, not per
@@ -298,6 +303,7 @@ export function PeriodCompare({
                 onInspectContribution={onInspectContribution}
                 provider={provider}
                 refreshToken={refreshToken}
+                deviceAccountScope={deviceAccountScope}
               />
               <details className="panel cmp-card pcmp-fold">
                 <summary>{t('compare.periodCompare.allMetrics')}</summary>
@@ -648,6 +654,7 @@ function MoversCard({
   onInspectContribution,
   provider,
   refreshToken,
+  deviceAccountScope,
 }: {
   report: PeriodDiffReport
   lens: Lens
@@ -659,6 +666,7 @@ function MoversCard({
   onInspectContribution?: (range: DateRange, dimension: 'project' | 'model', key: string) => void
   provider: string
   refreshToken: number
+  deviceAccountScope?: DeviceAccountScope
 }) {
   const [showAll, setShowAll] = useState(false)
   const ranked = (lens === 'projects' ? report.projects : report.models)
@@ -756,6 +764,7 @@ function MoversCard({
           drillKey={drill.key}
           onInspectContribution={onInspectContribution}
           onClose={() => onDrill(null)}
+          deviceAccountScope={deviceAccountScope}
         />
       )}
       <p className="pcmp-caption">{t('compare.periodCompare.movers.footerCaption')}</p>
@@ -773,6 +782,7 @@ function DrillPanel({
   drillKey,
   onInspectContribution,
   onClose,
+  deviceAccountScope,
 }: {
   rangeA: PeriodRangeInfo
   rangeB: PeriodRangeInfo
@@ -782,17 +792,28 @@ function DrillPanel({
   drillKey: string
   onInspectContribution?: (range: DateRange, dimension: 'project' | 'model', key: string) => void
   onClose: () => void
+  deviceAccountScope?: DeviceAccountScope
 }) {
+  const scopeKey = deviceAccountScopeKey(deviceAccountScope)
   const report = usePolled<PeriodSessionDiff>(
-    () => codeburn.getPeriodCompareSessions(
-      { from: rangeA.from, to: rangeA.to },
-      { from: rangeB.from, to: rangeB.to },
-      provider,
-      dimension,
-      drillKey,
-    ),
-    [rangeA.from, rangeA.to, rangeB.from, rangeB.to, provider, dimension, drillKey, refreshToken],
-    { memoKey: reportMemoKey('periodcomparesessions-v2', 'week', provider, { from: rangeA.from, to: rangeA.to }, JSON.stringify([rangeB.from, rangeB.to, dimension, drillKey])) },
+    () => deviceAccountScope
+      ? codeburn.getPeriodCompareSessions(
+          { from: rangeA.from, to: rangeA.to },
+          { from: rangeB.from, to: rangeB.to },
+          provider,
+          dimension,
+          drillKey,
+          deviceAccountScope,
+        )
+      : codeburn.getPeriodCompareSessions(
+          { from: rangeA.from, to: rangeA.to },
+          { from: rangeB.from, to: rangeB.to },
+          provider,
+          dimension,
+          drillKey,
+        ),
+    [rangeA.from, rangeA.to, rangeB.from, rangeB.to, provider, dimension, drillKey, refreshToken, scopeKey],
+    { memoKey: reportMemoKey('periodcomparesessions-v2', 'week', provider, { from: rangeA.from, to: rangeA.to }, JSON.stringify([rangeB.from, rangeB.to, dimension, drillKey]), undefined, deviceAccountScope) },
   )
   if (!report.data) {
     if (report.error) return <CliErrorPanel error={report.error} subject={t('compare.periodCompare.drill.subject')} />

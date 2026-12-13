@@ -1,11 +1,11 @@
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { existsSync } from 'fs'
 import { lstat, readFile, readdir, stat } from 'fs/promises'
 import { createHash } from 'crypto'
 import { performance } from 'node:perf_hooks'
 import { basename, dirname, join, resolve, sep } from 'path'
 import { FS_SCAN_CONCURRENCY, mapWithConcurrency, readSessionLines } from './fs-utils.js'
-import { billableOutputTokens, calculateCost, calculateLocalModelSavings, getShortModelName, modelRowKey, pricingModelAt, isProxiedPath, getProxyPathsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getLocalModelSavingsConfigHash, recordedCostFallback, getModelRoute, isStandInPricedAt, findUnpricedModels, hasPriceDiscounts } from './models.js'
+import { codexCacheWrites, refreshMissingPrices, getPricingGenerationKey, billableOutputTokens, calculateCost, calculateLocalModelSavings, getShortModelName, modelRowKey, pricingModelAt, isProxiedPath, getProxyPathsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getLocalModelSavingsConfigHash, recordedCostFallback, getModelRoute, isStandInPricedAt, hasReferencePrice, findUnpricedModels, hasPriceDiscounts } from './models.js'
 import { resolveSubagentAttribution, sessionIdentity } from './sessions-report.js'
 import { applyCodexSessionNames } from './codex-session-index.js'
 import { applyClaudeIdentities, identityLogPath, observeClaudeIdentities } from './claude-identity.js'
@@ -68,7 +68,15 @@ import type { CodexFullParse } from './providers/codex.js'
 import { dateKey } from './day-aggregator.js'
 import { folderNameOriginKey, isTemporaryProjectPath, linkedOriginKey, projectOriginKey, saveGitOrigins, TEMPORARY_PROJECTS } from './git-origin.js'
 import { behavioralCallWeight, isBehavioralTurn } from './behavioral-weight.js'
-import { gatewayIncludedInTotals } from './config.js'
+import { gatewayIncludedInTotals, readConfig } from './config.js'
+import { applyAccounts } from './account-resolver.js'
+import { reportBillingLinks, linkBillingAccounts } from './billing-links.js'
+import { loadSingleAccountPolicy } from './single-account-policy.js'
+import { MirrorStore, dedupeCrossDeviceSessions } from './hub/mirror-store.js'
+import { isPendingPrice, quoteCall } from './speed-usage.js'
+import { inferSessionProvider } from './session-output.js'
+import { loadOrCreateIdentity } from './sharing/identity.js'
+import { getSharingDir } from './sharing/store.js'
 import { coverageFor, cursorImportPath, dropImportCoveredCalls, loadCursorImport, replacedProviders } from './cursor-import.js'
 import { RetryableSourceError, type ParsedProviderCall, type Provider, type SessionSource } from './providers/types.js'
 import type {
@@ -77,6 +85,7 @@ import type {
   ClassifiedTurn,
   ContentBlock,
   DateRange,
+  DeviceRef,
   JournalEntry,
   ParsedApiCall,
   ParsedTurn,
@@ -2333,6 +2342,7 @@ async function scanProjectDirs(
   // same set so `section.files` still holds them when summaries are built.
   for (const [filePath, cached] of cacheEntriesInLoadOrder(diskCache, 'claude')) {
     if (allDiscoveredFiles.has(filePath)) continue
+    if (readOnly && !sourcePathStatCandidates(filePath).some(path => existsSync(path))) readOnlyServedStale = true
     if (isCacheStub(cached)) {
       // Never a WSL path (those always load in full).
       if (readOnly || cached.hasPr) servedStubs.push(cached.keys)
@@ -2920,6 +2930,8 @@ const PARSE_PRICED_COST_PROVIDERS: ReadonlySet<string> = new Set(['devin', 'anti
 function providerCallToCachedCall(call: ParsedProviderCall): CachedCall {
   return {
     provider: call.provider,
+    ...(call.billingChannel ? { billingChannel: call.billingChannel } : {}),
+    ...(call.hermesBillingChannel ? { hermesBillingChannel: call.hermesBillingChannel } : {}),
     model: call.model,
     usage: {
       inputTokens: call.inputTokens,
@@ -2934,6 +2946,7 @@ function providerCallToCachedCall(call: ParsedProviderCall): CachedCall {
     costUSD: (REPORTED_COST_PROVIDERS.has(call.provider) || call.costFromBilling === true) ? call.costUSD : undefined,
     ...(call.fallbackCostUSD ? { fallbackCostUSD: call.fallbackCostUSD } : {}),
     isEstimated: call.costIsEstimated || undefined,
+    ...(call.hermesCostBasis ? { hermesCostBasis: call.hermesCostBasis } : {}),
     ...(call.costRung ? { costRung: call.costRung } : {}),
     speed: call.speed,
     timestamp: call.timestamp,
@@ -2984,6 +2997,8 @@ async function canonicalizeProviderCallProject(call: ParsedProviderCall): Promis
 function apiCallToCachedCall(call: ParsedApiCall): CachedCall {
   return {
     provider: call.provider,
+    ...(call.billingChannel ? { billingChannel: call.billingChannel } : {}),
+    ...(call.hermesBillingChannel ? { hermesBillingChannel: call.hermesBillingChannel } : {}),
     model: call.model,
     usage: { ...call.usage, cacheCreationOneHourTokens: call.cacheCreationOneHourTokens ?? 0 },
     isEstimated: call.isEstimated || undefined,
@@ -3088,8 +3103,19 @@ function providerCallsToCachedTurns(calls: ParsedProviderCall[]): CachedTurn[] {
   return turns
 }
 
-export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
+function normalizedUsage<T extends TokenUsage>(call: { usage: T; provider: string; model: string; timestamp: string }): T {
   const u = call.usage
+  const read = Math.max(u.cacheReadInputTokens ?? 0, u.cachedInputTokens ?? 0)
+  const writes = call.provider === 'codex' && u.cacheCreationInputTokens > 0
+    ? codexCacheWrites(pricingModelAt(call.model, call.timestamp), u.cacheCreationInputTokens)
+    : u.cacheCreationInputTokens
+  if (read === u.cacheReadInputTokens && writes === u.cacheCreationInputTokens) return u
+  return { ...u, inputTokens: u.inputTokens + (u.cacheCreationInputTokens - writes),
+    cacheReadInputTokens: read, cacheCreationInputTokens: writes }
+}
+
+export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
+  const u = normalizedUsage(call)
   // Cache-rehydration twin of the fresh-parse pricing in
   // src/providers/codex.ts (and every other provider's parser): both go
   // through billableOutputTokens so a cached read and a cold parse can never
@@ -3102,11 +3128,18 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
   )
   const listCostUSD = priceAt(false)
   const fallbackCostUSD = call.costUSD === undefined ? recordedCostFallback(call.model, listCostUSD, call.fallbackCostUSD) : undefined
-  const tokenPriced = call.costUSD === undefined && fallbackCostUSD === undefined
+  // A cached Antigravity zero may be our own old calculation. Never replace
+  // a provider invoice, a positive charge or an included subscription call.
+  const recoverZero = call.provider === 'antigravity' && call.costUSD === 0 && call.billing !== 'subscription' && listCostUSD > 0 && hasReferencePrice(call.model)
+  const tokenPriced = (call.costUSD === undefined || recoverZero) && fallbackCostUSD === undefined
   const discounted = tokenPriced && hasPriceDiscounts()
   const costUSD = discounted ? priceAt(true) : listCostUSD
+  const free = call.provider === 'opencode' && call.billingChannel === 'opencode-free' && call.model.endsWith('-free') &&
+    !call.costUSD && !call.fallbackCostUSD
   const apiCall = applyLocalModelSavings({
     provider: call.provider,
+    ...(call.billingChannel ? { billingChannel: call.billingChannel } : {}),
+    ...(call.hermesBillingChannel ? { hermesBillingChannel: call.hermesBillingChannel } : {}),
     model: call.model,
     usage: {
       inputTokens: u.inputTokens,
@@ -3117,8 +3150,9 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
       reasoningTokens: u.reasoningTokens,
       webSearchRequests: u.webSearchRequests,
     },
-    costUSD: call.costUSD ?? fallbackCostUSD ?? costUSD,
-    isEstimated: call.isEstimated || (call.costUSD === undefined && isStandInPricedAt(call.model, call.timestamp)) || undefined,
+    costUSD: free ? 0 : recoverZero ? costUSD : call.costUSD ?? fallbackCostUSD ?? costUSD,
+    ...(free && costUSD > 0 ? { freeEstimateUSD: costUSD } : {}),
+    isEstimated: call.isEstimated || (tokenPriced && isStandInPricedAt(call.model, call.timestamp)) || undefined,
     tools: call.tools,
     mcpTools: extractMcpTools(call.tools),
     skills: call.skills,
@@ -3142,8 +3176,10 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
       ? { supplementaryAccounting: true }
       : {}),
   })
-  apiCall.costBasis = call.billing === 'subscription' && call.costUSD === 0 ? 'included'
+  apiCall.costBasis = free || (call.billing === 'subscription' && call.costUSD === 0) ? 'included'
     : apiCall.isEstimated ? 'estimated'
+    : call.provider === 'hermes' && call.hermesCostBasis === 'calculated'
+      ? (apiCall.costUSD === 0 && findUnpricedModels([{ model: call.model, calls: 1, cost: 0 }]).length > 0 ? 'unpriced' : 'calculated')
     : (call.costUSD !== undefined && !PARSE_PRICED_COST_PROVIDERS.has(call.provider)) || fallbackCostUSD !== undefined ? 'recorded'
     : apiCall.costUSD === 0 && findUnpricedModels([{ model: call.model, calls: 1, cost: 0 }]).length > 0 ? 'unpriced'
     : 'calculated'
@@ -3152,7 +3188,7 @@ export function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
   if (apiCall.costBasis === 'estimated' && call.provider === 'claude' && call.isEstimated && tokenPriced && !isStandInPricedAt(call.model, call.timestamp)) {
     apiCall.estimatedCostUSD = Math.min(apiCall.costUSD, Math.max(0, costUSD - priceAt(discounted, 0)))
   }
-  if (costUSD < listCostUSD && !apiCall.isLocalSavings) apiCall.listCostUSD = listCostUSD
+  if (!free && costUSD < listCostUSD && !apiCall.isLocalSavings) apiCall.listCostUSD = listCostUSD
   return apiCall
 }
 
@@ -3771,6 +3807,9 @@ export async function parseProviderSources(
   const antigravityCacheDir = providerName === 'antigravity' ? getCodeburnCacheDir() : undefined
   if (antigravityCacheDir && !readOnly) await preloadAntigravityCache(antigravityCacheDir)
 
+  // Hermes' ledger can replay a removed DB row but does not store its model.
+  // Retain the old section long enough to recover that model on a version bump.
+  const priorHermesFiles = providerName === 'hermes' ? diskCache.providers.hermes?.files : undefined
   const section = getOrCreateProviderSection(diskCache, providerName)
   if (providerName === 'hermes' && !readOnly) {
     try {
@@ -3898,6 +3937,7 @@ export async function parseProviderSources(
   if (readOnly && providerName !== 'claude') {
     for (const [path, cached] of cacheEntriesInLoadOrder(diskCache, providerName)) {
       if (allDiscoveredFiles.has(path)) continue
+      if (!sourcePathStatCandidates(path).some(candidate => existsSync(candidate))) readOnlyServedStale = true
       if (isCacheStub(cached)) {
         servedSources.push({ provider: providerName, path, project: providerName })
         allDiscoveredFiles.add(path)
@@ -3931,15 +3971,18 @@ export async function parseProviderSources(
 
   // Parser dedup: cross-provider keys + cached file keys.
   // Separate from seenKeys so parsing doesn't suppress query-time output.
-  const parserDedup = new Set(seenKeys)
-  for (const { cached } of unchangedSources) {
-    for (const turn of cached.turns) {
-      for (const call of turn.calls) {
-        parserDedup.add(call.deduplicationKey)
+  const parserDedup = new Set<string>()
+  if (changedSources.some(({ fp }) => !dateRange || fp.mtimeMs >= dateRange.start.getTime())) {
+    for (const key of seenKeys) parserDedup.add(key)
+    for (const { cached } of unchangedSources) {
+      for (const turn of cached.turns) {
+        for (const call of turn.calls) {
+          parserDedup.add(call.deduplicationKey)
+        }
       }
     }
+    for (const path of stubServed) for (const turn of stubs?.get(path)?.keys ?? []) for (const key of turn) parserDedup.add(key)
   }
-  for (const path of stubServed) for (const turn of stubs?.get(path)?.keys ?? []) for (const key of turn) parserDedup.add(key)
 
   // Codex rollouts are the bulk of a cold parse (multi-GB against Claude's
   // hundreds of MB), so whole-file decodes go to worker threads. A file the
@@ -4004,7 +4047,7 @@ export async function parseProviderSources(
       // multiple sources mapping to the same file path can merge their turns.
       // Durable providers (e.g. copilot OTel) never clear existing entries so
       // that pruned-away data is preserved for monotonic monthly totals.
-      const priorEntry = section.files[source.path]
+      const priorEntry = section.files[source.path] ?? priorHermesFiles?.[source.path]
       if (!(source.durable ?? provider.durableSources) && !clearedPaths.has(source.path)) {
         delete section.files[source.path]
         markCacheDirty(diskCache, providerName, source.path)
@@ -4051,6 +4094,21 @@ export async function parseProviderSources(
           }
           incomplete = parser.incomplete?.() ?? false
           if (providerName === 'warp') providerCalls = keepCachedWarpShares(priorEntry, providerCalls)
+        }
+        if (providerName === 'hermes' && priorEntry) {
+          const previous = new Map(priorEntry.turns.flatMap(t => t.calls).map(c => [c.deduplicationKey, c]))
+          providerCalls = providerCalls.map(call => {
+            const cached = previous.get(call.deduplicationKey)
+            if (call.model !== 'unknown' || !cached || cached.model === 'unknown') return call
+            return {
+              ...call,
+              model: cached.model,
+              ...(cached.hermesBillingChannel ? { hermesBillingChannel: cached.hermesBillingChannel } : {}),
+              costIsEstimated: call.hermesCostBasis === 'calculated'
+                ? isStandInPricedAt(cached.model, call.timestamp)
+                : call.costIsEstimated,
+            }
+          })
         }
         const canonicalCalls = await Promise.all(providerCalls.map(canonicalizeProviderCallProject))
         const turns = providerCallsToCachedTurns(canonicalCalls)
@@ -5244,7 +5302,7 @@ function burstReuse(dateRange: DateRange, sig: string): ProjectSummary[] | null 
   const startMs = dateRange.start.getTime()
   const endMs = dateRange.end.getTime()
   for (const entry of sessionCache.values()) {
-    if (entry.sig !== sig || entry.startMs !== startMs || entry.endMs === undefined) continue
+    if (entry.sig !== sig || entry.startMs !== startMs || entry.endMs === undefined || entry.hydrationComplete === false) continue
     // Validated against the span actually SERVED: the entry's own range widened
     // to the requested end, since that is what the caller receives.
     const validation = parseReuseValidator?.(entry.validatedFrom, { startMs: entry.startMs!, endMs: Math.max(entry.endMs, endMs) }) ?? 'unknown'
@@ -5253,10 +5311,8 @@ function burstReuse(dateRange: DateRange, sig: string): ProjectSummary[] | null 
     if (validation === 'dirty') continue
     const age = now - entry.createdAt
     const insideBurst = age <= windowMs
-    // Same rule as the exact-key arm: an incomplete (deferred) parse keeps
-    // only the short burst window — the validated extension must not delay
-    // its promised retry to the five-minute cap.
-    const validatedClean = validation === 'clean' && age <= VALIDATED_REUSE_CAP_MS && entry.hydrationComplete !== false
+    // Incomplete parses are never reusable; the next request retries them.
+    const validatedClean = validation === 'clean' && age <= VALIDATED_REUSE_CAP_MS
     if (!insideBurst && !validatedClean) continue
     if (endMs < entry.endMs || endMs - entry.endMs > Math.max(windowMs, validatedClean ? VALIDATED_REUSE_CAP_MS : 0)) continue
     if (entry.hydrationComplete !== undefined) sessionHydrationComplete = entry.hydrationComplete
@@ -5285,7 +5341,7 @@ function cacheKey(dateRange: DateRange | undefined, providerFilter: string | und
   // background fill that follows it moments later. Absent outside the scope, so
   // every non-cold-start key is byte-identical to what it was.
   const floor = firstPaintFloorMs === null ? '' : `:paint${firstPaintFloorMs}`
-  return `${s}:${providerFilter ?? 'all'}:${claudeRoots}:${getProxyPathsConfigHash()}:${getModelAliasesConfigHash()}:${getPriceOverridesConfigHash()}:${getLocalModelSavingsConfigHash()}${floor}`
+  return `${s}:${providerFilter ?? 'all'}:${claudeRoots}:${getProxyPathsConfigHash()}:${getModelAliasesConfigHash()}:${getPriceOverridesConfigHash()}:${getLocalModelSavingsConfigHash()}:${getPricingGenerationKey()}${floor}`
 }
 
 export function clearSessionCache(): void {
@@ -5457,6 +5513,9 @@ function isSpawnParent(session: SessionSummary): boolean {
 // filtered slice (without this, a filtered CHILD loses its parentSessionId and can
 // never be linked, and a filtered parent loses its prLinks).
 function carryLinkageFields(rebuilt: SessionSummary, original: SessionSummary): void {
+  if (original.device) rebuilt.device = original.device
+  if (original.account) rebuilt.account = original.account
+  if (original.identity) rebuilt.identity = original.identity
   if (original.everHadBranch) rebuilt.everHadBranch = true
   if (original.prLinks?.length) rebuilt.prLinks = original.prLinks
   if (original.prAttributionSource) rebuilt.prAttributionSource = original.prAttributionSource
@@ -5487,7 +5546,7 @@ export function mergeProjectSplits(projects: ProjectSummary[]): ProjectSummary[]
     for (const session of project.sessions) {
       const split = session.projectSplit
       if (!split) continue
-      const key = `${split.primaryProjectPath}\0${session.sessionId}`
+      const key = JSON.stringify([session.device?.id ?? null, inferSessionProvider(session), split.primaryProjectPath, session.sessionId])
       const group = groups.get(key)
       if (!group) groups.set(key, { home: project, slices: [session] })
       else {
@@ -5979,6 +6038,77 @@ export function filterProjectsByIdentity(projects: ProjectSummary[], hash: strin
   for (const project of projects) {
     const sessions = project.sessions.filter(session => session.identity?.hash === hash)
     const anchors = (project.subagentAnchors ?? []).filter(anchor => anchor.identity?.hash === hash)
+    if (sessions.length === 0 && anchors.length === 0) continue
+    filtered.push(summarizeProject(project.project, project.projectPath, sessions, anchors))
+  }
+  return filtered.sort((a, b) => b.totalCostUSD - a.totalCostUSD)
+}
+
+export function filterProjectsByDevice(
+  projects: ProjectSummary[],
+  devices: string[],
+  localDeviceId?: string,
+): ProjectSummary[] {
+  const normalized = devices.map(d => d.trim()).filter(Boolean)
+  if (normalized.length === 0 || normalized.some(d => d.toLowerCase() === 'all')) {
+    return projects
+  }
+  const wanted = new Set(normalized)
+  const wantsLocal = wanted.has('local') || (localDeviceId ? wanted.has(localDeviceId) : false)
+  const matches = (session: SessionSummary): boolean => {
+    if (!session.device) return wantsLocal
+    if (wantsLocal && (session.device.id === 'local' || (localDeviceId && session.device.id === localDeviceId))) {
+      return true
+    }
+    return wanted.has(session.device.id) || wanted.has(session.device.name)
+  }
+  const filtered: ProjectSummary[] = []
+  for (const project of projects) {
+    const sessions = project.sessions.filter(matches)
+    const anchors = (project.subagentAnchors ?? []).filter(matches)
+    if (sessions.length === 0 && anchors.length === 0) continue
+    filtered.push(summarizeProject(project.project, project.projectPath, sessions, anchors))
+  }
+  return filtered.sort((a, b) => b.totalCostUSD - a.totalCostUSD)
+}
+
+export function filterProjectsByAccount(
+  projects: ProjectSummary[],
+  accounts: string[],
+): ProjectSummary[] {
+  const normalized = accounts.map(a => a.trim()).filter(Boolean)
+  if (normalized.length === 0 || normalized.some(a => a.toLowerCase() === 'all')) {
+    return projects
+  }
+  const wanted = new Set(normalized)
+  const matches = (session: SessionSummary): boolean => {
+    if (session.account) {
+      if (wanted.has(session.account.id) || wanted.has(session.account.label)) return true
+    }
+    if (session.identity) {
+      if (wanted.has(session.identity.hash) || wanted.has(session.identity.label)) return true
+    }
+    return false
+  }
+  const filtered: ProjectSummary[] = []
+  for (const project of projects) {
+    const sessions = project.sessions.flatMap(session => {
+      if (!session.turns.some(t => t.assistantCalls.some(c => c.account))) return matches(session) ? [session] : []
+      const turns = session.turns.flatMap(turn => {
+        const sliced = classifiedTurnSlicedToCalls(turn, call => {
+          const account = call.account ?? session.account
+          return !!account && (wanted.has(account.id) || wanted.has(account.label))
+        })
+        return sliced ? [sliced] : []
+      })
+      if (!turns.length) return []
+      const rebuilt = buildSessionSummary(session.sessionId, session.project, turns, session.mcpInventory, session.source)
+      carryLinkageFields(rebuilt, session)
+      const scopedAccount = turns.flatMap(t => t.assistantCalls).find(c => c.account)?.account
+      if (scopedAccount) rebuilt.account = scopedAccount
+      return [rebuilt]
+    })
+    const anchors = (project.subagentAnchors ?? []).filter(matches)
     if (sessions.length === 0 && anchors.length === 0) continue
     filtered.push(summarizeProject(project.project, project.projectPath, sessions, anchors))
   }
@@ -6611,14 +6741,296 @@ export function aggregateOnlyCostUSD(projects: ProjectSummary[]): number {
 /// caller gets the shared default, which is what makes `models`, `sessions`,
 /// `export`, `compare`, `spend`, `yield`, `audit`, `budget` and the sync push
 /// agree with the headline without each one knowing the rule.
-export function parseAllSessions(
+export type ParseAllSessionsOpts = {
+  includeAggregateOnly?: boolean
+  projectHarnessAccounts?: boolean
+  onCrossDeviceDuplicates?: (sessions: SessionSummary[], original?: ProjectSummary[]) => void
+  devices?: string[]
+  accounts?: string[]
+  mirrorStore?: MirrorStore
+  localDevice?: DeviceRef
+}
+
+export async function resolveParserLocalDevice(): Promise<DeviceRef> {
+  const cfg = await readConfig().catch(() => ({}))
+  try {
+    const identity = await loadOrCreateIdentity(getSharingDir())
+    return {
+      id: (await import('./hub/auth-store.js')).registeredDeviceId(cfg, await (await import('./hub/auth-store.js')).readHubAuth()) ?? identity.fingerprint.slice(0, 12),
+      name: (cfg as { deviceName?: string }).deviceName?.trim() || identity.name || hostname(),
+    }
+  } catch {
+    return {
+      id: 'local',
+      name: (cfg as { deviceName?: string }).deviceName?.trim() || hostname(),
+    }
+  }
+}
+
+let interactiveRefreshWaitMs: number | undefined
+
+/** Desktop reports may return a labelled partial result instead of blocking behind another process. */
+export async function withInteractiveRefreshWait<T>(waitMs: number, fn: () => Promise<T>): Promise<T> {
+  const previous = interactiveRefreshWaitMs
+  interactiveRefreshWaitMs = waitMs
+  try { return await fn() } finally { interactiveRefreshWaitMs = previous }
+}
+
+let reportSignal: AbortSignal | undefined
+let sessionCompletenessAudit: ((complete: boolean) => void) | null = null
+
+/** Conservatively report whether every parse in a served report was complete. */
+export async function withSessionCompletenessAudit<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<{ result: T; complete: boolean }> {
+  const prior = sessionCompletenessAudit
+  const priorSignal = reportSignal
+  reportSignal = signal
+  let seen = false
+  let complete = true
+  sessionCompletenessAudit = value => {
+    seen = true
+    complete = complete && value
+    prior?.(value)
+  }
+  try {
+    const result = await fn()
+    return { result, complete: seen && complete }
+  } finally {
+    sessionCompletenessAudit = prior
+    reportSignal = priorSignal
+  }
+}
+
+// Keep the source snapshot immutable. A previous exporter may have seen
+// a model before the catalog did. A zero alone is never evidence of that.
+function priceMissingCall(call: ParsedApiCall): ParsedApiCall {
+  if (!isPendingPrice(call)) return call
+  const normalized = { ...call, usage: normalizedUsage(call) }
+  const list = quoteCall(normalized, call.speed, undefined, false)
+  if (!(list > 0)) return call
+  const costUSD = hasPriceDiscounts() ? quoteCall(normalized) : list
+  const estimated = call.isEstimated || isStandInPricedAt(call.model, call.timestamp)
+  return { ...normalized, costUSD, recoveredPrice: true, ...(estimated ? { isEstimated: true } : {}), costBasis: estimated ? 'estimated' : 'calculated',
+    ...(costUSD < list ? { listCostUSD: list } : {}) }
+}
+
+async function priceMissingUsage(projects: ProjectSummary[]): Promise<ProjectSummary[]> {
+  const pending = new Set<SessionSummary>()
+  for (const project of projects) for (const session of project.sessions) {
+    if (session.turns.some(turn => turn.assistantCalls.some(isPendingPrice))) pending.add(session)
+  }
+  if (!pending.size) return projects
+  const models = new Set<string>()
+  for (const session of pending) for (const turn of session.turns) for (const call of turn.assistantCalls) {
+    if (isPendingPrice(call)) models.add(pricingModelAt(call.model, call.timestamp))
+  }
+  await refreshMissingPrices(models)
+  reportSignal?.throwIfAborted()
+  return projects.map(project => {
+    let changed = false
+    const sessions = project.sessions.map(session => {
+      if (!pending.has(session)) return session
+      let priced = false
+      let previousCost = 0
+      const turns = session.turns.map(turn => ({ ...turn, assistantCalls: turn.assistantCalls.map(call => {
+        previousCost += call.costUSD
+        const next = priceMissingCall(call)
+        if (next !== call) priced = true
+        return next
+      }) }))
+      // An independent session invoice may cover calls that have no line-item
+      // price. Never replace that amount with a sum of partial call details.
+      if (!priced || Math.abs(previousCost - session.totalCostUSD) > 1e-8) return session
+      const rebuilt = buildSessionSummary(session.sessionId, session.project, turns)
+      changed = true
+      return { ...session, turns, totalCostUSD: rebuilt.totalCostUSD, totalEstimatedCostUSD: rebuilt.totalEstimatedCostUSD,
+        totalInputTokens: rebuilt.totalInputTokens, totalCacheReadTokens: rebuilt.totalCacheReadTokens, totalCacheWriteTokens: rebuilt.totalCacheWriteTokens,
+        modelBreakdown: rebuilt.modelBreakdown, categoryBreakdown: rebuilt.categoryBreakdown,
+        skillBreakdown: rebuilt.skillBreakdown, subagentBreakdown: rebuilt.subagentBreakdown }
+    })
+    return changed ? { ...project, ...summarizeProject(project.project, project.projectPath, sessions, project.subagentAnchors) } : project
+  })
+}
+
+export async function parseAllSessions(
   dateRange?: DateRange,
   providerFilter?: string,
-  opts?: { includeAggregateOnly?: boolean },
+  opts?: ParseAllSessionsOpts,
 ): Promise<ProjectSummary[]> {
-  const parsed = parseAllSessionsUnfiltered(dateRange, providerFilter).then(applyCodexSessionNames).then(projects => applyClaudeIdentities(projects))
-  if (opts?.includeAggregateOnly === true) return parsed
-  return parsed.then(projects => excludeAggregateOnlyProjects(projects, providerFilter))
+  try {
+    reportSignal?.throwIfAborted()
+    const parsed = await parseAllSessionsImpl(dateRange, providerFilter, opts)
+    reportSignal?.throwIfAborted()
+    return await priceMissingUsage(parsed)
+  } finally {
+    sessionCompletenessAudit?.(sessionHydrationComplete)
+  }
+}
+
+async function parseAllSessionsImpl(
+  dateRange?: DateRange,
+  providerFilter?: string,
+  opts?: ParseAllSessionsOpts,
+): Promise<ProjectSummary[]> {
+  const normalizedDevices = opts?.devices?.map(d => d.trim()).filter(Boolean)
+  const normalizedAccounts = opts?.accounts?.map(a => a.trim()).filter(Boolean)
+  // A raw read also feeds daily seals and outgoing sync. Do not apply the
+  // viewer's links there or introduce an await before cache scope capture.
+  const scoped = normalizedDevices?.length || normalizedAccounts?.length || opts?.projectHarnessAccounts || opts?.mirrorStore
+  const config: Awaited<ReturnType<typeof readConfig>> = scoped ? await readConfig().catch(() => ({})) : {}
+  const links = scoped ? reportBillingLinks(config) : undefined
+  const isDefaultLocalOnly =
+    !links && !opts?.projectHarnessAccounts &&
+    (!normalizedDevices || normalizedDevices.length === 0 || (normalizedDevices.length === 1 && normalizedDevices[0] === 'local')) &&
+    (!normalizedAccounts || normalizedAccounts.length === 0) &&
+    !opts?.mirrorStore
+
+  if (isDefaultLocalOnly) {
+    const parsed = await parseAllSessionsUnfiltered(dateRange, providerFilter)
+      .then(applyCodexSessionNames)
+      .then(projects => applyClaudeIdentities(projects))
+    if (opts?.includeAggregateOnly === true) return parsed
+    return excludeAggregateOnlyProjects(parsed, providerFilter)
+  }
+
+  const devices = normalizedDevices && normalizedDevices.length > 0 ? normalizedDevices : ['local']
+  const wantsAllDevices = devices.some(d => d.toLowerCase() === 'all')
+  const localDevice = opts?.localDevice ?? (await resolveParserLocalDevice())
+  const wantsLocal =
+    wantsAllDevices ||
+    devices.includes('local') ||
+    devices.includes(localDevice.id) ||
+    devices.includes(localDevice.name)
+  const wantsRemote =
+    wantsAllDevices ||
+    devices.some(d => d !== 'local' && d !== localDevice.id && d !== localDevice.name)
+
+  let localProjects: ProjectSummary[] = []
+  let sourcesComplete = true
+  let localComplete = true
+  if (!wantsLocal) {
+    // A remote-only query has no local parse from which to inherit a verdict.
+    sessionHydrationComplete = true
+    sessionFirstPaintDeferred = false
+  }
+  if (wantsLocal) {
+    localProjects = await parseAllSessionsUnfiltered(dateRange, providerFilter)
+      .then(applyCodexSessionNames)
+      .then(projects => applyClaudeIdentities(projects))
+    reportSignal?.throwIfAborted()
+    localComplete = sessionHydrationComplete
+    localProjects = localProjects.map(project => ({
+      ...project,
+      sessions: project.sessions.map(s => ({ ...s, device: s.device ?? localDevice })),
+      ...(project.subagentAnchors
+        ? { subagentAnchors: project.subagentAnchors.map(a => ({ ...a, device: a.device ?? localDevice })) }
+        : {}),
+    }))
+  }
+
+  let mergedProjects = localProjects
+  let crossDeviceDuplicates: SessionSummary[] = []
+  if (wantsRemote) {
+    const store = opts?.mirrorStore ?? new MirrorStore()
+    const markIncomplete = () => { sourcesComplete = false }
+    const allMirrorIds = await store.listDeviceIds(markIncomplete)
+    const meta = await store.readDevicesMeta(markIncomplete)
+    const targetRemoteIds = allMirrorIds.filter(id => {
+      if (wantsLocal && id === localDevice.id) return false
+      if (wantsAllDevices) return true
+      const name = meta.devices[id]?.name
+      return devices.includes(id) || (name ? devices.includes(name) : false)
+    })
+
+    if (targetRemoteIds.length > 0) {
+      const rawRemote = await store.readSessions(targetRemoteIds, dateRange, markIncomplete, providerFilter === 'all' ? undefined : providerFilter)
+      const filteredRemote = rawRemote.filter(s => {
+        if (!providerFilter || providerFilter === 'all') return true
+        return inferSessionProvider(s) === providerFilter
+      })
+
+      if (filteredRemote.length > 0 || localProjects.length > 0) {
+        const localSessions = localProjects.flatMap(p => p.sessions)
+        const anchorsByProject = new Map<string, SessionSummary[]>()
+        const projectNames = new Map<string, { project: string; projectPath: string }>()
+        for (const p of localProjects) {
+          const key = p.projectPath || p.project
+          projectNames.set(key, { project: p.project, projectPath: p.projectPath })
+          if (p.subagentAnchors?.length) {
+            anchorsByProject.set(key, [...p.subagentAnchors])
+          }
+        }
+
+        const { sessions: deduped, crossDeviceDuplicates: duplicates } = dedupeCrossDeviceSessions(
+          [...localSessions, ...filteredRemote],
+          localDevice.id,
+          links?.deviceIds,
+        )
+
+        crossDeviceDuplicates = duplicates
+        const byProject = new Map<string, SessionSummary[]>()
+        for (const s of deduped) {
+          const key = s.workingDirectory || s.project || 'unknown'
+          if (!projectNames.has(key)) {
+            projectNames.set(key, { project: s.project || key, projectPath: s.workingDirectory || '' })
+          }
+          const list = byProject.get(key) ?? []
+          list.push(s)
+          byProject.set(key, list)
+        }
+
+        const rebuilt: ProjectSummary[] = []
+        for (const [key, info] of projectNames.entries()) {
+          const sessions = byProject.get(key) ?? []
+          const anchors = anchorsByProject.get(key) ?? []
+          if (sessions.length === 0 && anchors.length === 0) continue
+          rebuilt.push(summarizeProject(info.project, info.projectPath, sessions, anchors))
+        }
+        mergedProjects = rebuilt.sort((a, b) => b.totalCostUSD - a.totalCostUSD)
+      }
+    }
+  }
+
+  let attributed = await applyAccounts(mergedProjects, {
+    deviceId: localDevice.id,
+    deviceName: localDevice.name,
+    config,
+  })
+
+  if (config.singleAccountProviders) {
+    const policy = await loadSingleAccountPolicy(config, opts?.mirrorStore ?? new MirrorStore(), localDevice.id, attributed.flatMap(p => p.sessions))
+    attributed = policy.projectSessions(attributed, localDevice.id)
+  }
+
+  if ((opts?.projectHarnessAccounts || normalizedAccounts?.length) && config.harnessAccountFallback === true) {
+    attributed = (await import('./harness-accounts.js')).projectHarnessSessions(attributed)
+  }
+
+  // Duplicate evidence must use the identities present in the device ledgers.
+  const original = links && crossDeviceDuplicates.length ? attributed : undefined
+  if (links) attributed = linkBillingAccounts(attributed, links, localDevice.id, config.accountAliases)
+  if (!wantsAllDevices && devices.length > 0) {
+    attributed = filterProjectsByDevice(attributed, devices, localDevice.id)
+  }
+  if (normalizedAccounts && normalizedAccounts.length > 0) {
+    attributed = filterProjectsByAccount(attributed, normalizedAccounts)
+  }
+  sessionHydrationComplete = localComplete && sourcesComplete
+  if (opts?.onCrossDeviceDuplicates && crossDeviceDuplicates.length) {
+    let duplicateProjects: ProjectSummary[] = crossDeviceDuplicates.map(session => summarizeProject(session.project, session.workingDirectory || '', [session]))
+    duplicateProjects = await applyAccounts(duplicateProjects, { deviceId: localDevice.id, deviceName: localDevice.name, config, observe: false })
+    if (config.singleAccountProviders) {
+      const policy = await loadSingleAccountPolicy(config, opts?.mirrorStore ?? new MirrorStore(), localDevice.id, duplicateProjects.flatMap(p => p.sessions))
+      duplicateProjects = policy.projectSessions(duplicateProjects, localDevice.id)
+    }
+    if ((opts.projectHarnessAccounts || normalizedAccounts?.length) && config.harnessAccountFallback === true) {
+      duplicateProjects = (await import('./harness-accounts.js')).projectHarnessSessions(duplicateProjects)
+    }
+    if (normalizedAccounts?.length) duplicateProjects = filterProjectsByAccount(duplicateProjects, normalizedAccounts)
+    if (!opts.includeAggregateOnly) duplicateProjects = excludeAggregateOnlyProjects(duplicateProjects, providerFilter)
+    opts.onCrossDeviceDuplicates((await priceMissingUsage(duplicateProjects)).flatMap(project => project.sessions), original)
+  }
+  if (opts?.includeAggregateOnly === true) return attributed
+  return excludeAggregateOnlyProjects(attributed, providerFilter)
 }
 
 function parseAllSessionsUnfiltered(dateRange?: DateRange, providerFilter?: string): Promise<ProjectSummary[]> {
@@ -6660,12 +7072,11 @@ async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilte
       : undefined
     const validation = parseReuseValidator?.(cached.validatedFrom, coveredRange) ?? 'unknown'
     if (
-      validation !== 'dirty'
+      validation !== 'dirty' && cached.hydrationComplete !== false
       // The validated-clean extension serves entries the watcher can vouch
-      // for — but an INCOMPLETE parse (a deferred source) promised a retry on
-      // the next refresh, so it rides only the short TTL before re-parsing.
+      // for. Incomplete parses are excluded even from the short TTL.
       && (age < CACHE_TTL_MS
-        || (validation === 'clean' && age <= VALIDATED_REUSE_CAP_MS && cached.hydrationComplete !== false))
+        || (validation === 'clean' && age <= VALIDATED_REUSE_CAP_MS))
     ) {
       // The hydration verdict travels with the entry (round-6 finding); both
       // reuse regimes — the 180s TTL and the validated-clean extension — must
@@ -6693,9 +7104,14 @@ async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilte
   // a proxied key emitted under two providers the attribution can land on a
   // different provider than a full load would pick.
   const loadScope = dateRange ? withinLoadWindow(monthScopeForRange(dateRange.start, dateRange.end)) : undefined
+  if (loadScope && reportSignal) loadScope.signal = reportSignal
+  if (loadScope && providerFilter && providerFilter !== 'all') loadScope.provider = providerFilter
   const rangeStartMs = dateRange?.start.getTime()
   const cacheLoadStarted = performance.now()
   let diskCache: SessionCache | null = await loadCache(loadScope, true)
+  // Stop only at a safe boundary. Once reconciliation starts, finish its
+  // publication and release its lock before acknowledging cancellation.
+  reportSignal?.throwIfAborted()
   await cleanupOrphanedTempFiles()
   if (process.env['CODEBURN_VERBOSE'] === '1') {
     process.stderr.write(`codeburn: startup timing cache-load=${(performance.now() - cacheLoadStarted).toFixed(1)}ms complete=${isCacheComplete(diskCache, providerFilter, rangeStartMs)}\n`)
@@ -6710,8 +7126,16 @@ async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilte
   // now-warm cache instead of double-parsing. Never a correctness gate: on any
   // doubt it proceeds unlocked.
   if (!isCacheComplete(diskCache, providerFilter, rangeStartMs)) {
-    const hydration = await beginColdHydration(true)
+    const hydration = await beginColdHydration(true, interactiveRefreshWaitMs)
     if (hydration.waited) diskCache = await loadCache(loadScope, true)
+    if (hydration.timedOut) {
+      try {
+        const partial = await runParse(key, diskCache, dateRange, providerFilter, { readOnly: true, burstSig, parseStartedAt })
+        sessionHydrationComplete = false
+        sessionCache.delete(key)
+        return partial
+      } finally { await hydration.release() }
+    }
     const isCold = !isCacheComplete(diskCache, providerFilter, rangeStartMs)
     try {
       return await runParse(key, diskCache, dateRange, providerFilter, { isCold, burstSig, parseStartedAt })
@@ -6741,7 +7165,7 @@ async function parseAllSessionsInCacheScope(dateRange?: DateRange, providerFilte
   let refresh: RefreshLockOutcome
   const refreshWaitStarted = performance.now()
   try {
-    refresh = await acquireCacheRefreshLock()
+    refresh = await acquireCacheRefreshLock(interactiveRefreshWaitMs === undefined ? undefined : { waitMs: interactiveRefreshWaitMs })
   } finally {
     stopProgressKeepalive()
   }
@@ -6831,6 +7255,7 @@ async function runParseInner(
   const discovery = snapshotOnly
     ? { sources: [], failedProviders: [] }
     : await discoverAllSessionsWithFailures(providerFilter)
+  reportSignal?.throwIfAborted()
   const allSources = discovery.sources
   traceTiming('discovery', ` sources=${allSources.length}`)
 
@@ -7044,7 +7469,7 @@ async function runParseInner(
   // files, or a write run that deferred a changed source on a retryable
   // failure, reached the end of the scan without hydrating everything, and
   // the daily backfill must not finalize history off it.
-  sessionHydrationComplete = (!readOnly || !readOnlyServedStale) && !deferredRetryableSource && !deferredForFirstPaint && permissionSkippedProviders.size === 0
+  sessionHydrationComplete = (!readOnly || !readOnlyServedStale) && !deferredRetryableSource && !deferredForFirstPaint && discoveryFailed.size === 0
   sessionFirstPaintDeferred = deferredForFirstPaint
 
   // Merge across providers by normalised project path so the same repository

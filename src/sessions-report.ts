@@ -1,17 +1,22 @@
+import { addSpeedUsage, combinedSpeedUsage, type SpeedBreakdown } from './speed-usage.js'
 import { readFileSync, statSync } from 'fs'
-import { behavioralCallCount, behavioralTurnCount } from './behavioral-weight.js'
+import { behavioralCallCount, behavioralCallWeight, behavioralTurnCount } from './behavioral-weight.js'
 import { flatString } from './content-utils.js'
 import { ESTIMATED_COST_LEGEND, isEstimatedCost, markEstimated } from './format.js'
 import { modelRowKey } from './models.js'
 import { maxOf } from './math-utils.js'
 import { callCommands, createHead, ghPrCommands, isCommit, namedPr, namedPrNumber, prNumbersIn, pushes, readPrNumbers, readsCode, reviewVerdict, roundStarts, type NamedPr } from './pr-signals.js'
-import { costBasisShares, inferSessionProvider, sessionBillableOutputTokens, type CostBasisShares } from './session-output.js'
+import { callBillableOutputTokens, costBasisShares, inferSessionProvider, sessionBillableOutputTokens, type CostBasisShares } from './session-output.js'
 import { CATEGORY_LABELS } from './types.js'
-import type { CostBasis, ProjectSummary, SessionSummary, TaskCategory } from './types.js'
+import type { AccountRef, CostBasis, DeviceRef, ParsedApiCall, ProjectSummary, SessionSummary, TaskCategory } from './types.js'
 import { resolveWorkUnits, workUnitSessionKey } from './work-units.js'
 import type { WorkUnit, WorkUnitResolution } from './work-units.js'
 
+export type SessionAccountUsage = AccountRef & { calls: number; tokens: number; costUSD: number }
+
 export type SessionRow = {
+  accountBreakdown?: SessionAccountUsage[]
+  speedBreakdown?: SpeedBreakdown
   sessionId: string
   /// Captured human title, empty when the transcript never produced one.
   title: string
@@ -40,6 +45,8 @@ export type SessionRow = {
   subagents?: SessionRow[]
   retained?: { since: string }
   identity?: { hash: string; label: string }
+  device?: DeviceRef
+  account?: AccountRef
 }
 
 function sessionCostLabel(cost: number): string {
@@ -59,31 +66,73 @@ function durationMs(startedAt: string, endedAt: string): number {
   return Number.isFinite(duration) ? duration : 0
 }
 
-export function aggregateSessions(projects: ProjectSummary[]): SessionRow[] {
-  return projects.flatMap(project => project.sessions.map(session => ({
-    sessionId: session.sessionId,
-    title: session.title ?? '',
-    project: session.project || project.project,
-    provider: inferSessionProvider(session),
-    models: Object.keys(session.modelBreakdown),
-    cost: session.totalCostUSD,
-    savingsUSD: session.totalSavingsUSD,
-    calls: session.apiCalls,
-    turns: behavioralTurnCount(session.turns),
-    inputTokens: session.totalInputTokens,
-    outputTokens: sessionBillableOutputTokens(session),
-    cacheReadTokens: session.totalCacheReadTokens,
-    cacheWriteTokens: session.totalCacheWriteTokens,
-    cacheHitPercent: sessionCacheHitPercent(session.totalInputTokens, session.totalCacheReadTokens, session.totalCacheWriteTokens),
-    startedAt: session.firstTimestamp,
-    endedAt: session.lastTimestamp,
-    durationMs: durationMs(session.firstTimestamp, session.lastTimestamp),
-    estimatedCost: session.totalEstimatedCostUSD ?? 0,
-    isEstimated: isEstimatedCost(session.totalCostUSD, session.totalEstimatedCostUSD, sessionCostLabel(session.totalCostUSD)),
-    costBasis: costBasisShares(session.turns.flatMap(turn => turn.assistantCalls)),
-    ...(session.retained ? { retained: session.retained } : {}),
-    ...(session.identity ? { identity: session.identity } : {}),
+function mergeSessionAccounts(parts: SessionAccountUsage[]): SessionAccountUsage[] {
+  const rows = new Map<string, SessionAccountUsage>()
+  for (const part of parts) {
+    const row = rows.get(part.id)
+    if (row) {
+      row.calls += part.calls
+      row.costUSD += part.costUSD
+      row.tokens += part.tokens
+    } else rows.set(part.id, { ...part })
+  }
+  return [...rows.values()].sort((a, b) => b.costUSD - a.costUSD || b.calls - a.calls || a.id.localeCompare(b.id))
+}
+
+function sessionAccountRows(session: SessionSummary, calls: ParsedApiCall[]): SessionAccountUsage[] | undefined {
+  const first = (calls[0]?.account ?? session.account)?.id
+  if (!calls.some(call => (call.account ?? session.account)?.id !== first)) return undefined
+  return mergeSessionAccounts(calls.map(call => ({
+    ...(call.account ?? session.account ?? { id: 'unattributed', provider: call.provider, label: 'unattributed' }),
+    costUSD: call.costUSD, calls: behavioralCallWeight(call),
+    tokens: call.usage.inputTokens + callBillableOutputTokens(call) + call.usage.cacheReadInputTokens + call.usage.cacheCreationInputTokens,
   })))
+}
+
+function foldedAccounts(members: SessionRow[]): Partial<SessionRow> {
+  if (!members.some(r => r.accountBreakdown || r.account?.id !== members[0]?.account?.id)) return {}
+  const parts = members.flatMap(row => row.accountBreakdown ?? [{
+    ...(row.account ?? { id: 'unattributed', provider: row.provider, label: 'unattributed' }),
+    costUSD: row.cost, calls: row.calls,
+    tokens: row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens,
+  }])
+  return { account: undefined, accountBreakdown: mergeSessionAccounts(parts) }
+}
+
+export function aggregateSessions(projects: ProjectSummary[]): SessionRow[] {
+  return projects.flatMap(project => project.sessions.map(session => {
+    const calls = session.turns.flatMap(turn => turn.assistantCalls)
+    const accountBreakdown = sessionAccountRows(session, calls)
+    const speedBreakdown: SpeedBreakdown = {}
+    for (const call of calls) addSpeedUsage(speedBreakdown, call)
+    return {
+      sessionId: session.sessionId,
+      title: session.title ?? '',
+      project: session.project || project.project,
+      provider: inferSessionProvider(session),
+      models: Object.keys(session.modelBreakdown),
+      cost: session.totalCostUSD,
+      savingsUSD: session.totalSavingsUSD,
+      calls: session.apiCalls,
+      turns: behavioralTurnCount(session.turns),
+      inputTokens: session.totalInputTokens,
+      outputTokens: sessionBillableOutputTokens(session),
+      cacheReadTokens: session.totalCacheReadTokens,
+      cacheWriteTokens: session.totalCacheWriteTokens,
+      cacheHitPercent: sessionCacheHitPercent(session.totalInputTokens, session.totalCacheReadTokens, session.totalCacheWriteTokens),
+      startedAt: session.firstTimestamp,
+      endedAt: session.lastTimestamp,
+      durationMs: durationMs(session.firstTimestamp, session.lastTimestamp),
+      estimatedCost: session.totalEstimatedCostUSD ?? 0,
+      isEstimated: isEstimatedCost(session.totalCostUSD, session.totalEstimatedCostUSD, sessionCostLabel(session.totalCostUSD)),
+      costBasis: costBasisShares(calls),
+      ...(calls.length ? { speedBreakdown } : {}),
+      ...(session.retained ? { retained: session.retained } : {}),
+      ...(session.identity ? { identity: session.identity } : {}),
+      ...(session.device ? { device: session.device } : {}),
+      ...(accountBreakdown ? { accountBreakdown } : session.account ? { account: session.account } : {}),
+    }
+  }))
 }
 
 export function renderJson(rows: SessionRow[]): string {
@@ -305,7 +354,7 @@ type WorkUnitEntry<T extends SessionRow> = { row: T; root: T; children: T[] }
 function groupWorkUnitRows<T extends SessionRow>(rows: T[], resolution: WorkUnitResolution): WorkUnitEntry<T>[] {
   const unitById = new Map(resolution.units.map(unit => [unit.workUnitId, unit]))
   const unitOf = (row: T): WorkUnit | undefined => {
-    const unitId = resolution.bySession.get(workUnitSessionKey(row.provider, row.sessionId))
+    const unitId = resolution.bySession.get(workUnitSessionKey(row.provider, row.sessionId, row.device?.id))
     const unit = unitId !== undefined ? unitById.get(unitId) : undefined
     return unit && unit.childSessionIds.length > 0 ? unit : undefined
   }
@@ -348,10 +397,12 @@ function groupWorkUnitRows<T extends SessionRow>(rows: T[], resolution: WorkUnit
     entries.push({
       row: {
         ...root,
+        ...foldedAccounts(members),
         models,
         cost,
         estimatedCost,
         isEstimated: isEstimatedCost(cost, estimatedCost, sessionCostLabel(cost)),
+        speedBreakdown: combinedSpeedUsage(members),
         costBasis: costBasisShares(members.flatMap(member => Object.entries(member.costBasis ?? {})
           .map(([basis, share]) => ({ costBasis: basis as CostBasis, costUSD: share * member.cost })))),
         savingsUSD: sum(member => member.savingsUSD),
@@ -389,6 +440,7 @@ export function foldedSessionRows(projects: ProjectSummary[]): Array<SessionRow 
   const resolution = resolveWorkUnits(projects.flatMap(summary => summary.sessions.map(session => ({
     sessionId: session.sessionId,
     provider: inferSessionProvider(session),
+    device: session.device,
     lineage: session.lineage,
   }))))
   return foldSubagentRows(projects.flatMap(summary => aggregateSessions([summary]).map(row => ({ ...row, summary }))), resolution)
@@ -675,17 +727,18 @@ function linkageProvider(session: SessionSummary): string {
   return inferSessionProvider(session)
 }
 function providerSessionKey(session: SessionSummary): string {
-  return `${linkageProvider(session)}${KEY_SEP}${session.sessionId}`
+  return workUnitSessionKey(linkageProvider(session), session.sessionId, session.device?.id)
 }
 function providerParentKey(session: SessionSummary): string {
-  return `${linkageProvider(session)}${KEY_SEP}${session.parentSessionId ?? ''}`
+  return workUnitSessionKey(linkageProvider(session), session.parentSessionId ?? '', session.device?.id)
 }
 
 // Row-level distinct-session key: provider + project + sessionId, NUL-delimited so a
 // project name or session id containing a space never collides (undercounting
 // distinct sessions in a PR row).
 function rowSessionKey(session: SessionSummary): string {
-  return `${linkageProvider(session)}${KEY_SEP}${session.project}${KEY_SEP}${session.sessionId}`
+  const prefix = session.device?.id ? `${session.device.id}${KEY_SEP}` : ''
+  return `${prefix}${linkageProvider(session)}${KEY_SEP}${session.project}${KEY_SEP}${session.sessionId}`
 }
 
 // Recursive canonical normalizer: sorts every OBJECT's keys so serialization is
@@ -799,7 +852,7 @@ function agentDescriptionOf(session: SessionSummary): string {
 // skipped: it attributes standalone. `spawnAtMs` stays the TOP child's, since the
 // whole subtree resolves against the top parent.
 function buildChildFold(child: SessionSummary, index: Map<string, SessionSummary[]>, claimed: Set<string>, ambiguous: Set<string>, scanCommands: boolean): ChildFold {
-  claimed.add(child.sessionId)
+  claimed.add(providerSessionKey(child))
   const models = new Map<string, number>()
   const categories = new Map<string, number>()
   let pushed = false
@@ -843,7 +896,7 @@ function buildChildFold(child: SessionSummary, index: Map<string, SessionSummary
   for (const gc of index.get(providerSessionKey(child)) ?? []) {
     // Skip a descendant whose id is ambiguous (two conflicting records share it):
     // fold neither, consistent with the parent-level rule.
-    if (claimed.has(gc.sessionId) || selfLinks(gc) || ambiguous.has(providerSessionKey(gc))) continue
+    if (claimed.has(providerSessionKey(gc)) || selfLinks(gc) || ambiguous.has(providerSessionKey(gc))) continue
     const gcf = buildChildFold(gc, index, claimed, ambiguous, scanCommands)
     fold.cost += gcf.cost; fold.calls += gcf.calls; fold.savingsUSD += gcf.savingsUSD
     fold.foldedSessions += gcf.foldedSessions
@@ -978,7 +1031,7 @@ export function resolveSubagentAttribution(projects: ProjectSummary[], scanComma
     const claimed = new Set<string>()               // one claimed set across all direct children
     const resolved: ResolvedChild[] = []
     for (const child of direct) {
-      if (claimed.has(child.sessionId) || selfLinks(child) || ambiguous.has(providerSessionKey(child))) continue
+      if (claimed.has(providerSessionKey(child)) || selfLinks(child) || ambiguous.has(providerSessionKey(child))) continue
       resolved.push(resolveChild(parent, buildChildFold(child, index, claimed, ambiguous, scanCommands)))
     }
     if (resolved.length) out.set(k, resolved)
@@ -1572,7 +1625,7 @@ export function aggregateByBranch(projects: ProjectSummary[]): BranchRow[] {
         const row = byBranch.get(current) ?? { cost: 0, calls: 0, sessions: new Set<string>() }
         row.cost += turnCost
         row.calls += behavioralCallCount(turn.assistantCalls)
-        row.sessions.add(session.sessionId)
+        row.sessions.add(session.device?.id ? `${session.device.id}${KEY_SEP}${session.sessionId}` : session.sessionId)
         byBranch.set(current, row)
       }
     }

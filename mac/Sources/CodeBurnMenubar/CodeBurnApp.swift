@@ -1560,8 +1560,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
                 let outText = formatTokensMenubar(Double(out))
                 let inpText = formatTokensMenubar(Double(inp))
                 valueText = compact ? "↑\(outText)↓\(inpText)\(suffix)" : " ↑\(outText) ↓\(inpText)\(suffix)"
-            } else if store.displayMetric == .totalTokens, let out = outputTokens, let inp = inputTokens {
-                let total = formatTokensMenubar(Double(inp + out))
+            } else if store.displayMetric == .totalTokens, let count = badgeCombined?.totalTokens ?? menubarPayload?.current.totalTokens {
+                let total = formatTokensMenubar(Double(count))
                 valueText = compact ? "\(total)\(suffix)" : " \(total)\(suffix)"
             } else if store.displayMetric == .credits, let p = menubarPayload?.current {
                 let credits = formatTokensMenubar((p.codexCredits ?? 0).rounded())

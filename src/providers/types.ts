@@ -44,6 +44,8 @@ export type SessionParser = {
 }
 
 export type ParsedProviderCall = {
+  billingChannel?: import('../billing-links.js').BillingChannel
+  hermesBillingChannel?: 'zai' | 'openai-codex'
   provider: string
   model: string
   inputTokens: number
@@ -55,6 +57,8 @@ export type ParsedProviderCall = {
   webSearchRequests: number
   costUSD: number
   costIsEstimated?: boolean
+  /** Hermes ledger's original cost source, retained through the session cache. */
+  hermesCostBasis?: 'actual' | 'estimated' | 'calculated' | 'included'
   // True when `costUSD` came from the provider's OWN billing record (charged
   // dollars, or metered credits at a published rate) instead of being priced
   // from this call's tokens. Such a cost is preserved through the session

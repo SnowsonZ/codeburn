@@ -3,9 +3,15 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
-vi.mock('../src/cache-refresh-lock.js', () => ({
-  acquireCacheRefreshLock: async () => ({ outcome: 'timed-out' as const }),
-}))
+const lockState = vi.hoisted(() => ({ real: false }))
+vi.mock('../src/cache-refresh-lock.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/cache-refresh-lock.js')>()
+  return {
+    ...original,
+    acquireCacheRefreshLock: async (...args: Parameters<typeof original.acquireCacheRefreshLock>) =>
+      lockState.real ? original.acquireCacheRefreshLock(...args) : { outcome: 'timed-out' as const },
+  }
+})
 
 import { clearSessionCache, isSessionHydrationComplete, parseAllSessions } from '../src/parser.js'
 import { cacheDirSnapshot } from './fixtures/session-cache-io.js'
@@ -33,6 +39,7 @@ async function writeSession(value: number): Promise<void> {
 
 beforeEach(async () => {
   clearSessionCache()
+  lockState.real = false
   root = await mkdtemp(join(tmpdir(), 'cb-refresh-timeout-'))
   const home = join(root, 'home')
   const project = join(home, 'projects', 'proj')
@@ -72,6 +79,29 @@ describe('parseAllSessions warm refresh timeout', () => {
     await writeSession(5000)
     clearSessionCache()
     await parseAllSessions(undefined, 'claude')
+    expect(isSessionHydrationComplete()).toBe(false)
+  })
+
+  it('retries a stale partial snapshot as soon as the refresh lock becomes available', async () => {
+    await writeSession(50)
+    expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)
+    await rm(sessionPath)
+    await writeSession(5000)
+    clearSessionCache()
+    expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)
+    expect(isSessionHydrationComplete()).toBe(false)
+    lockState.real = true
+    const retried = await parseAllSessions(undefined, 'claude')
+    expect(output(retried)).toBe(5000)
+    expect(isSessionHydrationComplete()).toBe(true)
+  })
+
+  it('marks a read-only cached source stale when its file was removed', async () => {
+    await writeSession(50)
+    await parseAllSessions(undefined, 'claude')
+    await rm(sessionPath)
+    clearSessionCache()
+    expect(output(await parseAllSessions(undefined, 'claude'))).toBe(50)
     expect(isSessionHydrationComplete()).toBe(false)
   })
 

@@ -1,7 +1,12 @@
+import AppIntents
 import AppKit
 import Foundation
+import OSLog
 import SwiftUI
 import WidgetKit
+
+private let maxSnapshotBytes = 256 * 1024
+private let timelineLog = Logger(subsystem: "local.codeburn.widgets", category: "timeline")
 
 private func copy(_ chinese: String, _ english: String) -> String {
     Locale.current.language.languageCode?.identifier == "zh" ? chinese : english
@@ -27,6 +32,29 @@ private enum Agent: String, Decodable, CaseIterable {
     }
 }
 
+private struct WidgetDevice: Decodable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    var online: Bool? = nil
+    var lastSyncAt: String? = nil
+}
+
+private struct WidgetAccount: Decodable, Identifiable, Hashable {
+    let id: String
+    let provider: String
+    let label: String
+}
+
+private struct UsageRecord: Decodable {
+    let day: String
+    let deviceId: String
+    let accountId: String
+    let agent: Agent
+    let tokens: Int
+    let input: Int
+    let cached: Int
+}
+
 private struct UsageAgent: Decodable {
     let id: Agent
     let tokens: Int?
@@ -50,6 +78,7 @@ private struct UsageSnapshot: Decodable {
     let updatedAt: String
     let agents: [UsageAgent]
     let days: [UsageDay]
+    var records: [UsageRecord]? = nil
 
     var total: Int? { sum(agents.map(\.tokens)) }
 
@@ -73,7 +102,6 @@ private enum QuotaPeriod {
         case .weekly: copy("每周", "Week")
         }
     }
-
 }
 
 private struct QuotaWindow: Decodable {
@@ -133,11 +161,27 @@ private struct QuotaAgent: Decodable {
     let id: Agent
     let windows: [QuotaWindow]
     var stale: Bool? = nil
+    var accountLabel: String? = nil
 
     func preferredWindow(atCommit date: Date?) -> QuotaWindow? {
         let atCommit = date.map { date in windows.filter { $0.isActive(at: date) } } ?? windows
         return (id == .antigravity ? atCommit.min { $0.remaining < $1.remaining } : atCommit.first) ?? windows.first
     }
+}
+
+private struct QuotaEntry: Decodable, Identifiable {
+    let agent: Agent
+    let accountId: String
+    let accountLabel: String
+    let deviceId: String
+    var deviceIds: [String]? = nil
+    var deviceName: String? = nil
+    let updatedAt: String
+    var stale: Bool? = nil
+    var planLabel: String? = nil
+    let windows: [QuotaWindow]
+
+    var id: String { "\(agent.rawValue):\(accountId)" }
 }
 
 private struct ModelQuotaRow: Identifiable {
@@ -174,6 +218,7 @@ private func modelQuotaRows(_ windows: [QuotaWindow]) -> [ModelQuotaRow] {
 private struct QuotaSnapshot: Decodable {
     let updatedAt: String
     let agents: [QuotaAgent]
+    var entries: [QuotaEntry]? = nil
 }
 
 private struct Snapshot: Decodable {
@@ -181,47 +226,171 @@ private struct Snapshot: Decodable {
     // Optional for decoding pre-commit v1 files; their two block timestamps
     // cannot prove that a refresh was complete.
     let updatedAt: String?
+    var devices: [WidgetDevice]? = nil
+    var accounts: [WidgetAccount]? = nil
     let usage: UsageSnapshot?
     let quota: QuotaSnapshot?
 
+    private static func validWindows(_ windows: [QuotaWindow], for agent: Agent) -> Bool {
+        !windows.isEmpty && windows.count <= (agent == .antigravity ? 24 : 2) &&
+            Set(windows.map(\.label)).count == windows.count && windows.allSatisfy { window in
+                window.label.utf16.count <= 120 && window.percent.isFinite &&
+                    (0...1).contains(window.percent) && (window.resetsAt == nil || parseDate(window.resetsAt) != nil)
+            }
+    }
+
     var isComplete: Bool {
         let quotaAgents: Set<Agent> = [.codex, .zcode]
-        guard version == 1, let updatedAt, parseDate(updatedAt) != nil,
+        guard (version == 1 || version == 2), let updatedAt, parseDate(updatedAt) != nil,
               let usage, let quota, usage.updatedAt == updatedAt, quota.updatedAt == updatedAt,
               usage.agents.count == Agent.allCases.count,
               Set(usage.agents.map(\.id)) == Set(Agent.allCases),
-              quotaAgents.isSubset(of: Set(quota.agents.map(\.id))),
-              Set(quota.agents.map(\.id)).count == quota.agents.count,
               usage.days.count == 7, usage.days.last?.day == usage.day,
               Set(usage.days.map(\.day)).count == 7 else { return false }
-        return usage.days.allSatisfy { row in
+
+        let daysValid = usage.days.allSatisfy { row in
             guard let date = parseDay(row.day), let tokens = row.tokens else { return false }
             return dayKey(date) == row.day && tokens >= 0
-        } && usage.agents.allSatisfy { row in
+        }
+        let agentsValid = usage.agents.allSatisfy { row in
             guard let tokens = row.tokens, let input = row.input, let cached = row.cached else { return false }
             return cached >= 0 && cached <= input && input <= tokens
-        } && quota.agents.allSatisfy { row in
-            row.stale != true && !row.windows.isEmpty && row.windows.count <= (row.id == .antigravity ? 24 : 2) &&
-                Set(row.windows.map(\.label)).count == row.windows.count && row.windows.allSatisfy { window in
-                    window.label.utf16.count <= 120 && window.percent.isFinite &&
-                        (0...1).contains(window.percent) && (window.resetsAt == nil || parseDate(window.resetsAt) != nil)
-                }
         }
+        guard daysValid && agentsValid else { return false }
+
+        if version == 2 {
+            if let records = usage.records {
+                let recordsValid = records.allSatisfy { rec in
+                    rec.cached >= 0 && rec.cached <= rec.input && rec.input <= rec.tokens
+                }
+                guard recordsValid else { return false }
+            }
+            if let entries = quota.entries, !entries.isEmpty {
+                return entries.allSatisfy { entry in
+                    Self.validWindows(entry.windows, for: entry.agent)
+                }
+            }
+        }
+
+        guard quotaAgents.isSubset(of: Set(quota.agents.map(\.id))),
+              Set(quota.agents.map(\.id)).count == quota.agents.count else { return false }
+        return quota.agents.allSatisfy { row in
+            row.stale != true && Self.validWindows(row.windows, for: row.id)
+        }
+    }
+
+    /// Pure Swift filter + re-aggregation by optional deviceId and accountId for v2 snapshots.
+    /// Falls back transparently to self for v1 snapshots or when both filters are nil / "all".
+    func filtered(deviceId: String?, accountId: String?) -> Snapshot {
+        let devFilter = (deviceId?.isEmpty == false && deviceId != "all") ? deviceId : nil
+        let acctFilter = (accountId?.isEmpty == false && accountId != "all") ? accountId : nil
+        guard version == 2, (devFilter != nil || acctFilter != nil), let usage, let quota else {
+            return self
+        }
+
+        let matchingRecords = (usage.records ?? []).filter { rec in
+            if let devFilter, rec.deviceId != devFilter { return false }
+            if let acctFilter, rec.accountId != acctFilter { return false }
+            return true
+        }
+
+        var todayByAgent: [Agent: (tokens: Int, input: Int, cached: Int)] = [:]
+        for agent in Agent.allCases { todayByAgent[agent] = (0, 0, 0) }
+        var dayTotals: [String: Int] = [:]
+        for d in usage.days { dayTotals[d.day] = 0 }
+
+        for rec in matchingRecords {
+            if dayTotals[rec.day] != nil {
+                dayTotals[rec.day, default: 0] += rec.tokens
+            }
+            if rec.day == usage.day {
+                let prev = todayByAgent[rec.agent] ?? (0, 0, 0)
+                todayByAgent[rec.agent] = (prev.tokens + rec.tokens, prev.input + rec.input, prev.cached + rec.cached)
+            }
+        }
+
+        let newAgents = Agent.allCases.map { agent -> UsageAgent in
+            let agg = todayByAgent[agent] ?? (0, 0, 0)
+            return UsageAgent(id: agent, tokens: agg.tokens, input: agg.input, cached: agg.cached)
+        }
+        let newDays = usage.days.map { UsageDay(day: $0.day, tokens: dayTotals[$0.day] ?? 0) }
+        let newUsage = UsageSnapshot(day: usage.day, updatedAt: usage.updatedAt, agents: newAgents, days: newDays, records: matchingRecords)
+
+        let matchingEntries = (quota.entries ?? []).filter { entry in
+            if let devFilter {
+                let matchesPrimary = entry.deviceId == devFilter
+                let matchesAny = entry.deviceIds?.contains(devFilter) ?? false
+                if !matchesPrimary && !matchesAny { return false }
+            }
+            if let acctFilter, entry.accountId != acctFilter { return false }
+            return true
+        }
+        let commitDate = parseDate(quota.updatedAt)
+        var newQuotaAgents: [QuotaAgent] = []
+        for agent in Agent.allCases {
+            let group = matchingEntries.filter { $0.agent == agent }
+            if group.isEmpty {
+                if agent != .antigravity {
+                    newQuotaAgents.append(QuotaAgent(id: agent, windows: []))
+                }
+                continue
+            }
+            // Pick the entry with lowest remaining active window for compact/small views.
+            let chosen = group.min { a, b in
+                let aMin = a.windows.filter { commitDate.map($0.isActive) ?? true }.map(\.remaining).min() ?? 1
+                let bMin = b.windows.filter { commitDate.map($0.isActive) ?? true }.map(\.remaining).min() ?? 1
+                return aMin < bMin
+            } ?? group[0]
+            newQuotaAgents.append(QuotaAgent(
+                id: agent,
+                windows: chosen.windows,
+                stale: chosen.stale,
+                accountLabel: group.count == 1 ? chosen.accountLabel : nil
+            ))
+        }
+        let newQuota = QuotaSnapshot(updatedAt: quota.updatedAt, agents: newQuotaAgents, entries: matchingEntries)
+
+        return Snapshot(
+            version: version,
+            updatedAt: updatedAt,
+            devices: devices,
+            accounts: accounts,
+            usage: newUsage,
+            quota: newQuota
+        )
     }
 
     static func load() -> Self? {
+        read().snapshot
+    }
+
+    static func read() -> (snapshot: Self?, status: String) {
         guard let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
+            return (nil, "unavailable")
         }
-        return load(from: directory.appending(path: "CodeBurn Widgets/snapshot.json"))
+        return read(from: directory.appending(path: "CodeBurn Widgets/snapshot.json"))
     }
 
     static func load(from file: URL) -> Self? {
-        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 32 * 1024,
-              let data = try? Data(contentsOf: file),
-              let snapshot = try? JSONDecoder().decode(Self.self, from: data),
-              snapshot.isComplete else { return nil }
-        return snapshot
+        read(from: file).snapshot
+    }
+
+    static func read(from file: URL) -> (snapshot: Self?, status: String) {
+        do {
+            guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maxSnapshotBytes else {
+                return (nil, "invalid")
+            }
+            let data = try Data(contentsOf: file)
+            guard let snapshot = try? JSONDecoder().decode(Self.self, from: data), snapshot.isComplete else {
+                return (nil, "invalid")
+            }
+            return (snapshot, "valid")
+        } catch {
+            let error = error as NSError
+            let missing = error.domain == NSCocoaErrorDomain &&
+                (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)
+            return (nil, missing ? "missing" : "unavailable")
+        }
     }
 
     static func sample(now: Date) -> Self {
@@ -304,6 +473,93 @@ private func compact(_ value: Int?) -> String {
 
 private func percent(_ value: Double) -> String {
     value.formatted(.percent.precision(.fractionLength(0)))
+}
+
+// MARK: - AppIntents Configuration (macOS 14+)
+
+struct DeviceEntity: AppEntity {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation {
+        TypeDisplayRepresentation(name: "Device")
+    }
+    static var defaultQuery = DeviceEntityQuery()
+
+    let id: String
+    let name: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(name)")
+    }
+
+    static var all: DeviceEntity {
+        DeviceEntity(id: "all", name: copy("全部设备", "All devices"))
+    }
+}
+
+struct DeviceEntityQuery: EntityQuery {
+    func entities(for identifiers: [String]) async throws -> [DeviceEntity] {
+        let all = await suggestedEntities()
+        let set = Set(identifiers)
+        return all.filter { set.contains($0.id) }
+    }
+
+    func suggestedEntities() async -> [DeviceEntity] {
+        let devices = Snapshot.load()?.devices ?? []
+        return [.all] + devices.map { DeviceEntity(id: $0.id, name: $0.name) }
+    }
+
+    func defaultResult() async -> DeviceEntity? {
+        .all
+    }
+}
+
+struct AccountEntity: AppEntity {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation {
+        TypeDisplayRepresentation(name: "Account")
+    }
+    static var defaultQuery = AccountEntityQuery()
+
+    let id: String
+    let label: String
+    let provider: String
+
+    var displayRepresentation: DisplayRepresentation {
+        if provider.isEmpty {
+            return DisplayRepresentation(title: "\(label)")
+        }
+        return DisplayRepresentation(title: "\(label)", subtitle: "\(provider)")
+    }
+
+    static var all: AccountEntity {
+        AccountEntity(id: "all", label: copy("全部账号", "All accounts"), provider: "")
+    }
+}
+
+struct AccountEntityQuery: EntityQuery {
+    func entities(for identifiers: [String]) async throws -> [AccountEntity] {
+        let all = await suggestedEntities()
+        let set = Set(identifiers)
+        return all.filter { set.contains($0.id) }
+    }
+
+    func suggestedEntities() async -> [AccountEntity] {
+        let accounts = Snapshot.load()?.accounts ?? []
+        return [.all] + accounts.map { AccountEntity(id: $0.id, label: $0.label, provider: $0.provider) }
+    }
+
+    func defaultResult() async -> AccountEntity? {
+        .all
+    }
+}
+
+struct CodeBurnWidgetIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "CodeBurn Filter"
+    static var description = IntentDescription("Choose which device or account this widget displays.")
+
+    @Parameter(title: "Device")
+    var device: DeviceEntity?
+
+    @Parameter(title: "Account")
+    var account: AccountEntity?
 }
 
 private enum Card: String {
@@ -407,6 +663,7 @@ private struct Entry: TimelineEntry {
     let date: Date
     let snapshot: Snapshot?
     var finish: VinylFinish = .system
+    var filterBadge: String? = nil
 
     var historicalUsageDay: String? {
         guard let day = snapshot?.usage?.day, day != dayKey(date) else { return nil }
@@ -414,23 +671,40 @@ private struct Entry: TimelineEntry {
     }
 }
 
-private struct SnapshotProvider: TimelineProvider {
+private struct SnapshotProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> Entry {
         let now = Date()
         return .init(date: now, snapshot: .sample(now: now), finish: .load())
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (Entry) -> Void) {
-        completion(context.isPreview ? placeholder(in: context) : .init(date: Date(), snapshot: .load(), finish: .load()))
+    func snapshot(for configuration: CodeBurnWidgetIntent, in context: Context) async -> Entry {
+        if context.isPreview {
+            return placeholder(in: context)
+        }
+        let raw = Snapshot.load()
+        let filtered = raw?.filtered(deviceId: configuration.device?.id, accountId: configuration.account?.id)
+        return .init(date: Date(), snapshot: filtered, finish: .load(), filterBadge: Self.badge(for: configuration))
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<Entry>) -> Void) {
-        let snapshot = Snapshot.load()
-        completion(Self.timeline(now: Date(), snapshot: snapshot, finish: .load()))
+    func timeline(for configuration: CodeBurnWidgetIntent, in context: Context) async -> Timeline<Entry> {
+        timelineLog.notice("timeline requested")
+        let result = Snapshot.read()
+        let raw = result.snapshot
+        let day = raw?.usage?.day ?? "none"
+        timelineLog.notice("snapshot status=\(result.status, privacy: .public) day=\(day, privacy: .public)")
+        let filtered = raw?.filtered(deviceId: configuration.device?.id, accountId: configuration.account?.id)
+        return Self.timeline(now: Date(), snapshot: filtered, finish: .load(), filterBadge: Self.badge(for: configuration))
     }
 
-    static func timeline(now: Date, snapshot: Snapshot?, finish: VinylFinish) -> Timeline<Entry> {
-        let entry = Entry(date: now, snapshot: snapshot, finish: finish)
+    private static func badge(for configuration: CodeBurnWidgetIntent) -> String? {
+        var parts: [String] = []
+        if let device = configuration.device, device.id != "all" { parts.append(device.name) }
+        if let account = configuration.account, account.id != "all" { parts.append(account.label) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func timeline(now: Date, snapshot: Snapshot?, finish: VinylFinish, filterBadge: String? = nil) -> Timeline<Entry> {
+        let entry = Entry(date: now, snapshot: snapshot, finish: finish, filterBadge: filterBadge)
         let windows = snapshot?.quota?.agents.flatMap(\.windows) ?? []
         let waitingForQuota = windows.contains { !$0.isActive(at: now) }
         let waitingForUsage = snapshot == nil || entry.historicalUsageDay != nil
@@ -441,7 +715,7 @@ private struct SnapshotProvider: TimelineProvider {
         var entries = [entry]
         // WidgetKit can advance this entry even if it defers the reload request.
         if let midnight, snapshot?.usage != nil, entry.historicalUsageDay == nil {
-            entries.append(.init(date: midnight, snapshot: snapshot, finish: finish))
+            entries.append(.init(date: midnight, snapshot: snapshot, finish: finish, filterBadge: filterBadge))
         }
         return Timeline(entries: entries, policy: .after(next))
     }
@@ -541,11 +815,22 @@ private struct WidgetCard: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 4) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(cardTitle)
-                    .font(.system(size: large ? 16 : 12, weight: .bold))
-                    .foregroundStyle(finish.orange)
-                    .lineLimit(1).layoutPriority(1)
-                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 4) {
+                    Text(cardTitle)
+                        .font(.system(size: large ? 16 : 12, weight: .bold))
+                        .foregroundStyle(finish.orange)
+                        .lineLimit(1).layoutPriority(1)
+                        .accessibilityAddTraits(.isHeader)
+                    if let badge = entry.filterBadge {
+                        Text(badge)
+                            .font(.system(size: large ? 8.5 : 7, weight: .semibold))
+                            .foregroundStyle(finish.ink)
+                            .lineLimit(1)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(finish.ink.opacity(finish.light ? 0.09 : 0.14), in: Capsule())
+                    }
+                }
                 equipmentLabel
                     .frame(height: large ? 12 : 9)
             }
@@ -842,6 +1127,23 @@ private struct WidgetCard: View {
         .accessibilityLabel(day.day + ", " + compact(day.tokens) + " Tokens")
     }
 
+    private func expandedQuotaAgents(_ quota: QuotaSnapshot) -> [QuotaAgent] {
+        guard let entries = quota.entries, !entries.isEmpty else {
+            return quota.agents
+        }
+        let nonAgyEntries = entries.filter { $0.agent != .antigravity }
+        let hasMultiPerAgent = Dictionary(grouping: nonAgyEntries, by: \.agent).values.contains { $0.count > 1 }
+        guard hasMultiPerAgent else { return quota.agents }
+
+        var rows: [QuotaAgent] = nonAgyEntries.map { entry in
+            QuotaAgent(id: entry.agent, windows: entry.windows, stale: entry.stale, accountLabel: entry.accountLabel)
+        }
+        if let agy = quota.agents.first(where: { $0.id == .antigravity }) {
+            rows.append(agy)
+        }
+        return rows
+    }
+
     @ViewBuilder
     private func quotas(_ quota: QuotaSnapshot) -> some View {
         if wide {
@@ -888,8 +1190,9 @@ private struct WidgetCard: View {
     }
 
     private func quotaTable(_ quota: QuotaSnapshot) -> some View {
-        let accounts = quota.agents.filter { $0.id != .antigravity }
-        let antigravity = quota.agents.first { $0.id == .antigravity }
+        let allRows = expandedQuotaAgents(quota)
+        let accounts = allRows.filter { $0.id != .antigravity }
+        let antigravity = allRows.first { $0.id == .antigravity }
         let models = modelQuotaRows(antigravity?.windows ?? [])
         let accountRowCount = accounts.reduce(0) { count, agent in
             let other = agent.windows.count { $0.accountPeriod == nil }
@@ -908,7 +1211,7 @@ private struct WidgetCard: View {
                     periodLabel(.weekly).frame(width: column)
                 }
                 .frame(height: metrics.headingHeight)
-                ForEach(accounts, id: \.id.rawValue) { account in
+                ForEach(Array(accounts.enumerated()), id: \.offset) { _, account in
                     accountQuotaRows(account, metrics: metrics, column: column, gap: gap)
                 }
                 if let antigravity, models.isEmpty {
@@ -994,11 +1297,18 @@ private struct WidgetCard: View {
     }
 
     private func quotaSourceIcon(_ agent: QuotaAgent, size: CGFloat? = nil) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             quotaLogo("provider-" + agent.id.rawValue, fallback: "terminal", size: size ?? quotaIconSize)
                 .frame(width: quotaProviderAxis * 2)
                 .accessibilityLabel(agent.id.name)
                 .help(agent.id.name)
+            if let label = agent.accountLabel, !label.isEmpty {
+                Text(label)
+                    .font(.system(size: large ? 8.5 : 7, weight: .medium))
+                    .foregroundStyle(secondaryColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
             if agent.stale == true {
                 let title = copy("显示上次取得的额度", "Showing last known quota")
                 Image(systemName: "clock.arrow.circlepath")
@@ -1072,7 +1382,6 @@ private struct WidgetCard: View {
             Image(nsImage: image).renderingMode(.template).resizable().scaledToFit()
                 .frame(width: size, height: size)
                 .scaleEffect(name == "provider-zcode" ? 1.3 : 1)
-
         } else {
             Image(systemName: fallback).font(.system(size: size))
                 .frame(width: size, height: size)
@@ -1203,9 +1512,7 @@ private struct WidgetCard: View {
         .frame(height: height)
         .accessibilityHidden(true)
     }
-
 }
-
 
 private extension Color {
     init(rgb: UInt32) {
@@ -1217,7 +1524,7 @@ private extension Color {
 
 @MainActor
 private func configuration(for card: Card) -> some WidgetConfiguration {
-    StaticConfiguration(kind: "codeburn." + card.rawValue, provider: SnapshotProvider()) { entry in
+    AppIntentConfiguration(kind: "codeburn." + card.rawValue, intent: CodeBurnWidgetIntent.self, provider: SnapshotProvider()) { entry in
         WidgetCard(card: card, entry: entry)
     }
     .contentMarginsDisabled()

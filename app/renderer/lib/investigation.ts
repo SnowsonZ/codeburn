@@ -1,4 +1,5 @@
-import type { ContributionSegment, SessionDrillRow, SessionRow } from './types'
+import { addSpeedShare } from './speedUsage'
+import type { ContributionSegment, SessionDrillRow, SessionRow, SpeedBreakdown } from './types'
 
 /**
  * The shared investigation (drill-through) selection. Serializable by design:
@@ -13,7 +14,8 @@ import type { ContributionSegment, SessionDrillRow, SessionRow } from './types'
  * never just the visible page.
  */
 export type BranchFilter = { project: string; branch: string }
-export type SessionFilter = { provider: string; sessionId: string }
+export type SessionFilter = { provider: string; sessionId: string; deviceId?: string }
+const sessionFilterKey = (session: SessionFilter): string => `${session.provider}\u0000${session.sessionId}${session.deviceId ? `\u0000${session.deviceId}` : ''}`
 
 export type InvestigationFilters = {
   /** Local day keys (YYYY-MM-DD, same key family as history.daily). */
@@ -62,8 +64,8 @@ export function normalizeFilters(filters: InvestigationFilters): InvestigationFi
   }
   normalized.branches = [...new Map((filters.branches ?? []).map(b => [`${b.project}\u0000${b.branch}`, b])).values()]
     .sort((a, b) => a.project.localeCompare(b.project) || a.branch.localeCompare(b.branch))
-  normalized.sessions = [...new Map((filters.sessions ?? []).map(s => [`${s.provider}\u0000${s.sessionId}`, s])).values()]
-    .sort((a, b) => a.provider.localeCompare(b.provider) || a.sessionId.localeCompare(b.sessionId))
+  normalized.sessions = [...new Map((filters.sessions ?? []).map(s => [sessionFilterKey(s), s])).values()]
+    .sort((a, b) => sessionFilterKey(a).localeCompare(sessionFilterKey(b)))
   return normalized
 }
 
@@ -83,7 +85,7 @@ export function filtersToKey(filters: InvestigationFilters): string {
     normalized.categories.join(','),
     normalized.prs.join(','),
     normalized.branches.map(b => `${b.project}>${b.branch}`).join(','),
-    normalized.sessions.map(s => `${s.provider}>${s.sessionId}`).join(','),
+    normalized.sessions.map(s => `${s.provider}>${s.sessionId}${s.deviceId ? `>${s.deviceId}` : ''}`).join(','),
   ].join('|')
 }
 
@@ -125,8 +127,8 @@ export function branchFilters(project: string, branch: string): InvestigationFil
 }
 /** An expensive-session entry: the destination opens with the drawer already
  *  on that session. The chip dimension keeps it reproducible/removable. */
-export function sessionFilters(row: Pick<SessionRow, 'provider' | 'sessionId'>): InvestigationFilters {
-  return { ...EMPTY_FILTERS, sessions: [{ provider: row.provider, sessionId: row.sessionId }] }
+export function sessionFilters(row: Pick<SessionRow, 'provider' | 'sessionId'> & { deviceId?: string }): InvestigationFilters {
+  return { ...EMPTY_FILTERS, sessions: [{ provider: row.provider, sessionId: row.sessionId, ...(row.deviceId ? { deviceId: row.deviceId } : {}) }] }
 }
 
 /** Union one dimension's values into an existing selection (the OR rule): a
@@ -142,7 +144,7 @@ export function withFilterValue(filters: InvestigationFilters, dimension: Filter
 export function withoutFilterValue(filters: InvestigationFilters, dimension: FilterDimension, value: string | BranchFilter | SessionFilter): InvestigationFilters {
   const next: InvestigationFilters = { ...filters }
   if (dimension === 'branches') next.branches = filters.branches.filter(b => !(b.project === (value as BranchFilter).project && b.branch === (value as BranchFilter).branch))
-  else if (dimension === 'sessions') next.sessions = filters.sessions.filter(s => !(s.provider === (value as SessionFilter).provider && s.sessionId === (value as SessionFilter).sessionId))
+  else if (dimension === 'sessions') next.sessions = filters.sessions.filter(s => sessionFilterKey(s) !== sessionFilterKey(value as SessionFilter))
   else next[dimension] = filters[dimension].filter(v => v !== value)
   return next
 }
@@ -166,13 +168,18 @@ export function unionFilters(a: InvestigationFilters, b: InvestigationFilters): 
 // ————— contribution math —————
 
 export type IncludedRow = {
+  speedBreakdown?: SpeedBreakdown
   row: SessionDrillRow
-  /** Cost, calls, and input+output tokens this row contributes to the current
+  /** Cost, calls, and selected tokens this row contributes to the current
    *  selection. Equals the row totals only when the selection covers the whole
    *  session. Full row totals stay available on the row itself. */
   cost: number
   calls: number
   tokens: number
+  inputOutputTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  tokensComplete?: boolean
 }
 
 export type SelectionSummary = {
@@ -219,13 +226,20 @@ function segmentMatchesDimensions(segment: ContributionSegment, filters: Investi
  * totals, and PRs apply their existing even-share attribution. Model prices
  * never stand in for request or token counts.
  */
-export function contributeRow(row: SessionDrillRow, filters: InvestigationFilters): IncludedRow | null {
+export function contributeRow(row: SessionDrillRow, filters: InvestigationFilters, includeCache = false): IncludedRow | null {
   // Session-level gates first: they apply to the row as a whole.
   if (!rowMatchesSessionDimensions(row, filters)) return null
 
   // Only session-level dimensions are active: the row contributes its totals.
   if (!segmentDimensionsActive(filters)) {
-    return { row, cost: row.cost, calls: row.calls, tokens: row.inputTokens + row.outputTokens }
+    const inputOutputTokens = row.inputTokens + row.outputTokens
+    if (!includeCache) return { row, cost: row.cost, calls: row.calls, tokens: inputOutputTokens }
+    const read = Number.isFinite(row.cacheReadTokens) ? row.cacheReadTokens : 0
+    const write = Number.isFinite(row.cacheWriteTokens) ? row.cacheWriteTokens : 0
+    const complete = Number.isFinite(row.cacheReadTokens) && Number.isFinite(row.cacheWriteTokens)
+    return { row, cost: row.cost, calls: row.calls, tokens: inputOutputTokens + read + write,
+      ...(row.speedBreakdown && { speedBreakdown: row.speedBreakdown }),
+      inputOutputTokens, cacheReadTokens: read, cacheWriteTokens: write, tokensComplete: complete }
   }
 
   // Segment dimensions need segments; a row without them is honestly
@@ -236,6 +250,10 @@ export function contributeRow(row: SessionDrillRow, filters: InvestigationFilter
   let cost = 0
   let calls = 0
   let tokens = 0
+  let cacheReadTokens = 0, cacheWriteTokens = 0, tokensComplete = true
+  const speedBreakdown: SpeedBreakdown = {}
+  const selectedModels = filters.models.length ? new Set(filters.models) : null
+  let modesComplete = includeCache
   for (const segment of row.contributions!.segments) {
     if (!segmentMatchesDimensions(segment, filters)) continue
     if (filters.branches.length > 0 && !(segment.branch !== null && filters.branches.some(b => b.branch === segment.branch && rowMatchesProject(row, b.project)))) continue
@@ -243,16 +261,25 @@ export function contributeRow(row: SessionDrillRow, filters: InvestigationFilter
     let segmentCost = segment.cost
     let segmentCalls = segment.calls
     let segmentTokens = segment.inputTokens + segment.outputTokens
-    if (filters.models.length > 0) {
+    let segmentCacheRead = segment.cacheReadTokens, segmentCacheWrite = segment.cacheWriteTokens
+    let segmentReadComplete = typeof segmentCacheRead === 'number' && Number.isFinite(segmentCacheRead)
+    let segmentWriteComplete = typeof segmentCacheWrite === 'number' && Number.isFinite(segmentCacheWrite)
+    if (selectedModels) {
       segmentCost = 0
       segmentCalls = 0
       segmentTokens = 0
-      for (const model of new Set(filters.models)) {
+      segmentCacheRead = 0; segmentCacheWrite = 0
+      segmentReadComplete = true; segmentWriteComplete = true
+      for (const model of selectedModels) {
         const usage = segment.modelUsage![model]
         if (!usage) continue
         segmentCost += segment.models[model] ?? 0
         segmentCalls += usage.calls
         segmentTokens += usage.inputTokens + usage.outputTokens
+        if (typeof usage.cacheReadTokens !== 'number' || !Number.isFinite(usage.cacheReadTokens)) segmentReadComplete = false
+        else segmentCacheRead += usage.cacheReadTokens
+        if (typeof usage.cacheWriteTokens !== 'number' || !Number.isFinite(usage.cacheWriteTokens)) segmentWriteComplete = false
+        else segmentCacheWrite += usage.cacheWriteTokens
       }
     }
     if (filters.prs.length > 0) {
@@ -266,15 +293,33 @@ export function contributeRow(row: SessionDrillRow, filters: InvestigationFilter
     cost += segmentCost * share
     calls += segmentCalls * share
     tokens += segmentTokens * share
+    if (includeCache) {
+      if (modesComplete) {
+        for (const model of Object.keys(segment.models)) {
+          if (selectedModels && !selectedModels.has(model)) continue
+          const usage = segment.modelUsage?.[model]?.speedBreakdown
+          if (!usage) { modesComplete = false; break }
+          addSpeedShare(speedBreakdown, usage, share)
+        }
+      }
+      if (!segmentReadComplete || !segmentWriteComplete) tokensComplete = false
+      if (typeof segmentCacheRead === 'number' && Number.isFinite(segmentCacheRead)) cacheReadTokens += segmentCacheRead * share
+      if (typeof segmentCacheWrite === 'number' && Number.isFinite(segmentCacheWrite)) cacheWriteTokens += segmentCacheWrite * share
+    }
   }
-  if (cost <= EPSILON && calls <= EPSILON && tokens <= EPSILON) return null
-  return { row, cost, calls, tokens }
+  const selectedTokens = tokens + (includeCache ? cacheReadTokens + cacheWriteTokens : 0)
+  if (cost <= EPSILON && calls <= EPSILON && selectedTokens <= EPSILON) return null
+  if (!includeCache) return { row, cost, calls, tokens }
+  return { row, cost, calls, tokens: selectedTokens,
+    ...(modesComplete && Object.keys(speedBreakdown).length && { speedBreakdown }),
+    inputOutputTokens: tokens, cacheReadTokens,
+    cacheWriteTokens, tokensComplete }
 }
 
 function rowMatchesSessionDimensions(row: SessionDrillRow, filters: InvestigationFilters): boolean {
   return (filters.providers.length === 0 || filters.providers.includes(row.provider))
     && (filters.projects.length === 0 || filters.projects.some(project => rowMatchesProject(row, project)))
-    && (filters.sessions.length === 0 || filters.sessions.some(s => s.provider === row.provider
+    && (filters.sessions.length === 0 || filters.sessions.some(s => s.provider === row.provider && (!s.deviceId || s.deviceId === row.device?.id)
       && (s.sessionId === row.sessionId || (row.subagents ?? []).some(child => child.sessionId === s.sessionId))))
 }
 
@@ -287,7 +332,7 @@ function canAttribute(row: SessionDrillRow, filters: InvestigationFilters): bool
 
 /** Apply the selection over the FULL population (call this before any
  *  pagination/slicing). */
-export function applyInvestigation(rows: SessionDrillRow[], filters: InvestigationFilters): SelectionSummary {
+export function applyInvestigation(rows: SessionDrillRow[], filters: InvestigationFilters, includeCache = false): SelectionSummary {
   const included: IncludedRow[] = []
   let cost = 0
   let calls = 0
@@ -295,7 +340,7 @@ export function applyInvestigation(rows: SessionDrillRow[], filters: Investigati
   let fullCost = 0
   let unattributable = 0
   for (const row of rows) {
-    const contribution = contributeRow(row, filters)
+    const contribution = contributeRow(row, filters, includeCache)
     if (contribution === null) {
       // A row the session-level gates allowed but that cannot attribute to the
       // active segment dimensions (no contribution segments) — counted so the
@@ -346,7 +391,7 @@ export function filterChipKey(dimension: FilterDimension, value: string | Branch
   }
   if (dimension === 'sessions') {
     const s = value as SessionFilter
-    return `${s.provider}\u0000${s.sessionId}`
+    return sessionFilterKey(s)
   }
   return value as string
 }

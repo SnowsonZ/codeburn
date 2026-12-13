@@ -34,7 +34,7 @@ const dist = join(root, 'dist')
 const rootModules = join(root, 'node_modules')
 const stage = join(appDir, 'build', 'cli')
 
-for (const f of ['cli.js', 'main.js', 'parse-worker.js']) {
+for (const f of ['cli.js', 'main.js', 'parse-worker.js', 'vinyl']) {
   if (!existsSync(join(dist, f))) {
     throw new Error(`stage-cli: ${join(dist, f)} is missing — build the root CLI first`)
   }
@@ -50,6 +50,7 @@ copyFileSync(join(dist, 'main.js'), join(stage, 'dist', 'main.js'))
 // from, so it has to be staged alongside main.js or a packaged app silently
 // loses every parse thread.
 copyFileSync(join(dist, 'parse-worker.js'), join(stage, 'dist', 'parse-worker.js'))
+cpSync(join(dist, 'vinyl'), join(stage, 'dist', 'vinyl'), { recursive: true })
 
 // Desktop-app launch shim (the app spawns this, not cli.js). Packaged
 // Electron makes Commander treat argv[1] as a user argument, so ordinary CLI

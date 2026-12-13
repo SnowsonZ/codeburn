@@ -135,6 +135,17 @@ export function identityAt(log: IdentityLog, configDir: string | undefined, star
   return { hash, label: identityLabel(log, hash), ...(plan ? { plan } : {}) }
 }
 
+/** Resolve a Claude session's account attribution from an observed IdentityLog. */
+export function resolveClaudeAccountForSession(
+  log: IdentityLog,
+  session: SessionSummary,
+): { hash: string; label: string; plan?: string } | null {
+  if (inferSessionProvider(session) !== 'claude') return null
+  const configDir = session.source?.kind === 'claude-config' ? session.source.path : undefined
+  const resolved = identityAt(log, configDir, session.firstTimestamp)
+  return resolved.hash === UNATTRIBUTED ? null : resolved
+}
+
 /** Observes, then stamps every Claude session with the account active at its start. Without `always`, a log of fewer than two accounts leaves sessions untouched. */
 export async function applyClaudeIdentities(projects: ProjectSummary[], always = false): Promise<ProjectSummary[]> {
   await observeClaudeIdentities().catch(() => {})

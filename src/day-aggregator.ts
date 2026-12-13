@@ -1,9 +1,14 @@
-import { projectDayKey, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
+import { projectDayKey, type ModelDayStats, type DailyEntry, type ProjectDayStats, type ProviderDaySlice } from './daily-cache.js'
 import type { PeriodData } from './menubar-json.js'
 import { CATEGORY_LABELS, type ProjectSummary, type SessionSummary, type TaskCategory } from './types.js'
 import { behavioralCallWeight, isBehavioralTurn } from './behavioral-weight.js'
 import { projectOriginKey } from './git-origin.js'
-import { billableOutputTokens, modelRowKey, ownValue } from './models.js'
+import { billableOutputTokens, hasReferencePrice, modelRowKey, ownValue } from './models.js'
+
+// A day may outlive some sessions. Retain the live cost split only in
+// memory so a fully matched model can be repaired without replacing its peers.
+const priceSplits = new WeakMap<ModelDayStats, { projects: Map<string, number>; categories: Map<string, number> }>()
+export function priceSplit(model: ModelDayStats) { return priceSplits.get(model) }
 
 function emptyEntry(date: string): DailyEntry {
   return {
@@ -66,6 +71,24 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
     if (!s) { s = emptySlice(); day.providers[provider] = s }
     return s
   }
+  const ensureAccountSlice = (day: DailyEntry, accountId: string): ProviderDaySlice => {
+    const map = (day.byAccount ??= {})
+    let s = Object.hasOwn(map, accountId) ? map[accountId] : undefined
+    if (!s) {
+      s = emptySlice()
+      Object.defineProperty(map, accountId, { value: s, enumerable: true, writable: true, configurable: true })
+    }
+    return s
+  }
+  const ensureAccountProviderSlice = (accSlice: ProviderDaySlice, provider: string): ProviderDaySlice => {
+    const map = (accSlice.providers ??= {})
+    let s = Object.hasOwn(map, provider) ? map[provider] : undefined
+    if (!s) {
+      s = emptySlice()
+      Object.defineProperty(map, provider, { value: s, enumerable: true, writable: true, configurable: true })
+    }
+    return s
+  }
   const ensureProject = (holder: { projects?: Record<string, ProjectDayStats> }, project: string, path?: string): ProjectDayStats => {
     const projects = (holder.projects ??= {})
     const key = projectDayKey(project, path)
@@ -106,6 +129,17 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
         const slice = ensureSlice(sessionDay, sessionProvider)
         if (countsOnce) slice.sessions! += 1
         ensureProject(slice, session.project, project.projectPath).sessions += 1
+      }
+      const accountId = session.account?.id
+      if (accountId) {
+        const accSlice = ensureAccountSlice(sessionDay, accountId)
+        if (countsOnce) accSlice.sessions! += 1
+        ensureProject(accSlice, session.project, project.projectPath).sessions += 1
+        if (sessionProvider) {
+          const accProvSlice = ensureAccountProviderSlice(accSlice, sessionProvider)
+          if (countsOnce) accProvSlice.sessions! += 1
+          ensureProject(accProvSlice, session.project, project.projectPath).sessions += 1
+        }
       }
 
       for (const turn of session.turns) {
@@ -176,6 +210,29 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
             primaryCalls = totals.calls
           }
         }
+        const primaryAccount = turn.assistantCalls[0]?.account?.id ?? accountId
+        const accountsInTurn = new Map<string, { cost: number; savingsUSD: number }>()
+        for (const call of turn.assistantCalls) {
+          const id = call.account?.id ?? accountId
+          if (!id) continue
+          const totals = accountsInTurn.get(id) ?? { cost: 0, savingsUSD: 0 }
+          totals.cost += call.costUSD
+          totals.savingsUSD += call.savingsUSD ?? 0
+          accountsInTurn.set(id, totals)
+        }
+        for (const [id, totals] of accountsInTurn) {
+          const ownsTurn = id === primaryAccount
+          const accTurnSlice = ensureAccountSlice(turnDay, id)
+          accTurnSlice.editTurns! += ownsTurn ? editTurns : 0
+          accTurnSlice.oneShotTurns! += ownsTurn ? oneShotTurns : 0
+          const accCat = accTurnSlice.categories![turn.category] ?? { turns: 0, cost: 0, savingsUSD: 0, editTurns: 0, oneShotTurns: 0 }
+          if (ownsTurn && behavioralTurn) accCat.turns += 1
+          accCat.cost += totals.cost
+          accCat.savingsUSD += totals.savingsUSD
+          accCat.editTurns += ownsTurn ? editTurns : 0
+          accCat.oneShotTurns += ownsTurn ? oneShotTurns : 0
+          accTurnSlice.categories![turn.category] = accCat
+        }
         for (const [prov, totals] of providersInTurn) {
           const turnSlice = ensureSlice(turnDay, prov)
           const ownsTurn = prov === primaryProvider
@@ -188,6 +245,21 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           sliceCat.editTurns += ownsTurn ? editTurns : 0
           sliceCat.oneShotTurns += ownsTurn ? oneShotTurns : 0
           turnSlice.categories![turn.category] = sliceCat
+          for (const [id] of accountsInTurn) {
+            const matching = turn.assistantCalls.filter(c => c.provider === prov && (c.account?.id ?? accountId) === id)
+            if (!matching.length) continue
+            const ownsAccountTurn = ownsTurn && id === primaryAccount
+            const accProvTurnSlice = ensureAccountProviderSlice(ensureAccountSlice(turnDay, id), prov)
+            accProvTurnSlice.editTurns! += ownsAccountTurn ? editTurns : 0
+            accProvTurnSlice.oneShotTurns! += ownsAccountTurn ? oneShotTurns : 0
+            const accProvCat = accProvTurnSlice.categories![turn.category] ?? { turns: 0, cost: 0, savingsUSD: 0, editTurns: 0, oneShotTurns: 0 }
+            accProvCat.turns += ownsAccountTurn && behavioralTurn ? 1 : 0
+            accProvCat.cost += matching.reduce((n, c) => n + c.costUSD, 0)
+            accProvCat.savingsUSD += matching.reduce((n, c) => n + (c.savingsUSD ?? 0), 0)
+            accProvCat.editTurns += ownsAccountTurn ? editTurns : 0
+            accProvCat.oneShotTurns += ownsAccountTurn ? oneShotTurns : 0
+            accProvTurnSlice.categories![turn.category] = accProvCat
+          }
         }
 
         for (const call of turn.assistantCalls) {
@@ -260,12 +332,53 @@ export function aggregateProjectsIntoDays(projects: ProjectSummary[], dateKeyFn:
           }
           sliceModel.calls += callWeight
           sliceModel.cost += call.costUSD
+          if (call.freeEstimateUSD) sliceModel.freeEstimateUSD = (sliceModel.freeEstimateUSD ?? 0) + call.freeEstimateUSD
+          if (call.recoveredPrice) sliceModel.recoveredCostUSD = (sliceModel.recoveredCostUSD ?? 0) + call.costUSD
           sliceModel.savingsUSD += callSavings
           sliceModel.inputTokens += call.usage.inputTokens
           sliceModel.outputTokens += billableOut
           sliceModel.cacheReadTokens += call.usage.cacheReadInputTokens
           sliceModel.cacheWriteTokens += call.usage.cacheCreationInputTokens
           slice.models![dayModelKey] = sliceModel
+          if (call.provider === 'antigravity' && call.costUSD > 0 && hasReferencePrice(dayModelKey)) {
+            const split = priceSplits.get(sliceModel) ?? { projects: new Map<string, number>(), categories: new Map<string, number>() }
+            const key = projectDayKey(session.project, project.projectPath)
+            split.projects.set(key, (split.projects.get(key) ?? 0) + call.costUSD)
+            if (turnDay === callDay) split.categories.set(turn.category, (split.categories.get(turn.category) ?? 0) + call.costUSD)
+            priceSplits.set(sliceModel, split)
+          }
+
+          const callAccountId = call.account?.id ?? accountId
+          if (callAccountId) {
+            const accCallSlice = ensureAccountSlice(callDay, callAccountId)
+            const accProvCallSlice = ensureAccountProviderSlice(accCallSlice, call.provider)
+            for (const targetSlice of [accCallSlice, accProvCallSlice]) {
+              targetSlice.calls += callWeight
+              targetSlice.cost += call.costUSD
+              targetSlice.savingsUSD += callSavings
+              targetSlice.inputTokens! += call.usage.inputTokens
+              targetSlice.outputTokens! += billableOut
+              targetSlice.cacheReadTokens! += call.usage.cacheReadInputTokens
+              targetSlice.cacheWriteTokens! += call.usage.cacheCreationInputTokens
+              const targetProj = ensureProject(targetSlice, session.project, project.projectPath)
+              targetProj.cost += call.costUSD
+              targetProj.calls += callWeight
+              targetProj.savingsUSD += callSavings
+              const targetModel = ownValue(targetSlice.models!, dayModelKey) ?? {
+                calls: 0, cost: 0, savingsUSD: 0,
+                inputTokens: 0, outputTokens: 0,
+                cacheReadTokens: 0, cacheWriteTokens: 0,
+              }
+              targetModel.calls += callWeight
+              targetModel.cost += call.costUSD
+              targetModel.savingsUSD += callSavings
+              targetModel.inputTokens += call.usage.inputTokens
+              targetModel.outputTokens += billableOut
+              targetModel.cacheReadTokens += call.usage.cacheReadInputTokens
+              targetModel.cacheWriteTokens += call.usage.cacheCreationInputTokens
+              targetSlice.models![dayModelKey] = targetModel
+            }
+          }
         }
       }
     }

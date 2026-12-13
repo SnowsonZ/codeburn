@@ -134,9 +134,12 @@ describe('CLI JSON emitters', () => {
       expect(Object.keys(rows[0]!)).toEqual([
         'sessionId', 'title', 'project', 'provider', 'models', 'cost', 'savingsUSD', 'calls', 'turns',
         'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'cacheHitPercent',
-        'startedAt', 'endedAt', 'durationMs', 'estimatedCost', 'isEstimated', 'costBasis',
+        'startedAt', 'endedAt', 'durationMs', 'estimatedCost', 'isEstimated', 'costBasis', 'speedBreakdown',
       ])
       expect(rows[0]!.costBasis).toEqual({ calculated: 1 })
+      for (const row of rows) {
+        expect(row.speedBreakdown).toEqual({ standard: { calls: 1, tokens: 1100, costUSD: row.cost } })
+      }
       expect(rows.every(row => row.provider === 'claude')).toBe(true)
     } finally {
       await rm(home, { recursive: true, force: true })

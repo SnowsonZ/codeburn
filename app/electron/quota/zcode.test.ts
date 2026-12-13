@@ -220,7 +220,9 @@ describe('BigModel personal Coding Plan', () => {
   it('uses the saved BigModel key on the domestic endpoint without forwarding the Z.ai login', async () => {
     const base = deps({ '000003.log': journalEntry(STORAGE_KEY, TOKEN) })
     const fetch = vi.fn(async () => okJson(successBody))
-    const { quota } = await fetchZcodeQuota({ ...base, fetch, readBigModelApiKey: async () => apiKey })
+    const { quota, accountId } = await fetchZcodeQuota({ ...base, fetch, readBigModelApiKey: async () => apiKey })
+    expect(accountId).toMatch(/^zcode-[0-9a-f]{12}$/)
+    expect(accountId).not.toContain(apiKey)
     expect(fetch).toHaveBeenCalledExactlyOnceWith(
       'https://open.bigmodel.cn/api/monitor/usage/quota/limit',
       expect.objectContaining({ method: 'GET', redirect: 'error', headers: expect.objectContaining({ Authorization: apiKey }) }),
@@ -235,11 +237,12 @@ describe('BigModel personal Coding Plan', () => {
 
   it('reports a business-level BigModel rejection without retrying against the international endpoint', async () => {
     const fetch = vi.fn(async () => okJson({ code: 401, success: false }))
-    const { quota } = await fetchZcodeQuota({
+    const { quota, accountId } = await fetchZcodeQuota({
       ...deps({ '000003.log': journalEntry(STORAGE_KEY, TOKEN) }),
       fetch, readBigModelApiKey: async () => apiKey,
     })
     expect(fetch).toHaveBeenCalledTimes(1)
+    expect(accountId).toBeUndefined()
     expect(quota).toMatchObject({
       connection: 'terminalFailure', footerLines: ['BigModel rejected the Coding Plan API key.'],
     })

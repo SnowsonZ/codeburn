@@ -12,7 +12,9 @@ import { EDIT_TOOLS } from './classifier.js'
 import { foldParsedLine, readSessionLines, readSessionFileSync } from './fs-utils.js'
 import { discoverAllSessions, providerDisplayName } from './providers/index.js'
 import { parseJsonlLine, shouldSkipLine } from './parser.js'
-import type { DateRange, ParsedApiCall, ProjectSummary, SessionSummary } from './types.js'
+import type { DateRange, DeviceRef, ParsedApiCall, ProjectSummary, SessionSummary } from './types.js'
+import { MirrorStore } from './hub/mirror-store.js'
+import type { OptimizeFindingRecord } from './hub/types.js'
 import { billableOutputTokens, cacheWriteCostPerToken, calculateCost, getModelCosts, getShortModelName, pricingModelAt, type ModelCosts } from './models.js'
 import { formatCost } from './currency.js'
 import { formatTokens } from './format.js'
@@ -490,8 +492,9 @@ export const FINDING_BASIS: Record<FindingId, FindingBasis> = {
 export const SHELL_PROFILE_SCOPE = 'shell profile'
 
 export function findingClass(f: WasteFinding): FindingClass {
-  const base = FINDING_CLASS[f.id]
+  const base = FINDING_CLASS[f.id] ?? 'nudge'
   if (base !== 'fix') return base
+  if (f.local === false) return 'nudge'
   if (CLASS_NEEDS_APPLY.has(f.id) && !f.apply) return 'nudge'
   const apply = f.apply
   if ((apply?.kind === 'defer-enable' || apply?.kind === 'defer-threshold') && apply.settingScope === SHELL_PROFILE_SCOPE) {
@@ -504,7 +507,7 @@ export function findingClass(f: WasteFinding): FindingClass {
 }
 
 export function findingBasis(f: WasteFinding): FindingBasis {
-  return f.basis ?? FINDING_BASIS[f.id]
+  return f.basis ?? FINDING_BASIS[f.id] ?? 'estimated'
 }
 
 const CLASS_ORDER: Record<FindingClass, number> = { fix: 0, nudge: 1, keep: 2 }
@@ -615,6 +618,9 @@ export type WasteFinding = {
   /// Set only when a detector's basis varies per run (see detectSessionOutliers);
   /// otherwise `FINDING_BASIS[id]` applies. Read through `findingBasis`.
   basis?: FindingBasis
+  /// Multi-device provenance (add-only): source device and whether mutation actions can run locally.
+  device?: DeviceRef
+  local?: boolean
 }
 
 export type OptimizeResult = {
@@ -660,6 +666,8 @@ export type OptimizeJsonReport = {
     class: FindingClass
     basis: FindingBasis
     fix: WasteAction
+    device?: DeviceRef
+    local?: boolean
   }>
   /// Files most reworked by edit-family calls, relative to project root (top 15).
   topReworkedFiles: ReworkedFile[]
@@ -4852,14 +4860,99 @@ function buildWorkflowReport(projects: ProjectSummary[]): { topReworkedFiles: Re
   return { topReworkedFiles, coachingNotes }
 }
 
+export type OptimizeMultiDeviceOpts = {
+  devices?: string[]
+  accounts?: string[]
+  mirrorStore?: MirrorStore
+  localDevice?: DeviceRef
+}
+
+function mapRemoteOptimizeRecord(rec: OptimizeFindingRecord): WasteFinding {
+  const impact: Impact = (rec.savingsUSD ?? rec.costUSD ?? 0) >= 5 ? 'high' : (rec.savingsUSD ?? rec.costUSD ?? 0) >= 1 ? 'medium' : 'low'
+  return {
+    id: rec.id as FindingId,
+    title: rec.title,
+    explanation: rec.summary,
+    impact,
+    tokensSaved: 0,
+    ...(rec.savingsUSD !== undefined ? { savingsUSD: rec.savingsUSD } : {}),
+    fix: { type: 'command', label: `Run on ${rec.device.name}`, text: 'codeburn optimize' },
+    device: rec.device,
+    local: false,
+  }
+}
+
+export async function mergeMirroredOptimizeResult(
+  localResult: OptimizeResult,
+  opts?: OptimizeMultiDeviceOpts,
+): Promise<OptimizeResult> {
+  const normalizedDevices = opts?.devices?.map(d => d.trim()).filter(Boolean)
+  const normalizedAccounts = opts?.accounts?.map(a => a.trim()).filter(Boolean)
+  const hasRemote =
+    Boolean(normalizedDevices && normalizedDevices.length > 0 && !(normalizedDevices.length === 1 && normalizedDevices[0] === 'local')) ||
+    Boolean(opts?.mirrorStore)
+  if (!hasRemote) return localResult
+
+  const devices = normalizedDevices && normalizedDevices.length > 0 ? normalizedDevices : ['local']
+  const wantsAll = devices.some(d => d.toLowerCase() === 'all')
+  const localId = opts?.localDevice?.id
+  const localName = opts?.localDevice?.name
+  const wantsLocal =
+    wantsAll ||
+    devices.includes('local') ||
+    (localId ? devices.includes(localId) : false) ||
+    (localName ? devices.includes(localName) : false)
+  const wantsRemote = wantsAll || devices.some(d => d !== 'local' && d !== localId && d !== localName)
+
+  const mergedFindings: WasteFinding[] = wantsLocal
+    ? localResult.findings.map(f => ({
+        ...f,
+        ...(opts?.localDevice ? { device: f.device ?? opts.localDevice } : {}),
+        local: f.local ?? true,
+      }))
+    : []
+
+  if (wantsRemote) {
+    const store = opts?.mirrorStore ?? new MirrorStore()
+    const allIds = await store.listDeviceIds()
+    const meta = await store.readDevicesMeta()
+    const targetRemoteIds = allIds.filter(id => {
+      if (wantsLocal && localId && id === localId) return false
+      if (wantsAll) return true
+      const name = meta.devices[id]?.name
+      return devices.includes(id) || (name ? devices.includes(name) : false)
+    })
+    if (targetRemoteIds.length > 0) {
+      const wantsAllAccts =
+        !normalizedAccounts || normalizedAccounts.length === 0 || normalizedAccounts.some(a => a.toLowerCase() === 'all')
+      const wantedAccts = new Set(normalizedAccounts ?? [])
+      const remoteRecords = await store.readOptimizeFindings(targetRemoteIds)
+      for (const rec of remoteRecords) {
+        if (!wantsAllAccts) {
+          if (!rec.accountId || !wantedAccts.has(rec.accountId)) continue
+        }
+        mergedFindings.push(mapRemoteOptimizeRecord(rec))
+      }
+    }
+  }
+
+  const { score, grade } = computeHealth(mergedFindings)
+  return {
+    ...localResult,
+    findings: mergedFindings,
+    healthScore: score,
+    healthGrade: grade,
+  }
+}
+
 export async function runOptimize(
   projects: ProjectSummary[],
   periodLabel: string,
   dateRange?: DateRange,
-  opts: { format?: 'text' | 'json'; appliedHeader?: string; previouslyApplied?: Record<string, string>; appliedFixes?: AppliedFix[]; provider?: string } = {},
+  opts: { format?: 'text' | 'json'; appliedHeader?: string; previouslyApplied?: Record<string, string>; appliedFixes?: AppliedFix[]; provider?: string; devices?: string[]; accounts?: string[]; mirrorStore?: MirrorStore; localDevice?: DeviceRef } = {},
 ): Promise<void> {
   const format = opts.format ?? 'text'
-  if (projects.length === 0 && format === 'text') {
+  if (projects.length === 0 && !opts.devices?.length && format === 'text') {
     console.log(chalk.dim('\n  No usage data found for this period.\n'))
     return
   }
@@ -4868,7 +4961,8 @@ export async function runOptimize(
     process.stderr.write(chalk.dim('  Analyzing your sessions...\n'))
   }
 
-  const result = await scanAndDetect(projects, dateRange, opts.provider)
+  const localResult = await scanAndDetect(projects, dateRange, opts.provider)
+  const result = await mergeMirroredOptimizeResult(localResult, opts)
   const { findings, costRate, healthScore, healthGrade } = result
   const sessionCount = optimizeSessionCount(projects)
   const periodCost = projects.reduce((s, p) => s + p.totalCostUSD, 0)
@@ -4932,6 +5026,8 @@ export function buildOptimizeJsonReport(
       class: findingClass(f),
       basis: findingBasis(f),
       fix: f.fix,
+      ...(f.device ? { device: f.device } : {}),
+      ...(f.local !== undefined ? { local: f.local } : {}),
     })),
     ...buildWorkflowReport(projects),
     modelRecommendations: result.modelRecommendations,

@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef } from 'react'
 
+import { SessionAccounts } from './AccountUsage'
+import { ModeComparison, PricedAmount } from './SpeedUsage'
+import { hasPending } from '../lib/speedUsage'
 import { Stat } from './Stat'
 import { useEscape } from '../hooks/useEscape'
 import { formatCompact, formatCount, formatDayLong, formatDuration, formatUsd, sessionCacheHitPercent, shortenProjectPath } from '../lib/format'
@@ -97,13 +100,15 @@ export function SessionDrawer({ row, openKey, filters, medianCost, onClose }: {
 /** The session's cost, tokens, models, categories, branches and PRs, from the
  *  contributions report. The drawer's body, and the session view's details. */
 export function SessionDetails({ row, filters, medianCost }: { row: SessionDrillRow; filters: InvestigationFilters; medianCost?: number }) {
-  const contribution = useMemo(() => contributeRow(row, filters), [row, filters])
+  const contribution = useMemo(() => contributeRow(row, filters, true), [row, filters])
   const breakdown = useMemo(() => buildBreakdowns(row), [row])
   const cacheHitPercent = sessionCacheHitPercent(row.inputTokens, row.cacheReadTokens, row.cacheWriteTokens)
   const cacheHit = cacheHitPercent === null ? null : Math.round(cacheHitPercent)
-  const median = medianCost !== undefined && medianCost > 0 ? medianCost : null
+  const pending = hasPending(contribution?.speedBreakdown)
+  const median = !pending && medianCost !== undefined && medianCost > 0 ? medianCost : null
   const selectedCost = contribution !== null && contribution.cost < row.cost - 1e-9 ? contribution.cost : null
   const leadCost = selectedCost ?? row.cost
+  const amount = <PricedAmount value={leadCost} pending={pending} />
   // Past 100x the multiple says nothing the dollar figure has not already said.
   const ratio = median === null || leadCost / median > 100 ? null : leadCost / median
   const foldLabel = branchPrLabel(breakdown)
@@ -112,7 +117,7 @@ export function SessionDetails({ row, filters, medianCost }: { row: SessionDrill
     <>
       <p className="drawer-lead">
         {selectedCost === null ? t('sessions.drawer.leadCost') : t('sessions.drawer.leadCostSelection')}
-        <b>{formatUsd(leadCost)}</b>
+        <b>{amount}</b>
         {ratio === null
           ? '.'
           : ratio < 0.1
@@ -123,7 +128,7 @@ export function SessionDetails({ row, filters, medianCost }: { row: SessionDrill
       <div className="stats drawer-tiles">
         <Stat
           label={t('sessions.drawer.statCostLabel')}
-          value={formatUsd(leadCost)}
+          value={amount}
           delta={selectedCost !== null
             ? t('sessions.drawer.deltaOfTotal', { total: formatUsd(row.cost) })
             : ratio === null
@@ -138,6 +143,8 @@ export function SessionDetails({ row, filters, medianCost }: { row: SessionDrill
           : <Stat label={t('sessions.drawer.statCallsLabel')} value={row.calls.toLocaleString()} delta={t('sessions.drawer.deltaApiCalls')} />}
       </div>
 
+      <SessionAccounts rows={row.accountBreakdown} sliced={selectedCost !== null || !!(contribution && contribution.calls < row.calls)} />
+      {contribution?.speedBreakdown && <ModeComparison usage={contribution.speedBreakdown} />}
       {row.isSidechain && row.parentSessionId && (
         <p className="drawer-note">{t('sessions.drawer.subagentPrefix')}<span className="mono">{row.parentSessionId.slice(0, 18)}</span>.</p>
       )}
@@ -155,7 +162,8 @@ export function SessionDetails({ row, filters, medianCost }: { row: SessionDrill
           {t(cacheHit === null ? 'sessions.drawer.tokensSummaryNoHit' : 'sessions.drawer.tokensSummary', {
             inTok: formatCompact(row.inputTokens),
             outTok: formatCompact(row.outputTokens),
-            cacheTok: formatCompact(row.cacheWriteTokens),
+            cacheTok: Number.isFinite(row.cacheWriteTokens) ? formatCompact(row.cacheWriteTokens) : '—',
+            cacheReadTok: Number.isFinite(row.cacheReadTokens) ? formatCompact(row.cacheReadTokens) : '—',
             ...(cacheHit === null ? {} : { hitPct: cacheHit }),
           })}
         </summary>
@@ -163,8 +171,8 @@ export function SessionDetails({ row, filters, medianCost }: { row: SessionDrill
           <div className="stats">
             <Stat label={t('sessions.drawer.statInputLabel')} value={formatCompact(row.inputTokens)} delta={t('sessions.drawer.deltaTokensSent')} />
             <Stat label={t('sessions.drawer.statOutputLabel')} value={formatCompact(row.outputTokens)} delta={t('sessions.drawer.deltaTokensGenerated')} />
-            <Stat label={t('sessions.drawer.statCacheReadLabel')} value={formatCompact(row.cacheReadTokens)} delta={cacheHit === null ? undefined : t('sessions.drawer.deltaCacheHit', { percent: cacheHit })} />
-            <Stat label={t('sessions.drawer.statCacheWriteLabel')} value={formatCompact(row.cacheWriteTokens)} delta={t('sessions.drawer.deltaTokensCached')} />
+            <Stat label={t('sessions.drawer.statCacheReadLabel')} value={Number.isFinite(row.cacheReadTokens) ? formatCompact(row.cacheReadTokens) : '—'} delta={cacheHit === null ? undefined : t('sessions.drawer.deltaCacheHit', { percent: cacheHit })} />
+            <Stat label={t('sessions.drawer.statCacheWriteLabel')} value={Number.isFinite(row.cacheWriteTokens) ? formatCompact(row.cacheWriteTokens) : '—'} delta={t('sessions.drawer.deltaTokensCached')} />
           </div>
         </div>
       </details>

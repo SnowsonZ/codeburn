@@ -46,5 +46,10 @@ export default defineConfig({
     __BUILD_DATE__: JSON.stringify(stamp.date),
   },
   server: { host: '127.0.0.1', port: 5173, strictPort: true },
-  build: { outDir: '../dist/renderer', emptyOutDir: true },
+  build: {
+    outDir: '../dist/renderer',
+    emptyOutDir: true,
+    // The packaged renderer's font-src allows local files, including tiny font subsets.
+    assetsInlineLimit: file => file.endsWith('.woff2') ? false : undefined,
+  },
 })

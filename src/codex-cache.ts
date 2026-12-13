@@ -154,9 +154,23 @@ function isCurrentCache(cache: ResultCache): boolean {
 // unflushed update) from A can never be read from or written into B.
 const memCaches = new Map<string, ResultCache>()
 
-// Dropped by the resident RSS guard. Every write is published by
-// flushCodexCache() in the parse's finally, so the next load re-reads disk.
+// The desktop already publishes reconciled sessions in the shared shard
+// cache. Its fast-changing rollout checkpoints need only survive until the
+// next append. Never read/rewrite the CLI's entire raw corpus under the
+// foreground refresh lock. A miss decodes the source with the ordinary parser.
+const liveRollouts = new Map<string, FileEntry>()
+const MAX_LIVE_ROLLOUTS = 32
+function desktopServe(): boolean {
+  return process.env['CODEBURN_DESKTOP_REPORTS'] === '1' && process.env['CODEBURN_SERVE_HYDRATION'] === '1'
+}
+
+function liveKey(cacheDir: string, path: string): string {
+  return cacheDir + '\0' + path
+}
+
+// Dropped by the resident RSS guard. Misses can always be re-derived.
 export function clearCodexMemCaches(): void {
+  liveRollouts.clear()
   memCaches.clear()
   inFlightLoads.clear()
   projectIndexes.clear()
@@ -180,6 +194,7 @@ async function readProjectIndex(cacheDir: string): Promise<Record<string, Projec
     const parsed = JSON.parse(await readFile(join(cacheDir, codexProjectsFileName()), 'utf-8')) as { version?: unknown; files?: unknown }
     if (parsed.version === CODEX_CACHE_VERSION && parsed.files && typeof parsed.files === 'object') return parsed.files as Record<string, ProjectEntry>
   } catch {}
+  if (desktopServe()) return {}
   const cache = await loadCache(cacheDir)
   if (Object.keys(cache.files).length > 0) await writeProjectIndex(cacheDir, cache)
   return cache.files
@@ -259,9 +274,11 @@ async function loadCacheFromDisk(cacheDir: string): Promise<ResultCache> {
   return empty
 }
 
-function getEntry<T extends ProjectEntry>(files: Record<string, T>, filePath: string, fp: FileFingerprint): T | null {
-  if (!Object.hasOwn(files, filePath)) return null
-  const entry = files[filePath]
+function ownEntry<T extends ProjectEntry>(files: Record<string, T>, path: string): T | undefined {
+  return Object.hasOwn(files, path) ? files[path] : undefined
+}
+
+function getEntry<T extends ProjectEntry>(entry: T | undefined, fp: FileFingerprint): T | null {
   if (
     entry
     && entry.dev === fp.dev
@@ -307,13 +324,13 @@ export async function readCachedCodexResults(
 ): Promise<CodexCacheHit | null> {
   try {
     const s = await stat(filePath)
-    const cache = await loadCache(currentCacheDir())
+    const dir = currentCacheDir()
+    const stale = desktopServe() ? liveRollouts.get(liveKey(dir, filePath)) : ownEntry((await loadCache(dir)).files, filePath)
     const fp = fingerprintFromStat(filePath, s)
-    const entry = getEntry(cache.files, filePath, fp)
+    const entry = getEntry(stale, fp)
     if (entry) return { kind: 'exact', calls: entry.calls }
     // Rollouts are append-only: the same inode, grown past a boundary we
     // recorded, can be picked up from that boundary instead of re-read whole.
-    const stale = cache.files[filePath]
     if (
       stale
       && stale.dev === fp.dev
@@ -333,12 +350,13 @@ export async function readCachedCodexResults(
 
 export async function getCachedCodexProject(
   filePath: string,
+  discovered?: import('node:fs').Stats,
 ): Promise<string | null> {
   try {
-    const s = await stat(filePath)
+    const s = discovered ?? await stat(filePath)
     const cacheDir = currentCacheDir()
-    const files = memCaches.get(cacheDir)?.files ?? await loadProjectIndex(cacheDir)
-    const entry = getEntry(files, filePath, fingerprintFromStat(filePath, s))
+    const live = desktopServe() ? liveRollouts.get(liveKey(cacheDir, filePath)) : undefined
+    const entry = getEntry(live ?? ownEntry(memCaches.get(cacheDir)?.files ?? await loadProjectIndex(cacheDir), filePath), fingerprintFromStat(filePath, s))
     return entry?.project ?? null
   } catch {}
   return null
@@ -362,8 +380,8 @@ export async function writeCachedCodexResults(
   resume?: { offset: number; state: unknown; callCount: number },
 ): Promise<void> {
   try {
-    const cache = await loadCache(currentCacheDir())
-    cache.files[filePath] = {
+    const dir = currentCacheDir()
+    const entry: FileEntry = {
       dev: fingerprint.dev,
       ino: fingerprint.ino,
       mtimeMs: fingerprint.mtimeMs,
@@ -371,6 +389,15 @@ export async function writeCachedCodexResults(
       project,
       calls,
       ...(resume ? { resumeOffset: resume.offset, resumeState: resume.state, resumeCallCount: resume.callCount } : {}),
+    }
+    if (desktopServe()) {
+      const key = liveKey(dir, filePath)
+      liveRollouts.delete(key)
+      liveRollouts.set(key, entry)
+      if (liveRollouts.size > MAX_LIVE_ROLLOUTS) liveRollouts.delete(liveRollouts.keys().next().value!)
+    } else {
+      const cache = await loadCache(dir)
+      cache.files[filePath] = entry
     }
   } catch {}
 }
@@ -381,6 +408,10 @@ export async function writeCachedCodexResults(
 /// the resulting failure as deletion would lose a stopped distro's warm cache.
 export async function evictCachedCodexResults(filePaths: Iterable<string>): Promise<boolean> {
   try {
+    if (desktopServe()) {
+      for (const path of filePaths) liveRollouts.delete(liveKey(currentCacheDir(), path))
+      return false
+    }
     const cache = await loadCache(currentCacheDir())
     let changed = false
     for (const filePath of filePaths) {
@@ -395,6 +426,7 @@ export async function evictCachedCodexResults(filePaths: Iterable<string>): Prom
 }
 
 export async function flushCodexCache(): Promise<void> {
+  if (desktopServe()) return
   const cacheDir = currentCacheDir()
   const memCache = memCaches.get(cacheDir)
   if (!memCache) return

@@ -115,6 +115,9 @@ const MAX_CONCURRENT_CLI = 2
 // Every live child so `before-quit` can reap them (Electron does not on macOS).
 const activeChildren = new Set<ChildProcess>()
 const readInflight = new Map<string, Promise<unknown>>()
+// A cancellable scope may only coalesce with requests sharing its signal.
+const signalIds = new WeakMap<AbortSignal, number>()
+let nextSignalId = 0
 // Successful mutations advance the epoch before their promise resolves. A read
 // begun against older config may still settle for its original caller, but can
 // never be reused by the post-mutation refetch or delete that newer flight.
@@ -123,7 +126,7 @@ let readGeneration = 0
 // Concurrency scheduler. `running` counts spawned (not queued) children; waiters
 // hold the slot-grant resolver for a queued spawn. Two queues so interactive
 // work jumps ahead of any already-queued background warm the moment a slot frees.
-type SlotWaiter = { resolve: () => void; reject: (err: unknown) => void }
+type SlotWaiter = { resolve: () => void; reject: (err: unknown) => void; signal?: AbortSignal }
 let running = 0
 const interactiveQueue: SlotWaiter[] = []
 const backgroundQueue: SlotWaiter[] = []
@@ -238,10 +241,13 @@ function acquireSlot(priority: SpawnPriority, signal?: AbortSignal): Promise<voi
     signal?.throwIfAborted()
     const queue = priority === 'background' ? backgroundQueue : interactiveQueue
     function abort() {
-      const index = queue.indexOf(waiter)
-      if (index >= 0) { queue.splice(index, 1); waiter.reject(signal?.reason) }
+      for (const candidates of [interactiveQueue, backgroundQueue]) {
+        const index = candidates.indexOf(waiter)
+        if (index >= 0) { candidates.splice(index, 1); waiter.reject(signal?.reason); break }
+      }
     }
     const waiter: SlotWaiter = {
+      signal,
       resolve: () => { signal?.removeEventListener('abort', abort); resolve() },
       reject: error => { signal?.removeEventListener('abort', abort); reject(error) },
     }
@@ -249,6 +255,14 @@ function acquireSlot(priority: SpawnPriority, signal?: AbortSignal): Promise<voi
     queue.push(waiter)
     pumpSlots()
   })
+}
+
+/** Move an already queued prefetch ahead of speculative work on navigation. */
+export function promoteQueuedRead(signal: AbortSignal): void {
+  const index = backgroundQueue.findIndex(waiter => waiter.signal === signal)
+  if (index < 0) return
+  interactiveQueue.push(backgroundQueue.splice(index, 1)[0]!)
+  pumpSlots()
 }
 
 function releaseSlot(): void {
@@ -784,6 +798,7 @@ type PendingServeRequest = {
   warmsServe: boolean
   decodedBytes: number
   onStderr?: (chunk: string) => void
+  reportStatus?: boolean
 }
 
 class ServeClient {
@@ -795,6 +810,7 @@ class ServeClient {
   // frame is never rescanned from its start on every chunk.
   private parts: string[] = []
   private bufferBytes = 0
+  private cancellable = false
   private warmed = false
   private destroyed = false
   private requestTail: Promise<void> = Promise.resolve()
@@ -823,6 +839,7 @@ class ServeClient {
     if (this.child || this.disabled() || this.destroyed) return
     const child = spawn(this.spec.bin, [...this.spec.args], { stdio: ['pipe', 'pipe', 'ignore'], ...spawnOptionsFor(this.spec) })
     this.child = child
+    this.cancellable = false
     if (this.pidFile && child.pid) {
       const record = JSON.stringify({ pid: child.pid, cmd: [this.spec.bin, ...this.spec.args].join(' '), processGroup: ownsProcessGroup() })
       try { writeFileSync(this.pidFile, record) } catch { /* reaping is best-effort */ }
@@ -888,7 +905,7 @@ class ServeClient {
       }
       const line = rawLine.trim()
       if (!line) continue
-      let msg: { id?: number; ready?: boolean; progress?: string; ok?: boolean; refused?: boolean; output?: string; error?: string; usage?: { cpuSec?: number; rssMb?: number } }
+      let msg: { cancellable?: boolean; reportComplete?: unknown; event?: string; id?: number; ready?: boolean; progress?: string; ok?: boolean; refused?: boolean; output?: string; error?: string; usage?: { cpuSec?: number; rssMb?: number } }
       try { msg = JSON.parse(line) } catch { continue }
       if (msg.usage) {
         // Kept as a running max: a replaced child's counters restart at zero.
@@ -897,7 +914,8 @@ class ServeClient {
           rssMb: Math.max(serveUsagePeak?.rssMb ?? 0, Number(msg.usage.rssMb) || 0),
         }
       }
-      if (msg.ready) continue
+      if (msg.event === 'sources-changed') { try { sourceChangedListener?.() } catch { /* observer is best-effort */ }; continue }
+      if (msg.ready) { this.cancellable = msg.cancellable === true; continue }
       if (typeof msg.id !== 'number') continue
       const waiter = this.pending.get(msg.id)
       if (!waiter) continue
@@ -918,7 +936,10 @@ class ServeClient {
       if (msg.ok && typeof msg.output === 'string') {
         if (waiter.warmsServe) this.warmed = true
         this.deaths = 0
-        try { waiter.resolve(JSON.parse(msg.output)) }
+        try {
+          const value = JSON.parse(msg.output)
+          waiter.resolve(waiter.reportStatus ? { rows: value, ...(typeof msg.reportComplete === 'boolean' ? { reportComplete: msg.reportComplete } : {}) } : value)
+        }
         catch { waiter.reject(new CliError('bad-json', 'codeburn produced output that was not valid JSON')) }
       } else {
         waiter.reject(new CliError('nonzero', msg.error ?? 'serve request failed'))
@@ -998,17 +1019,25 @@ class ServeClient {
     this.start()
   }
 
-  request(args: string[], timeoutMs: number, onStderr?: (chunk: string) => void): Promise<unknown> {
-    // The stdio server is deliberately serial. Mirror that contract client-side
-    // so queued calls do not start their timers while a cold request is still
-    // hydrating the cache in front of them.
-    const run = () => this.requestNow(args, timeoutMs, onStderr)
+  request(args: string[], timeoutMs: number, onStderr?: (chunk: string) => void, signal?: AbortSignal, reportStatus?: boolean): Promise<unknown> {
+    // A cancelled queued query must never start after a newer scope arrives.
+    const run = () => {
+      signal?.throwIfAborted()
+      if (!this.child) this.start()
+      return this.requestNow(args, timeoutMs, onStderr, signal, reportStatus)
+    }
     const result = this.requestTail.then(run, run)
     this.requestTail = result.then(() => undefined, () => undefined)
-    return result
+    if (!signal) return result
+    if (signal.aborted) return Promise.reject(signal.reason)
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason)
+      signal.addEventListener('abort', abort, { once: true })
+      result.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+    })
   }
 
-  private requestNow(args: string[], timeoutMs: number, onStderr?: (chunk: string) => void): Promise<unknown> {
+  private requestNow(args: string[], timeoutMs: number, onStderr?: (chunk: string) => void, signal?: AbortSignal, reportStatus?: boolean): Promise<unknown> {
     clearTimeout(this.idleTimer)
     const child = this.child
     if (!child?.stdin) return Promise.reject(new CliError('nonzero', 'serve not running'))
@@ -1016,6 +1045,23 @@ class ServeClient {
     const idleMs = this.warmed ? timeoutMs : Math.max(timeoutMs, DESKTOP_COLD_TIMEOUT_MS)
     return new Promise<unknown>((resolve, reject) => {
       let idleTimer: NodeJS.Timeout
+      let cancelTimer: NodeJS.Timeout | undefined
+      const abort = () => {
+        // The caller rejects immediately in request(); allow a nearly finished
+        // resident request to publish its answer before retiring the process.
+        if (cancelTimer || this.child !== child) return
+        // A cooperating resident cancels at a safe boundary, keeping its
+        // warmed data. Retain the watchdog for a stalled or older child.
+        if (this.cancellable && child.stdin?.writable) child.stdin.write(JSON.stringify({ cancel: id }) + '\n')
+        const isOverview = args[0] === 'status' && (args.includes('--no-timeline') || !args.includes('--no-optimize'))
+        cancelTimer = setTimeout(() => {
+          if (this.child !== child || this.destroyed || this.pending.get(id) !== entry) return
+          this.onDeath(child, false)
+          killGracefully(child)
+        }, isOverview ? 200 : 750)
+        cancelTimer.unref?.()
+      }
+      signal?.addEventListener('abort', abort, { once: true })
       // A hung request would block the serialized queue behind it; kill the
       // child so everything falls back to spawns and a fresh serve restarts.
       const expire = (message: string) => {
@@ -1032,9 +1078,10 @@ class ServeClient {
           clearTimeout(idleTimer)
           idleTimer = setTimeout(() => expire(`codeburn serve produced no output for ${idleMs}ms`), idleMs)
         },
-        clear: () => { clearTimeout(idleTimer); clearTimeout(ceiling) },
+        clear: () => { clearTimeout(idleTimer); clearTimeout(ceiling); if (cancelTimer) clearTimeout(cancelTimer); signal?.removeEventListener('abort', abort) },
         warmsServe: args[0] === 'status',
         decodedBytes: 0,
+        ...(reportStatus ? { reportStatus } : {}),
         ...(onStderr ? { onStderr } : {}),
       }
       entry.arm()
@@ -1076,6 +1123,25 @@ export function serveUsage(): { cpuSec: number; rssMb: number } | null {
  *  the one cold-cache hydration while streaming progress back to the splash.
  *  `pidFile` records the child so {@link reapOrphanServe} can clean it up if the
  *  app dies without ever closing the child's stdin. */
+export function startHubWhyWorker(): { stop(): void; running(): boolean } | null {
+  const target = resolveTarget()
+  if (!target || shuttingDown) return null
+  const spec = spawnSpecFor(target, ['hub', 'why-listen', '--parent-stdin'])
+  const child = spawn(spec.bin, spec.args, { stdio: ['pipe', 'ignore', 'ignore'], ...spawnOptionsFor(spec) })
+  let running = true
+  activeChildren.add(child)
+  const ended = () => { running = false; activeChildren.delete(child) }
+  child.once('error', ended)
+  child.once('exit', ended)
+  // A child may close its read end before stop() closes this pipe. Stream
+  // errors are asynchronous and must remain handled even after child exit.
+  child.stdin?.on('error', () => { if (running) child.kill() })
+  return { stop: () => { child.stdin?.end(); if (running) child.kill() }, running: () => running }
+}
+
+let sourceChangedListener: (() => void) | undefined
+export function setSourceChangedListener(listener: (() => void) | undefined): void { sourceChangedListener = listener }
+
 export function startServe(pidFile?: string): void {
   if (shuttingDown) return
   const target = resolveTarget()
@@ -1089,7 +1155,7 @@ export function startServe(pidFile?: string): void {
     // Only clients that render the indexing indicator may ask for that; this
     // renderer does. One-shot spawns (including the fallback below) never get
     // it — a one-shot cannot converge.
-    spec.env = { ...spec.env, CODEBURN_PROGRESS: '1', CODEBURN_SERVE_PROGRESSIVE: '1' }
+    spec.env = { ...spec.env, CODEBURN_PROGRESS: '1', CODEBURN_SERVE_PROGRESSIVE: '1', CODEBURN_DESKTOP_REPORTS: '1' }
     serveClient = new ServeClient(spec, pidFile)
   }
   serveClient.start()
@@ -1177,7 +1243,10 @@ function actionInvalidatesServe(args: string[]): boolean {
   // Export only writes the caller-selected artifact. Every other current
   // Electron action changes config or device state, and future actions restart
   // by default until they are explicitly proven state-preserving.
-  return args[0] !== 'export'
+  // Hub sync is also run by an independent background owner. Its mirror
+  // publications are detected by serve's mirror fingerprint on every read;
+  // treating it as a config mutation needlessly kills the warm resident.
+  return args[0] !== 'export' && !(args[0] === 'hub' && args[1] === 'sync')
 }
 
 function isServeCompatibleEnv(extraEnv?: NodeJS.ProcessEnv): boolean {
@@ -1187,9 +1256,12 @@ function isServeCompatibleEnv(extraEnv?: NodeJS.ProcessEnv): boolean {
   return entries.length === 1 && entries[0]![0] === 'CODEBURN_PROGRESS' && entries[0]![1] === '1'
 }
 
-export function spawnCli(
+let foregroundReadBegin: (() => () => void) | undefined
+export function setForegroundReadTracker(begin: (() => () => void) | undefined): void { foregroundReadBegin = begin }
+
+function spawnCliInner(
   args: string[],
-  opts: { timeoutMs?: number; onStderr?: (chunk: string) => void; extraEnv?: NodeJS.ProcessEnv; priority?: SpawnPriority; signal?: AbortSignal } = {},
+  opts: { timeoutMs?: number; onStderr?: (chunk: string) => void; extraEnv?: NodeJS.ProcessEnv; priority?: SpawnPriority; signal?: AbortSignal; cancellableServe?: boolean; reportStatus?: boolean } = {},
 ): Promise<unknown> {
   if (shuttingDown) return Promise.reject(new CliError('nonzero', 'codeburn is shutting down'))
   const target = resolveTarget()
@@ -1198,17 +1270,22 @@ export function spawnCli(
   // Heartbeats for the no-output watchdog: a multi-minute parse writes progress
   // lines to stderr instead of going silent. Only reads get this — mutations
   // (spawnCliAction) keep their plain total-runtime cap.
-  spec.env = { ...spec.env, CODEBURN_PROGRESS: '1' }
+  spec.env = { ...spec.env, CODEBURN_PROGRESS: '1', CODEBURN_DESKTOP_REPORTS: '1' }
   if (opts.extraEnv) spec.env = { ...spec.env, ...opts.extraEnv }
 
   // A cancellable publication round must own its CLI child. It cannot join a
   // prior round or kill the shared resident process on cancellation.
-  if (opts.signal) {
+  if (opts.signal && !opts.cancellableServe) {
     return runScheduledCli(spec, args[0] ?? '', opts.timeoutMs ?? DESKTOP_COLD_TIMEOUT_MS,
-      opts.priority ?? 'interactive', opts.onStderr, opts.signal)
+      opts.priority ?? 'interactive', opts.onStderr, opts.signal).then(value => opts.reportStatus ? { rows: value } : value)
   }
   const generation = readGeneration
-  const key = JSON.stringify([generation, spec.bin, ...spec.args])
+  let signalId: number | undefined
+  if (opts.cancellableServe && opts.signal) {
+    signalId = signalIds.get(opts.signal)
+    if (signalId === undefined) { signalId = ++nextSignalId; signalIds.set(opts.signal, signalId) }
+  }
+  const key = JSON.stringify([generation, signalId ?? null, !!opts.reportStatus, spec.bin, ...spec.args])
   const existing = readInflight.get(key)
   // A same-cadence re-poll during a slow cold warmup coalesces onto the one
   // in-flight child (which already carries onStderr); no second cold parse.
@@ -1229,8 +1306,9 @@ export function spawnCli(
     // crashing binary from being respawned on every poll.
     if (serve && !serve.isRunning() && !serve.disabled()) serve.start()
     if (serve?.isRunning()) {
-      const flight = serve.request(args, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, opts.onStderr)
+      const flight = serve.request(args, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, opts.onStderr, opts.signal, opts.reportStatus)
         .catch(err => {
+          if (opts.signal?.aborted) throw err
           // App shutdown is terminal: never turn rejected resident requests
           // into brand-new one-shot children after killAll() has reaped them.
           if (serve.isDestroyed() || err instanceof ServeAnswerTooLarge) throw err
@@ -1240,7 +1318,8 @@ export function spawnCli(
             opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
             priority,
             opts.onStderr,
-          )
+            opts.signal,
+          ).then(value => opts.reportStatus ? { rows: value } : value)
         })
         .finally(() => { readInflight.delete(key) })
       readInflight.set(key, flight)
@@ -1254,17 +1333,29 @@ export function spawnCli(
     opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     priority,
     opts.onStderr,
+    opts.signal,
   )
+    .then(value => opts.reportStatus ? { rows: value } : value)
     .finally(() => { readInflight.delete(key) })
   readInflight.set(key, flight)
   return flight
 }
 
+export function spawnCli(
+  args: string[],
+  opts: { timeoutMs?: number; onStderr?: (chunk: string) => void; extraEnv?: NodeJS.ProcessEnv; priority?: SpawnPriority; signal?: AbortSignal; cancellableServe?: boolean; reportStatus?: boolean } = {},
+): Promise<unknown> {
+  const end = opts.priority === 'background' ? undefined : foregroundReadBegin?.()
+  try { return spawnCliInner(args, opts).finally(() => end?.()) }
+  catch (error) { end?.(); throw error }
+}
+
 /** Spawn a config-mutating CLI command and return its text output verbatim.
  *  Mutations count as interactive, so they take a run slot ahead of any queued
  *  background warm — a Settings save is never stuck behind speculative prefetch. */
-export function spawnCliAction(args: string[], opts: { timeoutMs?: number; extraEnv?: NodeJS.ProcessEnv; onStdout?: (chunk: string) => void } = {}): Promise<ActionResult> {
+export function spawnCliAction(args: string[], opts: { timeoutMs?: number; extraEnv?: NodeJS.ProcessEnv; onStdout?: (chunk: string) => void; signal?: AbortSignal } = {}): Promise<ActionResult> {
   if (shuttingDown) return Promise.resolve({ ok: false, stdout: '', stderr: 'codeburn is shutting down', code: null })
+  if (opts.signal?.aborted) return Promise.resolve({ ok: false, stdout: '', stderr: 'codeburn cancelled', code: null })
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const target = resolveTarget()
   if (!target) return Promise.resolve({ ok: false, stdout: '', stderr: 'codeburn CLI not found', code: null })
@@ -1275,14 +1366,14 @@ export function spawnCliAction(args: string[], opts: { timeoutMs?: number; extra
   if (opts.extraEnv) spec.env = { ...spec.env, ...opts.extraEnv }
   return (async () => {
     try {
-      await acquireSlot('interactive')
+      await acquireSlot('interactive', opts.signal)
     } catch {
-      // Slot grant was cancelled (killAll during quit); never reached a spawn.
+      // Slot grant was cancelled (killAll during quit or signal abort); never reached a spawn.
       return { ok: false, stdout: '', stderr: 'codeburn cancelled', code: null }
     }
     try {
-      if (shuttingDown) return { ok: false, stdout: '', stderr: 'codeburn is shutting down', code: null }
-      return await runAction(spec, args, timeoutMs, opts.onStdout)
+      if (shuttingDown || opts.signal?.aborted) return { ok: false, stdout: '', stderr: 'codeburn cancelled', code: null }
+      return await runAction(spec, args, timeoutMs, opts.onStdout, opts.signal)
     } finally {
       releaseSlot()
     }
@@ -1292,8 +1383,12 @@ export function spawnCliAction(args: string[], opts: { timeoutMs?: number; extra
 // Mutations keep a plain total-runtime cap and no progress env: they are short
 // by design (a config write, an export), never a full-history parse, so there is
 // no long silent stretch for a watchdog to misread.
-function runAction(spec: SpawnSpec, args: string[], timeoutMs: number, onStdout?: (chunk: string) => void): Promise<ActionResult> {
+function runAction(spec: SpawnSpec, args: string[], timeoutMs: number, onStdout?: (chunk: string) => void, signal?: AbortSignal): Promise<ActionResult> {
   return new Promise<ActionResult>(resolve => {
+    if (signal?.aborted) {
+      resolve({ ok: false, stdout: '', stderr: 'codeburn cancelled', code: null })
+      return
+    }
     const child = spawn(spec.bin, spec.args, { stdio: ['ignore', 'pipe', 'pipe'], ...spawnOptionsFor(spec) })
     activeChildren.add(child)
     let stdout = ''
@@ -1304,6 +1399,7 @@ function runAction(spec: SpawnSpec, args: string[], timeoutMs: number, onStdout?
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       activeChildren.delete(child)
       if (result.ok && actionInvalidatesServe(args)) {
         // Fence coalescing before the action promise resolves. An immediate
@@ -1314,6 +1410,12 @@ function runAction(spec: SpawnSpec, args: string[], timeoutMs: number, onStdout?
       }
       resolve(result)
     }
+
+    const onAbort = () => {
+      signalOwnedTree(child, 'SIGKILL')
+      finish({ ok: false, stdout, stderr: `codeburn ${args[0] ?? ''} aborted`, code: null })
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
 
     const timer = setTimeout(() => {
       signalOwnedTree(child, 'SIGKILL')

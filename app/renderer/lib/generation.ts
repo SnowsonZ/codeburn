@@ -2,10 +2,12 @@ import type { MenubarPayload, Period } from './types'
 
 export type PeriodTotals = NonNullable<MenubarPayload['periodTotals']>
 type TopModels = MenubarPayload['current']['topModels']
+export type PricingMetrics = Pick<MenubarPayload['current'], 'cost' | 'calls' | 'inputTokens' | 'outputTokens'
+  | 'cacheReadTokens' | 'cacheWriteTokens' | 'speedBreakdown' | 'unpricedModels' | 'accountUsage'>
 // `period`/`models` record the view the generation was captured from, so the
 // models table can stand in with the same generation as the hero — but only when
 // the shown period matches the one the models belong to.
-export type Generation = { at: number; totals: PeriodTotals; period: Period | null; models: TopModels }
+export type Generation = { at: number; totals: PeriodTotals; period: Period | null; models: TopModels; pricing?: PricingMetrics }
 
 /// Windows that nest, narrowest first. `month` is a calendar window rather than
 /// a suffix of history, so it is not comparable with the rest.
@@ -47,7 +49,13 @@ export function rememberGeneration(payload: MenubarPayload | null | undefined, a
       const breach = periodTotalsBreach(totals)
       if (breach) console.error(`codeburn: period totals are not nested: ${breach}`)
     }
-    current = { at, totals, period, models: payload?.current?.topModels ?? [] }
+    const row = payload?.current
+    const pricing = row && {
+      cost: row.cost, calls: row.calls, inputTokens: row.inputTokens, outputTokens: row.outputTokens,
+      cacheReadTokens: row.cacheReadTokens, cacheWriteTokens: row.cacheWriteTokens,
+      speedBreakdown: row.speedBreakdown, unpricedModels: row.unpricedModels, accountUsage: row.accountUsage,
+    }
+    current = { at, totals, period, models: row?.topModels ?? [], pricing }
   }
   return current
 }

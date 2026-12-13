@@ -416,9 +416,10 @@ export function App() {
   // mac's badge does, and falls back to local when pulling the peers did not work.
   const trayCombined = settings.menubarScope === 'combined' ? menubarPayload?.combined?.combined ?? null : null
   const trayCost = trayCombined?.cost ?? trayCurrent?.cost ?? null
-  const trayTokens = trayCurrent
-    ? (trayCombined?.inputTokens ?? trayCurrent.inputTokens) + (trayCombined?.outputTokens ?? trayCurrent.outputTokens)
-    : null
+  const trayTokenSource = trayCombined ?? trayCurrent
+  const trayCacheWrite = trayCombined ? trayCombined.cacheCreateTokens : trayCurrent?.cacheWriteTokens
+  const trayTokens = trayTokenSource && trayTokenSource.cacheReadTokens != null && trayCacheWrite != null
+    ? trayTokenSource.inputTokens + trayTokenSource.outputTokens + trayTokenSource.cacheReadTokens + trayCacheWrite : null
   const traySuffix = MENUBAR_SUFFIX[settings.menubarPeriod]
   const isTokenMetric = settings.metric === 'tokens' || settings.metric === 'totalTokens'
   // The 16 px badge bitmap has room for about four glyphs, so the mac's up/down token pair
@@ -476,8 +477,8 @@ export function App() {
 
   // The flame carries the worst connected provider's quota severity. Rust decides whether
   // today's spend is over the daily budget, since the limit lives in the CLI's config.
-  const todayTokens = todayPayload?.current
-    ? todayPayload.current.inputTokens + todayPayload.current.outputTokens
+  const todayTokens = todayPayload?.current && todayPayload.current.cacheReadTokens != null && todayPayload.current.cacheWriteTokens != null
+    ? todayPayload.current.inputTokens + todayPayload.current.outputTokens + todayPayload.current.cacheReadTokens + todayPayload.current.cacheWriteTokens
     : null
   // `budgets` is in the list although Rust reads the limits from the config itself: without
   // it, arming an alert would not tint the flame until the next refresh moved a figure.

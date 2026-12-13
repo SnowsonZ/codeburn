@@ -45,6 +45,7 @@ import { runOptimize } from './optimize.js'
 import { registerActCommands } from './act/cli.js'
 import { registerGuardCommands } from './guard/cli.js'
 import { registerSyncCommands } from './sync/cli.js'
+import { registerHubCommands } from './hub/cli.js'
 import { registerPluginCommands, registerLoadedPluginCommands } from './plugins/cli.js'
 import { runContextCommand } from './context-tree.js'
 import { renderCompare } from './compare.js'
@@ -55,6 +56,7 @@ import {
   uninstallAntigravityStatusLineHook,
 } from './antigravity-statusline.js'
 import { getProjectLinksConfigHash, knownOriginKeys, originRepoName, projectLinkFolder, setProjectLinks } from './git-origin.js'
+import { reportBillingLinks } from './billing-links.js'
 import { clearPlan, readConfig, readPlan, readPlans, saveConfig, savePlan, getConfigFilePath, setIncludeGatewayInTotals, gatewayIncludedInTotals, type CodeburnConfig, type Plan, type PlanId, type PlanProvider } from './config.js'
 import { clampResetDay, copilotCreditsNote, getPlanUsageOrNull, getPlanUsages, type PlanUsage } from './plan-usage.js'
 import { getPresetPlan, isPlanId, isPlanProvider, PLAN_IDS, PLAN_PROVIDERS, planDisplayName } from './plans.js'
@@ -90,6 +92,12 @@ process.stdout.on('error', (err: NodeJS.ErrnoException) => {
 function collect(val: string, acc: string[]): string[] {
   acc.push(val)
   return acc
+}
+
+function parseCommaSpec(value?: string): string[] | undefined {
+  if (!value) return undefined
+  const parts = value.split(',').map(s => s.trim()).filter(Boolean)
+  return parts.length > 0 ? parts : undefined
 }
 
 function parseNumber(value: string): number {
@@ -548,10 +556,10 @@ async function runIdentityList(): Promise<void> {
 // into the next one's defaults. The normal CLI path builds it exactly once.
 function buildProgram(): Command {
 
-async function runJsonReport(period: Period, provider: string, project: string[], exclude: string[], identity?: string): Promise<void> {
+async function runJsonReport(period: Period, provider: string, project: string[], exclude: string[], identity?: string, devices?: string[], accounts?: string[]): Promise<void> {
   await loadPricing()
   const { range, label } = getDateRange(period)
-  const durable = await buildDurablePeriod({ range, label }, { provider, project, exclude, identity })
+  const durable = await buildDurablePeriod({ range, label }, { provider, project, exclude, identity, devices, accounts })
   await reportUnmatchedProjectPatterns(durable.knownProjects, project, exclude)
   const report: ReturnType<typeof buildJsonReport> & { plan?: JsonPlanSummary; plans?: JsonPlanSummaryMap } = await attachPlanSummaries(buildJsonReport(durable.liveProjects, label, period, durable, await multipleIdentities()))
   console.log(JSON.stringify(report, null, 2))
@@ -588,6 +596,39 @@ const program = new Command()
   .option('--verbose', 'print warnings to stderr on read failures and skipped files')
   .option('--timezone <zone>', 'IANA timezone for date grouping (e.g. Asia/Tokyo, America/New_York)')
   .option('--exact-project', 'A --project/--exclude path matches that folder only, not every checkout of its repository')
+
+program.command('_widget-mirror-today', { hidden: true }).action(async () => {
+  const { MirrorStore } = await import('./hub/mirror-store.js')
+  const { buildWidgetSnapshotV2 } = await import('./hub/widget-snapshot-v2.js')
+  const { readdir, readFile } = await import('node:fs/promises')
+  const { join } = await import('node:path')
+  const store = new MirrorStore()
+  const devices = await store.listDeviceIds()
+  // The normal mirror reader tolerates unreadable shards for interactive reports.
+  // A fresh widget snapshot must instead reject a partial read.
+  for (const id of devices) {
+    const dir = join(store.rootDir, id, 'sessions')
+    const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [] as string[]
+      throw error
+    })
+    for (const name of names.filter(name => /^\d{4}-\d{2}\.json$/.test(name))) {
+      if (!Array.isArray(JSON.parse(await readFile(join(dir, name), 'utf8')))) throw new Error('Invalid mirror session shard')
+    }
+  }
+  const now = new Date()
+  const sessions = (await store.readSessions(devices)).filter(session => {
+    if (session.turns?.length > 0) return true
+    const first = Date.parse(session.firstTimestamp), last = Date.parse(session.lastTimestamp)
+    return Number.isFinite(first) && Number.isFinite(last) && first <= last &&
+      dateKey(session.firstTimestamp) === dateKey(session.lastTimestamp)
+  })
+  const config = await readConfig()
+  const { loadSingleAccountPolicy } = await import('./single-account-policy.js')
+  const policy = config.singleAccountProviders ? await loadSingleAccountPolicy(config, store, 'local', [], sessions) : undefined
+  const snapshot = buildWidgetSnapshotV2({ sessions: policy ? sessions.map(session => policy.projectSession(session, 'local')) : sessions, quotaSnapshots: [], devices: [], now })
+  process.stdout.write(JSON.stringify({ day: snapshot.usage.day, records: snapshot.usage.records.filter(record => record.day === snapshot.usage.day) }))
+})
 
 program.hook('preAction', async (thisCommand) => {
   setExactProjectPaths(thisCommand.opts<{ exactProject?: boolean }>().exactProject === true)
@@ -917,6 +958,8 @@ program
   .option('--format <format>', 'Output format: tui, json', 'tui')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .option('--identity <label|hash>', 'JSON only: Claude usage of one identity (see `codeburn identity list`)')
   .option('--refresh <seconds>', 'Auto-refresh interval in seconds (minimum 60; 0 to disable)', parseInteger, 60)
   .action(async (opts, command) => {
@@ -927,6 +970,8 @@ program
       process.exit(1)
     }
     const identity = await resolveIdentityFlag(opts.identity, 'report')
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
     let customRange: DateRange | null = null
     let daySelection: ReturnType<typeof parseDayFlag> = null
     try {
@@ -949,11 +994,11 @@ program
         const range = daySelection?.range ?? customRange!
         const label = daySelection?.label ?? formatDateRangeLabel(opts.from, opts.to)
         const periodKey = daySelection ? 'day' : 'custom'
-        const durable = await buildDurablePeriod({ range, label }, { provider: opts.provider, project: opts.project, exclude: opts.exclude, identity })
+        const durable = await buildDurablePeriod({ range, label }, { provider: opts.provider, project: opts.project, exclude: opts.exclude, identity, devices, accounts })
         await reportUnmatchedProjectPatterns(durable.knownProjects, opts.project, opts.exclude)
         console.log(JSON.stringify(await attachPlanSummaries(buildJsonReport(durable.liveProjects, label, periodKey, durable, await multipleIdentities())), null, 2))
       } else {
-        await runJsonReport(period, opts.provider, opts.project, opts.exclude, identity)
+        await runJsonReport(period, opts.provider, opts.project, opts.exclude, identity, devices, accounts)
       }
       return
     }
@@ -1145,11 +1190,15 @@ program
   .option('--provider <provider>', 'Filter by provider (e.g. claude, codex, copilot)', 'all')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .option('--no-color', 'Disable ANSI colors')
   .action(async (opts) => {
     assertProvider(opts.provider, 'overview')
     await syncCursor(opts.provider, true)
     await loadPricing()
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
     let customRange: DateRange | null = null
     try {
       customRange = parseDateRangeFlags(opts.from, opts.to)
@@ -1161,7 +1210,7 @@ program
     const { range, label } = customRange
       ? { range: customRange, label: formatDateRangeLabel(opts.from, opts.to) }
       : getDateRange(period!)
-    const durable = await buildDurablePeriod({ range, label }, { provider: opts.provider, project: opts.project, exclude: opts.exclude })
+    const durable = await buildDurablePeriod({ range, label }, { provider: opts.provider, project: opts.project, exclude: opts.exclude, devices, accounts })
     await reportUnmatchedProjectPatterns(durable.knownProjects, opts.project, opts.exclude)
     const projects = durable.liveProjects
     const config = await readConfig()
@@ -1270,6 +1319,8 @@ program
   .option('--provider <provider>', 'Filter by provider (e.g. claude, gemini, cursor, copilot)', 'all')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .option('--period <period>', 'Primary period for menubar-json: today, week, 30days, month, all, lifetime', 'today')
   .option('--day <date>', 'Single day for menubar-json (YYYY-MM-DD, today, or yesterday). Overrides --period when set')
   .option('--from <date>', 'Start date (YYYY-MM-DD) for custom range')
@@ -1282,6 +1333,13 @@ program
     assertFormat(opts.format, ['terminal', 'menubar-json', 'json'], 'status')
     assertScope(opts.scope, ['local', 'combined'], 'status')
     assertProvider(opts.provider, 'status')
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const hubConfig = await readConfig()
+    const { MirrorStore } = await import('./hub/mirror-store.js')
+    const hasHubOrMirrors = (hubConfig.hubs?.length ?? 0) > 0 || (await new MirrorStore().listDeviceIds()).length > 0
+    const effectiveDevices = devices ?? (opts.scope === 'combined' && hasHubOrMirrors ? ['all'] : undefined)
+    const legacyP2pCombined = opts.scope === 'combined' && !hasHubOrMirrors && !devices && !accounts
     if (opts.combinedDetails && (opts.format !== 'menubar-json' || opts.scope !== 'combined')) {
       process.stderr.write('error: --combined-details requires --format menubar-json --scope combined\n')
       process.exit(1)
@@ -1294,11 +1352,11 @@ program
       process.stderr.write('error: --days cannot be combined with --day, --from, or --to\n')
       process.exit(1)
     }
-    if (opts.format === 'menubar-json' && opts.scope === 'combined' && opts.days) {
+    if (opts.format === 'menubar-json' && legacyP2pCombined && opts.days) {
       process.stderr.write('error: --scope combined cannot be combined with --days\n')
       process.exit(1)
     }
-    if (opts.format === 'menubar-json' && opts.scope === 'combined' && opts.claudeConfigSource) {
+    if (opts.format === 'menubar-json' && legacyP2pCombined && opts.claudeConfigSource) {
       process.stderr.write('error: --scope combined cannot be combined with --claude-config-source\n')
       process.exit(1)
     }
@@ -1309,7 +1367,7 @@ program
       process.stderr.write(`error: --claude-config-source cannot be combined with --provider ${opts.provider} (a Claude config scopes Claude usage only)\n`)
       process.exit(1)
     }
-    if (opts.scope === 'combined' && (opts.provider !== 'all' || opts.project.length > 0 || opts.exclude.length > 0)) {
+    if (legacyP2pCombined && (opts.provider !== 'all' || opts.project.length > 0 || opts.exclude.length > 0)) {
       process.stderr.write('error: --scope combined cannot be combined with --provider, --project, or --exclude (paired devices report unfiltered usage)\n')
       process.exit(1)
     }
@@ -1344,6 +1402,8 @@ program
         optimize: opts.optimize !== false,
         timeline: opts.timeline !== false,
         claudeConfigSourceId: opts.claudeConfigSource ?? null,
+        ...(effectiveDevices ? { devices: effectiveDevices } : {}),
+        ...(accounts ? { accounts } : {}),
       }
       // The selector renders source labels/options derived from ordered Claude
       // roots, including idle sources. Config order can change those labels
@@ -1353,7 +1413,17 @@ program
         configDirs: await getClaudeConfigDirs(),
         desktopSessionDirs: getDesktopSessionsDirs(),
       }
+      const catalogStore = new MirrorStore()
+      const { readAccountLog } = await import('./account-resolver.js')
+      const catalogGeneration = await Promise.all([
+        catalogStore.readDevicesMeta().catch(() => null),
+        catalogStore.listDeviceIds().catch(() => []),
+        readAccountLog().catch(() => null),
+      ])
       const queryKey = JSON.stringify({
+        catalogGeneration,
+        harnessAccountFallback: hubConfig.harnessAccountFallback === true,
+        billingLinks: reportBillingLinks(hubConfig),
         start: periodInfo.range.start.toISOString(),
         end: periodInfo.range.end.toISOString(),
         label: periodInfo.label,
@@ -1416,13 +1486,30 @@ program
       // already holds the incremental parse state and an output memo, so the
       // snapshot buys no work back. One-shot invocations (a terminal run, the
       // menubar's spawn fallback) keep the snapshot.
-      const useSnapshot = !queryScope.optimize && process.env[SERVE_HYDRATION_ENV] !== '1'
+      const useSnapshot = !queryScope.optimize && !effectiveDevices && !accounts && process.env[SERVE_HYDRATION_ENV] !== '1'
       const corpus = useSnapshot ? await computeCorpusFingerprint(pf) : null
       const snapshot = corpus ? await loadStatusSnapshot(corpus.hash, queryKey, STATUS_SNAPSHOT_SEMANTIC_KEY) : null
+      const desktopReports = process.env['CODEBURN_DESKTOP_REPORTS'] === '1' &&
+        process.env[SERVE_HYDRATION_ENV] === '1' && !legacyP2pCombined && !opts.combinedDetails &&
+        !daysSelection && !customRange && !daySelection && pf === 'all' &&
+        !opts.project.length && !opts.exclude.length && !opts.claudeConfigSource &&
+        opts.optimize === false && opts.timeline === false && !accounts &&
+        (!effectiveDevices || (effectiveDevices.length === 1 && ['all', 'local'].includes(effectiveDevices[0]!.toLowerCase())))
       const payload = (snapshot ?? await buildMenubarPayloadForRange(periodInfo, {
         ...queryScope,
+        desktopReports,
         daysSelection,
       })) as Awaited<ReturnType<typeof buildMenubarPayloadForRange>>
+      // Older or externally supplied snapshots are never a source of desktop
+      // report seeds. Only a fresh, opted-in serve calculation may emit them.
+      if (snapshot) {
+        delete payload.desktopModels
+        delete payload.desktopSessions
+        delete payload.desktopSessionsAsOf
+        delete payload.desktopTodaySessions
+        delete payload.desktopTodaySessionsAsOf
+        delete payload.desktopSpendFlow
+      }
       // A read-only parse that had to serve stale/skip real files
       // (isSessionHydrationComplete() === false) is a knowingly-degraded
       // result. Persisting it under the CURRENT (already-advanced) corpus
@@ -1437,7 +1524,7 @@ program
       if (useSnapshot && corpus && !snapshot && payload.stale !== true && payload.hydration === undefined && isSessionHydrationComplete()) {
         await saveStatusSnapshot(corpus.hash, corpus.newestMtimeMs, corpus.observedAtMs, queryKey, STATUS_SNAPSHOT_SEMANTIC_KEY, payload)
       }
-      if (opts.scope === 'combined') {
+      if (legacyP2pCombined) {
         // Combined multi-device usage is best-effort enrichment on the menubar's
         // hot path. Never let pulling peers (or a corrupt remotes store) take
         // down the base local payload: on any failure, emit local data with
@@ -1494,8 +1581,8 @@ program
     if (opts.format === 'json') {
       // Durable totals so the compact status matches the menubar / report.
       const [todayDurable, monthDurable] = await withLoadWindow(getDateRange('month').range, async () => [
-        await buildDurablePeriod(getDateRange('today'), { provider: pf, project: opts.project, exclude: opts.exclude }),
-        await buildDurablePeriod(getDateRange('month'), { provider: pf, project: opts.project, exclude: opts.exclude }),
+        await buildDurablePeriod(getDateRange('today'), { provider: pf, project: opts.project, exclude: opts.exclude, devices: effectiveDevices, accounts }),
+        await buildDurablePeriod(getDateRange('month'), { provider: pf, project: opts.project, exclude: opts.exclude, devices: effectiveDevices, accounts }),
       ] as const)
       const todayData = todayDurable.data
       const todayProjects = todayDurable.liveProjects
@@ -1533,8 +1620,8 @@ program
     }
 
     const [todayDurable, monthDurable] = await withLoadWindow(getDateRange('month').range, async () => [
-      await buildDurablePeriod(getDateRange('today'), { provider: pf, project: opts.project, exclude: opts.exclude }),
-      await buildDurablePeriod(getDateRange('month'), { provider: pf, project: opts.project, exclude: opts.exclude }),
+      await buildDurablePeriod(getDateRange('today'), { provider: pf, project: opts.project, exclude: opts.exclude, devices: effectiveDevices, accounts }),
+      await buildDurablePeriod(getDateRange('month'), { provider: pf, project: opts.project, exclude: opts.exclude, devices: effectiveDevices, accounts }),
     ] as const)
     await reportUnmatchedProjectPatterns([...todayDurable.knownProjects, ...monthDurable.knownProjects], opts.project, opts.exclude)
     console.log(renderStatusBar([], {
@@ -1593,6 +1680,8 @@ program
   .option('--billing <mode>', `Filter by billing mode (${BILLING_FILTER_VALUES.join('|')})`)
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .action(async (opts) => {
     assertFormat(opts.format, ['csv', 'json'], 'export')
     assertProvider(opts.provider, 'export')
@@ -1600,6 +1689,9 @@ program
     assertBilling(opts.billing, 'export')
     await loadPricing()
     const pf = opts.provider
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const parseOpts = devices || accounts ? { devices, accounts } : undefined
     // Both callers below pass a whole-period parse, so the first one is the
     // widest list this command sees. The closure cannot await, so it only
     // records; the report happens once the covered range is known.
@@ -1622,12 +1714,12 @@ program
 
     let periods: PeriodExport[]
     if (customRange) {
-      periods = [{ label: formatDateRangeLabel(opts.from, opts.to), projects: fp(await parseAllSessions(customRange, pf)) }]
+      periods = [{ label: formatDateRangeLabel(opts.from, opts.to), projects: fp(await parseAllSessions(customRange, pf, parseOpts)) }]
       await reportUnmatchedProjectPatterns(widestParse ?? [], opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(customRange!))
       await reportExcludedGatewayCost(customRange!, opts.provider)
       clearSessionCache()
     } else {
-      const thirtyDayProjects = fp(await parseAllSessions(getDateRange('30days').range, pf))
+      const thirtyDayProjects = fp(await parseAllSessions(getDateRange('30days').range, pf, parseOpts))
       await reportUnmatchedProjectPatterns(widestParse ?? [], opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(getDateRange('30days').range))
       await reportExcludedGatewayCost(getDateRange('30days').range, opts.provider)
       clearSessionCache()
@@ -2560,6 +2652,8 @@ program
   .option('--auto-revert', 'Undo applied fixes that measured no reduction (never CLAUDE.md rules)')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .action(async (opts) => {
     assertProvider(opts.provider, 'optimize')
     const format = opts.json ? 'json' : opts.format
@@ -2568,6 +2662,9 @@ program
       process.exit(2)
     }
     await loadPricing()
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const parseOpts = devices || accounts ? { devices, accounts } : undefined
     let range: DateRange
     let label: string
     if (opts.from || opts.to) {
@@ -2582,7 +2679,7 @@ program
     } else {
       ({ range, label } = getDateRange(opts.period))
     }
-    const parsed = await parseAllSessions(range, opts.provider)
+    const parsed = await parseAllSessions(range, opts.provider, parseOpts)
     await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
     await reportExcludedGatewayCost(range, opts.provider)
     const projects = filterProjectsByName(parsed, opts.project, opts.exclude)
@@ -2616,7 +2713,7 @@ program
         }
       }
     } catch { /* the applied section is optional; never block the findings */ }
-    await runOptimize(projects, label, range, { format, appliedHeader, previouslyApplied, appliedFixes, provider: opts.provider })
+    await runOptimize(projects, label, range, { format, appliedHeader, previouslyApplied, appliedFixes, provider: opts.provider, devices, accounts })
   })
 
 program
@@ -2742,6 +2839,8 @@ program
   .option('--to <date>', 'Custom range end (YYYY-MM-DD)')
   .option('--category <category>', 'cohort-json only: keep edit-turn observations of one activity category')
   .option('--project-id <id>', 'cohort-json only: exact canonical project identity (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .action(async (opts) => {
     assertProvider(opts.provider, 'compare')
     assertFormat(opts.format, ['tui', 'json', 'cohort-json'], 'compare')
@@ -2750,6 +2849,9 @@ program
       process.exit(1)
     }
     await loadPricing()
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const parseOpts = devices || accounts ? { devices, accounts } : undefined
     let customRange: DateRange | null = null
     try {
       customRange = parseDateRangeFlags(opts.from, opts.to)
@@ -2763,7 +2865,7 @@ program
     if (opts.format === 'cohort-json') {
       if (opts.category !== undefined) assertCategory(opts.category)
       const { aggregateModelStats, buildCohortComparison, buildCohortFacets, findModelStat, renderCohortJson, selectCohortProjects } = await import('./compare-cohorts.js')
-      const parsed = await parseAllSessions(range, opts.provider)
+      const parsed = await parseAllSessions(range, opts.provider, parseOpts)
       await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
       await reportExcludedGatewayCost(range, opts.provider)
       const projects = selectCohortProjects(filterProjectsByName(parsed, opts.project, opts.exclude), opts.projectId)
@@ -2800,7 +2902,7 @@ program
     }
     if (opts.format === 'json') {
       const { aggregateModelStats, buildCompareJson, findModelStat, projectSessionIds, renderCompareJson, scanSelfCorrections } = await import('./compare-stats.js')
-      const parsed = await parseAllSessions(range, opts.provider)
+      const parsed = await parseAllSessions(range, opts.provider, parseOpts)
       await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
       await reportExcludedGatewayCost(range, opts.provider)
       const projects = filterProjectsByName(parsed, opts.project, opts.exclude)
@@ -2860,10 +2962,15 @@ program
   .option('--key <key>', 'Canonical contribution key for --format sessions (project path or model id from the report)')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .option('--no-with-history', 'Skip the durable daily-history cross-check (aggregate-only carried days)')
   .action(async (opts) => {
     assertProvider(opts.provider, 'compare-periods')
     assertFormat(opts.format, ['json', 'sessions'], 'compare-periods')
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const parseOpts = devices || accounts ? { devices, accounts } : undefined
 
     // Explicit ranges must come as two complete pairs; otherwise the default
     // horizon is the last seven complete local days (B) vs the seven before
@@ -2904,8 +3011,8 @@ program
       }
       await loadPricing()
       const [parsedSessionsA, parsedSessionsB] = await Promise.all([
-        parseAllSessions(keyRangeA, opts.provider),
-        parseAllSessions(keyRangeB, opts.provider),
+        parseAllSessions(keyRangeA, opts.provider, parseOpts),
+        parseAllSessions(keyRangeB, opts.provider, parseOpts),
       ])
       // Same project filter as the report: a drill-down must never surface a
       // session from a project the active filter hides.
@@ -2924,8 +3031,8 @@ program
 
     await loadPricing()
     const [parsedA, parsedB] = await Promise.all([
-      parseAllSessions(keyRangeA, opts.provider),
-      parseAllSessions(keyRangeB, opts.provider),
+      parseAllSessions(keyRangeA, opts.provider, parseOpts),
+      parseAllSessions(keyRangeB, opts.provider, parseOpts),
     ])
     await reportUnmatchedProjectPatterns([...parsedA, ...parsedB], opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(keyRangeB))
     await reportExcludedGatewayCost(keyRangeB, opts.provider)
@@ -2985,12 +3092,17 @@ program
   .option('--format <format>', 'Output format: table, json', 'table')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .action(async (opts) => {
     assertProvider(opts.provider, 'audit')
     assertRoute(opts.route, 'audit')
     assertBilling(opts.billing, 'audit')
     const { aggregateAudit, renderAuditTable, renderAuditJson } = await import('./audit-report.js')
     await loadPricing()
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const parseOpts = devices || accounts ? { devices, accounts } : undefined
 
     let range
     if (opts.from || opts.to) {
@@ -3004,7 +3116,7 @@ program
       range = getDateRange(opts.period).range
     }
 
-    const parsed = await parseAllSessions(range, opts.provider)
+    const parsed = await parseAllSessions(range, opts.provider, parseOpts)
     await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
     await reportExcludedGatewayCost(range, opts.provider)
     const projects = filterProjectsByBillingRoute(
@@ -3044,6 +3156,8 @@ program
   .option('--format <format>', 'Output format: table, markdown, json, csv', 'table')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .action(async (opts) => {
     assertProvider(opts.provider, 'models')
     assertRoute(opts.route, 'models')
@@ -3054,6 +3168,9 @@ program
     }
     const { aggregateModels, renderTable, renderMarkdown, renderJson, renderCsv, isDiscounted } = await import('./models-report.js')
     await loadPricing()
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const parseOpts = devices || accounts ? { devices, accounts } : undefined
 
     let range
     if (opts.from || opts.to) {
@@ -3067,7 +3184,7 @@ program
       range = getDateRange(opts.period).range
     }
 
-    const parsed = await parseAllSessions(range, opts.provider)
+    const parsed = await parseAllSessions(range, opts.provider, parseOpts)
     await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
     await reportExcludedGatewayCost(range, opts.provider)
     const projects = filterProjectsByBillingRoute(
@@ -3082,6 +3199,7 @@ program
     // them before the default flow can say what the table omitted (#1420).
     // Take the whole set here; apply floor and slice after instead.
     const all = await aggregateModels(projects, {
+      unpricedOnly: !!opts.unpriced,
       byTask: !!opts.byTask,
       byAgent: !!opts.byAgent,
       taskFilter: opts.task,
@@ -3101,31 +3219,24 @@ program
     // when the floor was the default: an explicit --min-cost is a user's own
     // cut and gets no nagging. Breakdown modes emit several rows per model, so
     // the count needs the set folded per model first.
-    let droppedUnpriced: ReturnType<typeof findUnpricedModels> = []
+    const droppedUnpriced = new Map<string, number>()
     if (!explicitMinCost && floor !== undefined) {
-      const perModel = new Map<string, { model: string; calls: number; cost: number; tokens: number }>()
       for (const r of all) {
-        // Here floor is always the implicit default: the guard above excludes
-        // --unpriced, a route/billing filter, and an explicit --min-cost.
-        if (r.costUSD >= floor! || r.savingsUSD >= floor!) continue
-        const agg = perModel.get(r.model) ?? { model: r.model, calls: 0, cost: 0, tokens: 0 }
-        agg.calls += r.calls
-        agg.cost += r.costUSD
-        agg.tokens += r.totalTokens
-        perModel.set(r.model, agg)
+        if (r.costUSD >= floor || r.savingsUSD >= floor) continue
+        for (const part of Object.values(r.speedBreakdown ?? {})) {
+          if (part.unpricedCalls || part.unpricedTokens) {
+            droppedUnpriced.set(r.model, (droppedUnpriced.get(r.model) ?? 0) + (part.unpricedTokens ?? 0))
+          }
+        }
       }
-      droppedUnpriced = findUnpricedModels(perModel.values())
     }
-    const unpricedLine = droppedUnpriced.length > 0
-      ? `${droppedUnpriced.length} more model${droppedUnpriced.length === 1 ? '' : 's'} price${droppedUnpriced.length === 1 ? 's' : ''} at $0 (${formatTokens(droppedUnpriced.reduce((sum, u) => sum + u.tokens, 0))} tok) — codeburn models --unpriced to see them`
+    const unpricedLine = droppedUnpriced.size > 0
+      ? `${droppedUnpriced.size} more model${droppedUnpriced.size === 1 ? '' : 's'} price${droppedUnpriced.size === 1 ? 's' : ''} at $0 (${formatTokens([...droppedUnpriced.values()].reduce((sum, n) => sum + n, 0))} tok) — codeburn models --unpriced to see them`
       : null
     if (opts.unpriced) {
-      const unpriced = findUnpricedModels(rows.map(row => ({
-        model: row.model,
-        calls: row.calls,
-        cost: row.costUSD,
-        tokens: row.totalTokens,
-      })))
+      // Filtered per call before aggregation, including mixed paid/pending rows.
+      const unpriced = [...rows].sort((a, b) => b.totalTokens - a.totalTokens || b.calls - a.calls ||
+        (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))
       const unpricedRank = new Map<string, number>()
       for (const [rank, usage] of unpriced.entries()) {
         // Breakdown modes can emit several rows for one model. Keep the first
@@ -3195,6 +3306,8 @@ program
   .option('--no-pager', 'Print the complete table directly instead of opening the interactive browser')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .option('--identity <label|hash>', 'Show only Claude sessions of one identity (see `codeburn identity list`)')
   .action(async (opts) => {
     assertProvider(opts.provider, 'sessions')
@@ -3202,6 +3315,10 @@ program
     assertRoute(opts.route, 'sessions')
     assertBilling(opts.billing, 'sessions')
     const identity = await resolveIdentityFlag(opts.identity, 'sessions')
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const parseOpts = devices || accounts || process.env['CODEBURN_DESKTOP_REPORTS'] === '1'
+      ? { devices, accounts, projectHarnessAccounts: true } : undefined
     if (opts.why || opts.id) {
       if (!opts.why || !opts.id) {
         process.stderr.write('codeburn sessions: --why and --id go together (codeburn sessions --id <id> --why).\n')
@@ -3209,7 +3326,7 @@ program
       }
       const { runSessionWhy } = await import('./session-why.js')
       await loadPricing()
-      process.exitCode = await runSessionWhy(opts.id, opts.format)
+      process.exitCode = await runSessionWhy(opts.id, opts.format, { deviceId: devices?.[0] })
       return
     }
     if (opts.byWorkUnit && (opts.route || opts.billing)) {
@@ -3242,7 +3359,7 @@ program
       range = getDateRange(opts.period).range
     }
 
-    const parsed = await parseAllSessions(range, opts.provider)
+    const parsed = await parseAllSessions(range, opts.provider, parseOpts)
     await reportUnmatchedProjectPatterns(parsed, opts.project, opts.exclude, () => cachedProjectIdentitiesForRange(range))
     await reportExcludedGatewayCost(range, opts.provider)
     const projects = mergeProjectSplits(filterProjectsByBillingRoute(
@@ -3304,6 +3421,7 @@ program
     const resolution = resolveWorkUnits(projects.flatMap(project => project.sessions.map(session => ({
       sessionId: session.sessionId,
       provider: inferSessionProvider(session),
+      device: session.device,
       lineage: session.lineage,
     }))))
     if (opts.contributions) {
@@ -3342,16 +3460,20 @@ program
   .option('--format <format>', 'Output format: text, json', 'text')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .action(async (opts) => {
     assertFormat(opts.format, ['text', 'json'], 'yield')
     assertProvider(opts.provider, 'yield')
     const { computeYield, formatYieldSummary, buildYieldJsonReport } = await import('./yield.js')
     await loadPricing()
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
     const { range, label } = getDateRange(opts.period)
     if (opts.format !== 'json') {
       console.log(`\n  Analyzing yield for ${label}...\n`)
     }
-    const summary = await computeYield(range, process.cwd(), opts.provider, opts.project, opts.exclude)
+    const summary = await computeYield(range, process.cwd(), opts.provider, opts.project, opts.exclude, devices || accounts ? { devices, accounts } : undefined)
     if (opts.format === 'json') {
       console.log(JSON.stringify(buildYieldJsonReport(summary, label, range), null, 2))
       return
@@ -3369,11 +3491,16 @@ program
   .option('--format <format>', 'Output format: flow-json, branch-json', 'flow-json')
   .option('--project <name>', 'Show only projects matching name (repeatable)', collect, [])
   .option('--exclude <name>', 'Exclude projects matching name (repeatable)', collect, [])
+  .option('--device <spec>', 'Filter by device: local, all, or comma-separated device IDs')
+  .option('--account <spec>', 'Filter by account: all, or comma-separated account IDs/labels')
   .action(async (opts) => {
     assertFormat(opts.format, ['flow-json', 'branch-json'], 'spend')
     assertProvider(opts.provider, 'spend')
     const { computeSpendFlow } = await import('./spend-flow.js')
     await loadPricing()
+    const devices = parseCommaSpec(opts.device)
+    const accounts = parseCommaSpec(opts.account)
+    const scopeOpts = devices || accounts ? { devices, accounts } : undefined
 
     let range: DateRange
     if (opts.from || opts.to) {
@@ -3391,11 +3518,11 @@ program
     if (opts.format === 'branch-json') {
       // Spend per canonical project x branch (the desktop "By branch" lens).
       const { computeBranchSpend } = await import('./branch-spend.js')
-      console.log(JSON.stringify(await computeBranchSpend(range, opts.provider, opts.project, opts.exclude)))
+      console.log(JSON.stringify(await computeBranchSpend(range, opts.provider, opts.project, opts.exclude, scopeOpts)))
       return
     }
 
-    console.log(JSON.stringify(await computeSpendFlow(range, opts.provider, opts.project, opts.exclude)))
+    console.log(JSON.stringify(await computeSpendFlow(range, opts.provider, opts.project, opts.exclude, scopeOpts)))
   })
 
 program
@@ -3499,6 +3626,7 @@ program
 registerActCommands(program)
 registerGuardCommands(program)
 registerSyncCommands(program)
+registerHubCommands(program)
 registerPluginCommands(program)
 
 program

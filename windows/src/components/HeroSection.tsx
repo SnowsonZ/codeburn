@@ -47,6 +47,9 @@ export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudg
     : (sessionCountIsExact(payload?.current.sessionCountBasis) ? undefined : SESSION_COUNT_HELP)
   const inputTokens = totals?.inputTokens ?? payload?.current.inputTokens ?? 0
   const outputTokens = totals?.outputTokens ?? payload?.current.outputTokens ?? 0
+  const cacheReadTokens = totals ? totals.cacheReadTokens : payload?.current.cacheReadTokens
+  const cacheWriteTokens = totals ? totals.cacheCreateTokens : payload?.current.cacheWriteTokens
+  const totalTokens = cacheReadTokens == null || cacheWriteTokens == null ? null : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
 
   // Both token metrics put the total in the headline, as the mac's heroText does; only the
   // Tokens metric replaces calls and sessions with the up and down split.
@@ -55,7 +58,7 @@ export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudg
   // The combined aggregate carries no estimated split, so it is never marked.
   const estimated = !totals && isEstimatedCost(cost, (payload?.current.providerDetails ?? []).reduce((sum, d) => sum + (d.estimatedCostUSD ?? 0), 0), shownCost)
   const headline = isTokenMetric
-    ? `${formatTokens(inputTokens + outputTokens)} tok`
+    ? totalTokens === null ? '—' : `${formatTokens(totalTokens)} tok`
     : `${estimated ? '~' : ''}${shownCost}`
 
   const label = payload?.current.label || periodLabel
@@ -64,8 +67,8 @@ export function HeroSection({ payload, currency, periodLabel, isToday, dailyBudg
   // reaches this component already converted to the dollars the payload is measured in. It is
   // printed back in the display currency, which is what the reader typed. Combined totals are
   // several machines' spend, which the limit was never set against.
-  const measured = isTokenMetric ? inputTokens + outputTokens : cost
-  const overBudget = isToday && !combinedScope && dailyBudget !== null && payload !== null && measured >= dailyBudget
+  const measured = isTokenMetric ? totalTokens : cost
+  const overBudget = isToday && !combinedScope && dailyBudget !== null && payload !== null && measured !== null && measured >= dailyBudget
   const savings = combined ? 0 : payload?.current.localModelSavings?.totalUSD ?? 0
 
   return (

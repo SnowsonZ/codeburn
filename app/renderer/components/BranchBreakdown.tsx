@@ -11,8 +11,8 @@ import { t } from '../i18n'
 import { formatCompact, formatCount, formatDayShort, formatUsd } from '../lib/format'
 import { codeburn } from '../lib/ipc'
 import { groupProjects } from '../lib/projectGroups'
-import { reportMemoKey } from '../lib/reportMemoKey'
-import type { BranchSpendProjectReport, BranchSpendReport, BranchSpendRow, BranchSpendSessionRow, BranchTokenSplit, DateRange, Period } from '../lib/types'
+import { deviceAccountScopeKey, reportMemoKey } from '../lib/reportMemoKey'
+import type { BranchSpendProjectReport, BranchSpendReport, BranchSpendRow, BranchSpendSessionRow, BranchTokenSplit, DateRange, DeviceAccountScope, Period } from '../lib/types'
 
 const ALL_PROJECTS = '__all__'
 
@@ -242,11 +242,14 @@ function BranchPage({ report }: { report: BranchSpendReport }) {
  *  contributions and recorded worktree evidence, filtered by the app-wide
  *  period/provider/range controls (the CLI report computes the full filtered
  *  population; this panel only narrows the display to the chosen project). */
-export function BranchBreakdown({ period, provider, range = null }: { period: Period; provider: string; range?: DateRange | null }) {
+export function BranchBreakdown({ period, provider, range = null, deviceAccountScope }: { period: Period; provider: string; range?: DateRange | null; deviceAccountScope?: DeviceAccountScope }) {
+  const daKey = deviceAccountScopeKey(deviceAccountScope)
   const report = usePolled<BranchSpendReport>(
-    () => range ? codeburn.getBranchSpend(period, provider, range) : codeburn.getBranchSpend(period, provider),
-    [period, provider, range?.from, range?.to],
-    { memoKey: reportMemoKey('branchspend', period, provider, range) },
+    () => deviceAccountScope
+      ? codeburn.getBranchSpend(period, provider, range ?? undefined, undefined, deviceAccountScope)
+      : range ? codeburn.getBranchSpend(period, provider, range) : codeburn.getBranchSpend(period, provider),
+    [period, provider, range?.from, range?.to, daKey],
+    { memoKey: reportMemoKey('branchspend', period, provider, range, '', undefined, deviceAccountScope) },
   )
   if (!report.data) {
     if (report.error) {

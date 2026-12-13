@@ -3,13 +3,15 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Polled } from '../hooks/usePolled'
 import type { BranchSpendReport, MenubarPayload, SpendFlow } from '../lib/types'
 import { Spend, SpendContent } from './Spend'
+import { reportMemoKey } from '../lib/reportMemoKey'
+import { primePolledMemo } from '../hooks/usePolled'
 
 const ROOT_WEEK_OVERVIEW = JSON.parse(
   readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../test/fixtures/overview-week-all.json'), 'utf8'),
@@ -19,15 +21,17 @@ function polled(data: MenubarPayload): Polled<MenubarPayload> {
   return { data, error: null, loading: false, switching: false, lastSuccessAt: Date.now(), refresh: vi.fn() }
 }
 
-const { getOverview, getSpendFlow, getTimeline, getBranchSpend } = vi.hoisted(() => ({
+const bridge = vi.hoisted(() => ({
+  onDataChanged: undefined as undefined | ((cb: () => void) => () => void),
   getOverview: vi.fn<(period: string, provider: string) => Promise<MenubarPayload>>(),
   getSpendFlow: vi.fn<(period: string, provider: string) => Promise<SpendFlow>>(),
   getTimeline: vi.fn<(period: string, provider: string) => Promise<MenubarPayload>>(),
   getBranchSpend: vi.fn<(period: string, provider: string) => Promise<BranchSpendReport>>(),
 }))
+const { getOverview, getSpendFlow, getTimeline, getBranchSpend } = bridge
 vi.mock('../lib/ipc', async orig => {
   const actual = await orig<typeof import('../lib/ipc')>()
-  return { ...actual, codeburn: { getOverview, getSpendFlow, getTimeline, getBranchSpend } }
+  return { ...actual, codeburn: bridge }
 })
 
 function emptyBranchReport(): BranchSpendReport {
@@ -149,6 +153,7 @@ function emptyFlow(): SpendFlow {
 
 describe('Spend', () => {
   beforeEach(() => {
+    bridge.onDataChanged = undefined
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(2026, 6, 10, 12, 0, 0))
     getOverview.mockReset()
@@ -159,6 +164,63 @@ describe('Spend', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('shows same-scope overview flow until the independent report resolves', async () => {
+    let finish!: (flow: SpendFlow) => void
+    getSpendFlow.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    getTimeline.mockResolvedValue(makePayload(new Date()))
+    const key = reportMemoKey('spendflow', 'week', 'all')
+    render(<SpendContent period="week" provider="all" overview={polled(makePayload(new Date()))} overviewSpendFlow={{ key, value: makeFlow(), capturedAt: Date.now() }} />)
+    expect(screen.getByText('Overview snapshot · report not yet verified')).toBeInTheDocument()
+    expect(getSpendFlow).toHaveBeenCalled()
+    await act(async () => { finish(emptyFlow()) })
+    expect(screen.queryByText('Overview snapshot · report not yet verified')).toBeNull()
+  })
+
+  it('never uses a flow preview for a different scope or over a newer report', () => {
+    const key = reportMemoKey('spendflow', 'week', 'all')
+    primePolledMemo(key, emptyFlow())
+    getSpendFlow.mockReturnValue(new Promise(() => {}))
+    getTimeline.mockResolvedValue(makePayload(new Date()))
+    const { rerender } = render(<SpendContent period="week" provider="all" overview={polled(makePayload(new Date()))} overviewSpendFlow={{ key, value: makeFlow(), capturedAt: Date.now() - 1000 }} />)
+    expect(screen.queryByText('Overview snapshot · report not yet verified')).toBeNull()
+    rerender(<SpendContent period="30days" provider="all" overview={polled(makePayload(new Date()))} overviewSpendFlow={{ key, value: makeFlow(), capturedAt: Date.now() }} />)
+    expect(screen.queryByText('Overview snapshot · report not yet verified')).toBeNull()
+  })
+
+  it('validates the matching all-device flow before starting the other spend scans', async () => {
+    bridge.onDataChanged = () => () => {}
+    const scope = { devices: ['all'] }
+    const key = reportMemoKey('spendflow', 'week', 'all', null, '', undefined, scope)
+    getSpendFlow.mockResolvedValue(makeFlow())
+    render(<SpendContent period="week" provider="all" overview={polled(makePayload(new Date()))} deviceAccountScope={scope}
+      overviewSpendFlow={{ key, value: makeFlow(), capturedAt: Date.now() }} />)
+    await act(async () => {})
+    expect(getSpendFlow).toHaveBeenCalledWith('week', 'all', undefined, undefined, scope)
+    expect(getBranchSpend).not.toHaveBeenCalled()
+  })
+
+  it('cancels secondary work on a short desktop visit and starts it after a stable visit', async () => {
+    bridge.onDataChanged = () => () => {}
+    getSpendFlow.mockResolvedValue(makeFlow())
+    getTimeline.mockResolvedValue(makePayload(new Date()))
+    getTimeline.mockClear()
+    const overview = polled(makePayload(new Date()))
+    const first = render(<SpendContent period="week" provider="all" overview={overview} />)
+    await act(async () => {})
+    expect(getSpendFlow).not.toHaveBeenCalled()
+    expect(getBranchSpend).not.toHaveBeenCalled()
+    expect(getTimeline).not.toHaveBeenCalled()
+    first.unmount()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)) })
+    expect(getBranchSpend).not.toHaveBeenCalled()
+    expect(getTimeline).not.toHaveBeenCalled()
+    expect(getSpendFlow).not.toHaveBeenCalled()
+    render(<SpendContent period="week" provider="all" overview={overview} />)
+    await waitFor(() => expect(getSpendFlow).toHaveBeenCalled(), { timeout: 1500 })
+    await waitFor(() => expect(getBranchSpend).toHaveBeenCalled(), { timeout: 1500 })
+    await waitFor(() => expect(getTimeline).toHaveBeenCalled(), { timeout: 1500 })
   })
 
   it('zero-fills a contiguous 15-day calendar window with a real date axis, projects, and Sankey ribbons', async () => {

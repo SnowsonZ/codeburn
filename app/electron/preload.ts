@@ -6,6 +6,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { Envelope } from './main'
 
 type DateRange = { from: string; to: string }
+type DeviceAccountScope = { devices?: string[]; accounts?: string[] }
 type PriceRates = { input?: number; output?: number; cacheRead?: number; cacheCreation?: number }
 
 async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
@@ -22,36 +23,44 @@ const bridge = {
   // The Electron app's own UI language tag (app.getLocale()), for the renderer's
   // 'system' locale choice. Seeded into the environment by main before the
   // window loads, so it is sync-safe at preload time.
+  hasConfiguredHubs: process.env.__CODEBURN_HAS_HUBS__ === '1',
   appLocale: process.env.__CODEBURN_APP_LOCALE__ ?? '',
   getLanguage: () => invoke('codeburn:getLanguage'),
   setLanguage: (language: string | null) => invoke('codeburn:setLanguage', language),
   getCursorSync: () => invoke('codeburn:getCursorSync'),
   setCursorSync: (enabled: boolean) => invoke('codeburn:setCursorSync', enabled),
   getQuota: (force?: boolean, disabled?: string[]) => invoke('codeburn:getQuota', force, disabled),
+  getMergedQuota: (force?: boolean, disabled?: string[]) => invoke('codeburn:getMergedQuota', force, disabled),
+  hubStatus: () => invoke('codeburn:hubStatus'),
+  hubSyncNow: (force?: boolean) => invoke('codeburn:hubSyncNow', force),
+  hubRegister: (url: string, name?: string, pairingKey?: string) => invoke('codeburn:hubRegister', url, name, pairingKey),
+  getAccountConfig: () => invoke('codeburn:getAccountConfig'),
+  saveAccountConfig: (patch: Record<string, unknown>) => invoke('codeburn:saveAccountConfig', patch),
   setBigModelApiKey: (value: string | null) => invoke('codeburn:setBigModelApiKey', value),
-  getOverview: (period: string, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string) => invoke('codeburn:getOverview', period, provider, range, configSource, background, scope),
-  getTimeline: (period: string, provider: string, range?: DateRange) => invoke('codeburn:getTimeline', period, provider, range),
-  getPlans: (period: string, background?: boolean) => invoke('codeburn:getPlans', period, background),
+  getOverview: (period: string, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string, deviceAccountScope?: DeviceAccountScope, purpose?: 'pr-probe') => invoke('codeburn:getOverview', period, provider, range, configSource, background, scope, deviceAccountScope, purpose),
+  getTimeline: (period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getTimeline', period, provider, range, deviceAccountScope),
+  getPlans: (period: string, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getPlans', period, background, deviceAccountScope),
   getActReport: () => invoke('codeburn:getActReport'),
-  getModels: (period: string, provider: string, byTask: boolean, range?: DateRange, background?: boolean) => invoke('codeburn:getModels', period, provider, byTask, range, background),
-  getSessions: (period: string, provider: string, range?: DateRange, background?: boolean) => invoke('codeburn:getSessions', period, provider, range, background),
-  getSessionsContributions: (period: string, provider: string, range?: DateRange, background?: boolean) => invoke('codeburn:getSessionsContributions', period, provider, range, background),
-  getSessionWhy: (id: string) => invoke('codeburn:getSessionWhy', id),
-  getCompareModels: (period: string, provider: string, background?: boolean) => invoke('codeburn:getCompareModels', period, provider, background),
-  getCompare: (period: string, provider: string, modelA: string, modelB: string) => invoke('codeburn:getCompare', period, provider, modelA, modelB),
-  getPeriodCompare: (rangeA: DateRange, rangeB: DateRange, provider: string, background?: boolean) => invoke('codeburn:getPeriodCompare', rangeA, rangeB, provider, background),
-  getPeriodCompareSessions: (rangeA: DateRange, rangeB: DateRange, provider: string, dimension: string, key: string) => invoke('codeburn:getPeriodCompareSessions', rangeA, rangeB, provider, dimension, key),
-  getCompareCohortModels: (period: string, provider: string, range?: DateRange, background?: boolean) => invoke('codeburn:getCompareCohortModels', period, provider, range, background),
-  getCompareCohort: (period: string, provider: string, modelA: string, modelB: string, range?: DateRange, projects?: string[], category?: string, background?: boolean) =>
-    invoke('codeburn:getCompareCohort', period, provider, modelA, modelB, range, projects, category, background),
-  getYield: (period: string, provider: string, range?: DateRange, background?: boolean) => invoke('codeburn:getYield', period, provider, range, background),
-  getSpendFlow: (period: string, provider: string, range?: DateRange, background?: boolean) => invoke('codeburn:getSpendFlow', period, provider, range, background),
-  getBranchSpend: (period: string, provider: string, range?: DateRange, background?: boolean) => invoke('codeburn:getBranchSpend', period, provider, range, background),
-  getOptimizeReport: (period: string, provider: string, range?: DateRange, background?: boolean) => invoke('codeburn:getOptimizeReport', period, provider, range, background),
+  getModels: (period: string, provider: string, byTask: boolean, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getModels', period, provider, byTask, range, background, deviceAccountScope),
+  getSessionsWithStatus: (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getSessionsWithStatus', period, provider, range, background, deviceAccountScope),
+  getSessions: (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getSessions', period, provider, range, background, deviceAccountScope),
+  getSessionsContributions: (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getSessionsContributions', period, provider, range, background, deviceAccountScope),
+  getSessionWhy: (id: string, deviceId?: string) => invoke('codeburn:getSessionWhy', id, deviceId),
+  getCompareModels: (period: string, provider: string, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getCompareModels', period, provider, background, deviceAccountScope),
+  getCompare: (period: string, provider: string, modelA: string, modelB: string, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getCompare', period, provider, modelA, modelB, deviceAccountScope),
+  getPeriodCompare: (rangeA: DateRange, rangeB: DateRange, provider: string, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getPeriodCompare', rangeA, rangeB, provider, background, deviceAccountScope),
+  getPeriodCompareSessions: (rangeA: DateRange, rangeB: DateRange, provider: string, dimension: string, key: string, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getPeriodCompareSessions', rangeA, rangeB, provider, dimension, key, deviceAccountScope),
+  getCompareCohortModels: (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getCompareCohortModels', period, provider, range, background, deviceAccountScope),
+  getCompareCohort: (period: string, provider: string, modelA: string, modelB: string, range?: DateRange, projects?: string[], category?: string, background?: boolean, deviceAccountScope?: DeviceAccountScope) =>
+    invoke('codeburn:getCompareCohort', period, provider, modelA, modelB, range, projects, category, background, deviceAccountScope),
+  getYield: (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getYield', period, provider, range, background, deviceAccountScope),
+  getSpendFlow: (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getSpendFlow', period, provider, range, background, deviceAccountScope),
+  getBranchSpend: (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getBranchSpend', period, provider, range, background, deviceAccountScope),
+  getOptimizeReport: (period: string, provider: string, range?: DateRange, background?: boolean, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getOptimizeReport', period, provider, range, background, deviceAccountScope),
   // The once-a-day optimize scan, cached on disk per query scope. `maxAgeMs` 0
   // forces a recompute (Optimize page, manual refresh).
-  getOptimizeSnapshot: (period: string, provider: string, range?: DateRange, configSource?: string | null, scope?: string, maxAgeMs?: number) =>
-    invoke('codeburn:getOptimizeSnapshot', period, provider, range, configSource, scope, maxAgeMs),
+  getOptimizeSnapshot: (period: string, provider: string, range?: DateRange, configSource?: string | null, scope?: string, maxAgeMs?: number, deviceAccountScope?: DeviceAccountScope) =>
+    invoke('codeburn:getOptimizeSnapshot', period, provider, range, configSource, scope, maxAgeMs, deviceAccountScope),
   // Power source for the battery-aware live cadence: one read plus a push.
   powerStatus: () => invoke('codeburn:powerStatus'),
   onPowerStatus: (cb: (onBattery: boolean) => void) => {
@@ -65,7 +74,7 @@ const bridge = {
   getIdentity: () => invoke('codeburn:getIdentity'),
   getAliases: () => invoke('codeburn:getAliases'),
   getProxyPaths: () => invoke('codeburn:getProxyPaths'),
-  getAudit: (period: string, provider: string, range?: DateRange) => invoke('codeburn:getAudit', period, provider, range),
+  getAudit: (period: string, provider: string, range?: DateRange, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:getAudit', period, provider, range, deviceAccountScope),
   getPriceOverrides: () => invoke('codeburn:getPriceOverrides'),
   getProjectFilter: () => invoke('codeburn:getProjectFilter'),
   setProjectFilter: (filter: { project: string[]; exclude: string[] }) => invoke('codeburn:setProjectFilter', filter),
@@ -80,7 +89,7 @@ const bridge = {
   removeDevice: (name: string) => invoke('codeburn:removeDevice', name),
   setPlan: (id: string, provider: string) => invoke('codeburn:setPlan', id, provider),
   resetPlan: (provider: string) => invoke('codeburn:resetPlan', provider),
-  exportData: (format: string, provider: string, outPath: string) => invoke('codeburn:exportData', format, provider, outPath),
+  exportData: (format: string, provider: string, outPath: string, deviceAccountScope?: DeviceAccountScope) => invoke('codeburn:exportData', format, provider, outPath, deviceAccountScope),
   chooseDirectory: () => invoke('codeburn:chooseDirectory'),
   cliStatus: () => invoke('codeburn:cliStatus'),
   telemetryStatus: () => invoke('codeburn:telemetryStatus'),
@@ -89,6 +98,12 @@ const bridge = {
   telemetryTrack: (name: string, props?: Record<string, unknown>) => invoke('codeburn:telemetryTrack', name, props),
   openExternal: (url: string) => ipcRenderer.invoke('open-external', url),
   // Cold-start scan progress (main → renderer). Returns an unsubscribe fn.
+  setActivePage: (page: string) => { void invoke('codeburn:setActivePage', page).catch(() => {}) },
+  onDataChanged: (cb: (event: { source: 'local' | 'mirror' }) => void) => {
+    const listener = (_e: unknown, event: { source: 'local' | 'mirror' }) => cb(event)
+    ipcRenderer.on('codeburn:dataChanged', listener)
+    return () => { ipcRenderer.removeListener('codeburn:dataChanged', listener) }
+  },
   onProgress: (cb: (event: unknown) => void) => {
     const listener = (_e: unknown, event: unknown) => cb(event)
     ipcRenderer.on('codeburn:progress', listener)

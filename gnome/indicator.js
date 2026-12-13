@@ -833,25 +833,36 @@ class CodeBurnIndicator extends PanelMenu.Button {
       this._chartContainer.visible = false;
       return;
     }
+    if (days.some(d => [d?.inputTokens, d?.outputTokens, d?.cacheReadTokens, d?.cacheWriteTokens].some(v => typeof v !== 'number' || !Number.isFinite(v)))) {
+      this._chartContainer.visible = true;
+      this._chartTotal.set_text('Token data unavailable');
+      return;
+    }
     const inTotals = days.map(d => Number(d?.inputTokens) || 0);
     const outTotals = days.map(d => Number(d?.outputTokens) || 0);
-    const totals = inTotals.map((v, i) => v + outTotals[i]);
+    const cacheReadTotals = days.map(d => Number(d?.cacheReadTokens) || 0);
+    const cacheWriteTotals = days.map(d => Number(d?.cacheWriteTokens) || 0);
+    const totals = inTotals.map((v, i) => v + outTotals[i] + cacheReadTotals[i] + cacheWriteTotals[i]);
     let maxTotal = 1;
     let totalIn = 0;
     let totalOut = 0;
+    let totalCacheRead = 0;
+    let totalCacheWrite = 0;
     let hasAnyTokens = false;
     for (let i = 0; i < days.length; i++) {
       if (totals[i] > maxTotal) maxTotal = totals[i];
       if (totals[i] > 0) hasAnyTokens = true;
       totalIn += inTotals[i];
       totalOut += outTotals[i];
+      totalCacheRead += cacheReadTotals[i];
+      totalCacheWrite += cacheWriteTotals[i];
     }
     if (!hasAnyTokens) {
       this._chartContainer.visible = false;
       return;
     }
     this._chartContainer.visible = true;
-    const summaryText = `In: ${formatTokensCompact(totalIn)}  Out: ${formatTokensCompact(totalOut)}`;
+    const summaryText = `Total: ${formatTokensCompact(totalIn + totalOut + totalCacheRead + totalCacheWrite)}`;
     this._chartTotal.set_text(summaryText);
     this._chartSummaryText = summaryText;
 
@@ -873,11 +884,9 @@ class CodeBurnIndicator extends PanelMenu.Button {
       col.add_child(bar);
 
       const date = days[i]?.date || '';
-      const inTok = formatTokensCompact(inTotals[i]);
-      const outTok = formatTokensCompact(outTotals[i]);
       const cost = days[i]?.cost != null ? this._fmt(days[i].cost) : '';
       col.connect('enter-event', () => {
-        this._chartTotal.set_text(`${date}  ${inTok}/${outTok}  ${cost}`);
+        this._chartTotal.set_text(`${date}  ${formatTokensCompact(totals[i])}  ${cost}`);
         this._chartTotal.add_style_class_name('codeburn-chart-total-hover');
         bar.add_style_class_name('codeburn-chart-bar-hover');
         return Clutter.EVENT_PROPAGATE;

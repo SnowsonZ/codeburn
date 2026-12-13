@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -215,3 +216,140 @@ export const quotaService = new QuotaService()
 // live connection steady between forced refreshes.
 export const getQuota = (options: { force?: boolean; disabled?: string[] } = {}): Promise<QuotaProvider[]> =>
   quotaService.getQuota({ force: options.force, allowKeychain: Boolean(options.force), disabled: options.disabled })
+
+function defaultMirrorsDir(): string {
+  const override = process.env.CODEBURN_CACHE_DIR?.trim()
+  if (override) return path.join(override, 'mirrors')
+  const xdg = process.env.XDG_CACHE_HOME?.trim()
+  if (xdg) return path.join(xdg, 'codeburn', 'mirrors')
+  return path.join(os.homedir(), '.cache', 'codeburn', 'mirrors')
+}
+
+function readMirroredQuotaSnapshots(mirrorsDir: string): QuotaProvider[] {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(mirrorsDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const results: QuotaProvider[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const quotaPath = path.join(mirrorsDir, entry.name, 'quota.json')
+    try {
+      const raw = JSON.parse(fs.readFileSync(quotaPath, 'utf8')) as unknown
+      const items = Array.isArray(raw)
+        ? raw
+        : (raw && typeof raw === 'object' && Array.isArray((raw as { quotas?: unknown }).quotas)
+          ? (raw as { quotas: unknown[] }).quotas
+          : [])
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Partial<QuotaProvider> & { provider?: string }
+        if (!rec.provider || !PROVIDERS.includes(rec.provider as ProviderName)) continue
+        results.push({
+          provider: rec.provider as ProviderName,
+          connection: rec.connection ?? 'stale',
+          primary: rec.primary ?? null,
+          details: Array.isArray(rec.details) ? rec.details : [],
+          planLabel: rec.planLabel ?? null,
+          footerLines: Array.isArray(rec.footerLines) ? rec.footerLines : [],
+          ...(rec.rateLimited !== undefined ? { rateLimited: rec.rateLimited } : {}),
+          ...(rec.connectable !== undefined ? { connectable: rec.connectable } : {}),
+          ...(rec.accountId ? { accountId: rec.accountId } : {}),
+          ...(rec.accountLabel ? { accountLabel: rec.accountLabel } : {}),
+          deviceId: rec.deviceId ?? entry.name,
+          ...(Array.isArray(rec.deviceIds) ? { deviceIds: rec.deviceIds.filter((id: unknown): id is string => typeof id === 'string') } : {}),
+          ...(rec.deviceName ? { deviceName: rec.deviceName } : {}),
+          ...(rec.updatedAt ? { updatedAt: rec.updatedAt } : {}),
+        })
+      }
+    } catch {
+      // Skip unreadable or malformed mirror quota files cleanly
+    }
+  }
+  return results
+}
+
+function parseTs(value: string | undefined): number {
+  if (!value) return 0
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+/** Deduplicate multi-device quota rows by (provider, accountId), preferring
+ *  the newest healthy ('connected') snapshot and falling back to stale. */
+export function dedupeQuotaProviders(rows: readonly QuotaProvider[]): QuotaProvider[] {
+  const groups = new Map<string, QuotaProvider[]>()
+  for (const row of rows) {
+    // An unknown account on one device is not evidence that it is the same
+    // account as an unknown account on another device.
+    const key = JSON.stringify([row.provider, row.accountId ? 'account' : 'device', row.accountId || row.deviceId || 'local'])
+    const list = groups.get(key)
+    if (list) list.push(row)
+    else groups.set(key, [row])
+  }
+  const deduped: QuotaProvider[] = []
+  for (const group of groups.values()) {
+    const deviceIds = [...new Set(group.flatMap(row => [...(row.deviceIds ?? []), row.deviceId ?? 'local']))].sort()
+    const add = (row: QuotaProvider) => deduped.push({ ...row, deviceIds })
+    const healthy = group
+      .filter(r => r.connection === 'connected')
+      .sort((a, b) => parseTs(b.updatedAt) - parseTs(a.updatedAt))
+    if (healthy.length > 0) {
+      add(healthy[0]!)
+      continue
+    }
+    const withData = group
+      .filter(r => r.primary !== null)
+      .sort((a, b) => parseTs(b.updatedAt) - parseTs(a.updatedAt))
+    if (withData.length > 0) {
+      const best = withData[0]!
+      add(best.connection === 'transientFailure' ? { ...best, connection: 'stale' } : best)
+      continue
+    }
+    const sorted = [...group].sort((a, b) => parseTs(b.updatedAt) - parseTs(a.updatedAt))
+    add(sorted[0]!)
+  }
+  return deduped
+}
+
+export async function getMergedQuota(options: {
+  force?: boolean
+  disabled?: string[]
+  mirrorsDir?: string
+  remoteSnapshots?: QuotaProvider[]
+  localFetcher?: (opts: { force?: boolean; disabled?: string[] }) => Promise<QuotaProvider[]>
+} = {}): Promise<QuotaProvider[]> {
+  let localRows = await (options.localFetcher ?? getQuota)({ force: options.force, disabled: options.disabled })
+  let remoteRows = options.remoteSnapshots ?? readMirroredQuotaSnapshots(options.mirrorsDir ?? defaultMirrorsDir())
+  try {
+    const dir = path.join(os.homedir(), '.config', 'codeburn')
+    const config = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')) as { antigravityFallbackAccount?: { id?: unknown; deviceIds?: unknown }; hubs?: Array<{ id: string; url: string }> }
+    const rule = config.antigravityFallbackAccount
+    if (rule && typeof rule.id === 'string' && /^antigravity-manual-[0-9a-f]{12}$/.test(rule.id) && Array.isArray(rule.deviceIds)) {
+      const deviceIds: unknown[] = rule.deviceIds
+      let localId: string | undefined
+      try {
+        const auth = JSON.parse(fs.readFileSync(path.join(dir, 'hub-auth.json'), 'utf8')) as { tokens?: Record<string, { url?: string; deviceId?: string }> }
+        localId = config.hubs?.map(h => ({ hub: h, token: auth.tokens?.[h.id] })).find(({ hub, token }) => token?.deviceId && token.url?.replace(/\/+$/, '') === hub.url.replace(/\/+$/, ''))?.token?.deviceId
+      } catch { /* no paired local device */ }
+      const all = [...localRows, ...remoteRows]
+      const project = (row: QuotaProvider, deviceId: string | undefined): QuotaProvider => {
+        if (row.provider !== 'antigravity' || !deviceId || !deviceIds.includes(deviceId)) return row
+        if (row.accountId && row.accountId !== `antigravity-unidentified-${deviceId}`) return row
+        if (all.some(other => other.deviceId === deviceId && other.provider === 'antigravity' && /^antigravity-[0-9a-f]{12}$/.test(other.accountId ?? ''))) return row
+        return { ...row, deviceId, accountId: rule.id as string, accountLabel: 'Antigravity' }
+      }
+      localRows = localRows.map(row => project(row, row.deviceId ?? localId))
+      remoteRows = remoteRows.map(row => project(row, row.deviceId))
+    }
+  } catch { /* no valid opt-in config */ }
+  if (remoteRows.length === 0) return localRows
+  const disabled = new Set(options.disabled ?? [])
+  const nowIso = new Date().toISOString()
+  const stampedLocal = localRows.map(r => (r.updatedAt ? r : { ...r, updatedAt: nowIso }))
+  const filteredRemote = remoteRows.filter(r => !disabled.has(r.provider))
+  if (filteredRemote.length === 0) return localRows
+  return dedupeQuotaProviders([...stampedLocal, ...filteredRemote])
+}

@@ -42,6 +42,17 @@ describe('persisted Overview headline', () => {
     expect(raw).not.toContain('topModels')
   })
 
+  it('marks unpriced headlines on the first paint without persisting model names', () => {
+    const partial = payload()
+    partial.current.cost = 0
+    partial.current.unpricedModels = [{ model: 'secret-model', calls: 1, tokens: 20 }]
+    writeOverviewHeadline('pending', partial, NOW)
+    expect(readOverviewHeadline('pending', NOW)?.pendingPricing).toBe(true)
+    expect(localStorage.getItem(__overviewSnapshotStorageKey)).not.toContain('secret-model')
+    writeOverviewHeadline('pending', payload(), NOW)
+    expect(readOverviewHeadline('pending', NOW)?.pendingPricing).toBeUndefined()
+  })
+
   it('rejects expired, future, and corrupt snapshots', () => {
     writeOverviewHeadline('old', payload(), NOW - 8 * 24 * 60 * 60 * 1000)
     writeOverviewHeadline('future', payload(), NOW + 61_000)
@@ -57,6 +68,11 @@ describe('persisted Overview headline', () => {
 
     expect(writeOverviewHeadline('partial', partial, NOW)).toBeNull()
     expect(readOverviewHeadline('partial', NOW)).toBeNull()
+  })
+
+  it('never persists a stale result as exact', () => {
+    expect(writeOverviewHeadline('stale', { ...payload(), stale: true }, NOW)).toBeNull()
+    expect(readOverviewHeadline('stale', NOW)).toBeNull()
   })
 
   it('rejects a snapshot whose embedded identity does not match the requested period key', () => {
@@ -88,12 +104,25 @@ describe('persisted Overview headline', () => {
     expect(readOverviewHeadline('overview|all|week', NOW)).toBeNull()
   })
 
+  it('ignores and removes legacy v2 headlines that may contain a local-only bootstrap value', () => {
+    const key = 'overview|all|today|--||local|2026-08-27|d=all;a='
+    const candidate = writeOverviewHeadline(key, payload(), NOW)
+    localStorage.setItem('codeburn.overview-headlines.v2', JSON.stringify({ [key]: candidate }))
+    localStorage.removeItem(__overviewSnapshotStorageKey)
+    expect(readOverviewHeadline(key, NOW)).toBeNull()
+    expect(localStorage.getItem('codeburn.overview-headlines.v2')).toBeNull()
+    writeOverviewHeadline(key, payload(), NOW)
+    expect(readOverviewHeadline(key, NOW)).not.toBeNull()
+  })
+
   it('clears every persisted headline after a pricing or currency mutation', () => {
     writeOverviewHeadline('one', payload(), NOW)
     localStorage.setItem('codeburn.overview-headlines.v1', '{"legacy":true}')
+    localStorage.setItem('codeburn.overview-headlines.v2', '{"legacy":true}')
     clearOverviewHeadlines()
     expect(localStorage.getItem(__overviewSnapshotStorageKey)).toBeNull()
     expect(localStorage.getItem('codeburn.overview-headlines.v1')).toBeNull()
+    expect(localStorage.getItem('codeburn.overview-headlines.v2')).toBeNull()
   })
 
   it('clears cached headlines once on a version change, then leaves them on a matching version', () => {

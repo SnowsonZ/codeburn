@@ -1,3 +1,4 @@
+import { addSpeedUsage, isPendingPrice, mergeSpeedUsage, type SpeedBreakdown } from './speed-usage.js'
 import chalk from 'chalk'
 import stripAnsi from 'strip-ansi'
 
@@ -10,6 +11,7 @@ import { getProvider } from './providers/index.js'
 import { CATEGORY_LABELS, type ProjectSummary, type TaskCategory } from './types.js'
 
 export type ModelReportRow = {
+  speedBreakdown?: SpeedBreakdown
   provider: string
   providerDisplayName: string
   model: string
@@ -70,6 +72,7 @@ export type ModelReportRow = {
 }
 
 export type AggregateOptions = {
+  unpricedOnly?: boolean
   byTask?: boolean
   /// One row per (provider, model, agent). Mutually exclusive with `byTask`;
   /// the caller enforces that. Non-Claude providers and ordinary sessions bucket
@@ -85,6 +88,7 @@ export type AggregateOptions = {
 }
 
 type Bucket = {
+  speedBreakdown: SpeedBreakdown
   provider: string
   model: string
   /// Route id the call recorded (see ParsedApiCall.route); the id shape fills
@@ -203,6 +207,7 @@ export async function aggregateModels(projects: ProjectSummary[], opts: Aggregat
       for (const turn of session.turns) {
         if (opts.taskFilter && turn.category !== opts.taskFilter) continue
         for (const call of turn.assistantCalls) {
+          if (opts.unpricedOnly && !isPendingPrice(call)) continue
           const provider = call.provider || 'unknown'
           const model = call.model || 'unknown'
           const category: TaskCategory | null = opts.byTask ? turn.category : null
@@ -215,6 +220,7 @@ export async function aggregateModels(projects: ProjectSummary[], opts: Aggregat
           let bucket = buckets.get(key)
           if (!bucket) {
             bucket = {
+              speedBreakdown: {},
               provider,
               model,
               route,
@@ -240,6 +246,7 @@ export async function aggregateModels(projects: ProjectSummary[], opts: Aggregat
             }
             buckets.set(key, bucket)
           }
+          addSpeedUsage(bucket.speedBreakdown, call)
           bucket.inputTokens += call.usage.inputTokens
           bucket.outputTokens += billableOutputTokens(provider, call.usage.outputTokens, call.usage.reasoningTokens)
           bucket.cacheWriteTokens += call.usage.cacheCreationInputTokens
@@ -351,6 +358,7 @@ export async function aggregateModels(projects: ProjectSummary[], opts: Aggregat
 
     const existing = rowsByKey.get(resolvedKey)
     if (existing) {
+      mergeSpeedUsage(existing.speedBreakdown!, bucket.speedBreakdown)
       existing.inputTokens += bucket.inputTokens
       existing.outputTokens += bucket.outputTokens
       existing.cacheWriteTokens += bucket.cacheWriteTokens
@@ -370,6 +378,7 @@ export async function aggregateModels(projects: ProjectSummary[], opts: Aggregat
       if (existingRated !== incomingRated || bucketCreditsIncomplete) existing.creditsIncomplete = true
     } else {
       rowsByKey.set(resolvedKey, {
+        speedBreakdown: bucket.speedBreakdown,
         provider: bucket.provider,
         providerDisplayName: meta.displayName,
         model: bucket.model,
@@ -849,6 +858,7 @@ export function renderJson(rows: ModelReportRow[]): string {
       totalTokens: r.totalTokens,
       calls: r.calls,
       costUSD: r.costUSD,
+      speedBreakdown: r.speedBreakdown,
       savingsUSD: r.savingsUSD,
       savingsBaselineModel: r.savingsBaselineModel,
       credits: r.credits,

@@ -107,6 +107,7 @@ struct MenubarSecondRowTests {
         let later = try #require(Calendar.current.date(byAdding: .day, value: 2, to: now))
         let runsOutAt = try #require(Calendar.current.date(bySettingHour: 9, minute: 10, second: 0, of: later))
         let weekday = DateFormatter()
+        weekday.locale = Locale(identifier: "en_US")
         weekday.dateFormat = "EEE"
         let row = MenubarRowFormatter.secondRow(
             settings: settings(true, .quotaRemaining),
@@ -118,7 +119,8 @@ struct MenubarSecondRowTests {
                     runsOutAt: runsOutAt
                 )
             ),
-            now: now
+            now: now,
+            locale: Locale(identifier: "en_US")
         )
         #expect(row == "42% left · out \(weekday.string(from: runsOutAt)) 09:10")
     }

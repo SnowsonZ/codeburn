@@ -19,6 +19,8 @@ export type NavState = {
   sessionId: string | null
   sort: string
   visibleCount: number
+  devices?: string[]
+  accounts?: string[]
 }
 
 export type NavHistory = {
@@ -27,6 +29,16 @@ export type NavHistory = {
 }
 
 export const EMPTY_NAV_HISTORY: NavHistory = { past: [], future: [] }
+
+function sameStringArray(a?: string[], b?: string[]): boolean {
+  const aa = a ?? []
+  const bb = b ?? []
+  if (aa.length !== bb.length) return false
+  for (let i = 0; i < aa.length; i += 1) {
+    if (aa[i] !== bb[i]) return false
+  }
+  return true
+}
 
 function sameState(a: NavState, b: NavState): boolean {
   return a.section === b.section
@@ -37,6 +49,8 @@ function sameState(a: NavState, b: NavState): boolean {
     && a.sessionId === b.sessionId
     && a.sort === b.sort
     && a.visibleCount === b.visibleCount
+    && sameStringArray(a.devices, b.devices)
+    && sameStringArray(a.accounts, b.accounts)
     && filtersEqual(a.filters, b.filters)
 }
 
@@ -76,7 +90,10 @@ export function forwardState(history: NavHistory, current: NavState): { history:
 
 /** Stable identity of a state for memoization/telemetry. */
 export function navStateKey(state: NavState): string {
-  return [state.section, state.period, state.provider, state.range?.from ?? '', state.range?.to ?? '', state.sessionId ?? '', state.sort, String(state.visibleCount), filtersToKey(state.filters)].join('|')
+  const base = [state.section, state.period, state.provider, state.range?.from ?? '', state.range?.to ?? '', state.sessionId ?? '', state.sort, String(state.visibleCount), filtersToKey(state.filters)].join('|')
+  const d = (state.devices ?? []).join(',')
+  const a = (state.accounts ?? []).join(',')
+  return d || a ? `${base}|d=${d};a=${a}` : base
 }
 
 // ————— restart restore (best-effort, same rules as report snapshots) —————

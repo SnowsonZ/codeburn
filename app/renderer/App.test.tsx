@@ -8,8 +8,9 @@ import { __resetPolledMemo, hasPolledMemo, primePolledMemo } from './hooks/usePo
 import { reportMemoKey } from './lib/reportMemoKey'
 import { setActiveCurrency } from './lib/format'
 import { readOverviewHeadline, writeOverviewHeadline } from './lib/overviewSnapshot'
-import type { BranchSpendReport, DateRange, MenubarPayload, ModelReportRow, OptimizeJsonReport, SessionRow, SpendFlow } from './lib/types'
+import type { BranchSpendReport, DateRange, DeviceAccountScope, MenubarPayload, ModelReportRow, OptimizeJsonReport, SessionRow, SpendFlow } from './lib/types'
 import { INITIAL_VISIBLE } from './sections/Sessions'
+import { EMPTY_FILTERS } from './lib/investigation'
 
 const stored = new Map<string, string>()
 vi.stubGlobal('localStorage', {
@@ -22,7 +23,7 @@ vi.stubGlobal('localStorage', {
 })
 
 const mocks = vi.hoisted(() => ({
-  getOverview: vi.fn<(period: string, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string) => Promise<MenubarPayload>>(),
+  getOverview: vi.fn<(period: string, provider: string, range?: DateRange, configSource?: string | null, background?: boolean, scope?: string, deviceAccountScope?: DeviceAccountScope) => Promise<MenubarPayload>>(),
   getSpendFlow: vi.fn<(period: string, provider: string, range?: DateRange, background?: boolean) => Promise<SpendFlow>>(),
   getBranchSpend: vi.fn<(period: string, provider: string, range?: DateRange, background?: boolean) => Promise<BranchSpendReport>>(),
   getTimeline: vi.fn<(period: string, provider: string, range?: DateRange) => Promise<MenubarPayload>>(),
@@ -293,22 +294,245 @@ describe('App shortcuts', () => {
     expect(readOverviewHeadline(overviewMemoKey('all', 'week', null, null))).toBeNull()
   })
 
-  it('shows the loading state for a period the sweep never warmed, not the old numbers', async () => {
+  it('labels and disables the previous period while an uncached period loads', async () => {
     const thirtyDays = overviewPayload()
     thirtyDays.current = { ...thirtyDays.current, label: 'Last 30 Days', cost: 30 }
-    const pendingWeek = new Promise<MenubarPayload>(() => {})
+    let finishWeek!: (payload: MenubarPayload) => void
+    const pendingWeek = new Promise<MenubarPayload>(resolve => { finishWeek = resolve })
     mocks.getOverview.mockImplementation((period: string) =>
       period === 'week' ? pendingWeek : Promise.resolve(thirtyDays))
 
     render(<App />)
     expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    await waitFor(() => expect(mocks.getYield).toHaveBeenCalledWith('30days', 'all'))
+    const yieldCalls = mocks.getYield.mock.calls.length
 
-    // The sweep only warms the selected period, so 7D is cold: the on-demand
-    // fetch runs and the panel waits on it rather than showing 30D's figure.
     fireEvent.click(screen.getByRole('tab', { name: '7D' }))
     await waitFor(() => expect(mocks.getOverview).toHaveBeenCalledWith('week', 'all'))
-    await waitFor(() => expect(screen.queryByText('$30.00')).toBeNull())
-    expect(document.querySelector('.skel')).not.toBeNull()
+    expect(screen.getByText('Showing Last 30 days · Switching to Last 7 days…')).toBeInTheDocument()
+    const previous = screen.getByText('$30.00')
+    expect(previous.closest('[inert]')).not.toBeNull()
+    expect(previous.closest('[inert]')).toHaveTextContent('Last 30 Days')
+    expect(mocks.getYield).toHaveBeenCalledTimes(yieldCalls)
+    finishWeek({ ...thirtyDays, current: { ...thirtyDays.current, label: 'Last 7 Days', cost: 7 } })
+    expect(await screen.findByText('$7.00')).toBeInTheDocument()
+    await waitFor(() => expect(mocks.getYield).toHaveBeenCalledWith('week', 'all'))
+    expect(screen.queryByText('Showing Last 30 days · Switching to Last 7 days…')).toBeNull()
+    expect(screen.queryByText('$30.00')).toBeNull()
+  })
+
+  it('paints only exact batched period totals while a cold switch is pending', async () => {
+    const initial = overviewPayload()
+    initial.current = { ...initial.current, cost: 30 }
+    initial.periodTotals = { week: { cost: 7, calls: 70 }, all: { cost: 180, calls: 1800 } }
+    let finishWeek!: (payload: MenubarPayload) => void
+    const week = new Promise<MenubarPayload>(resolve => { finishWeek = resolve })
+    const all = new Promise<MenubarPayload>(() => {})
+    mocks.getOverview.mockImplementation((period: string) => period === 'week' ? week : period === 'all' ? all : Promise.resolve(initial))
+    render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    expect(await screen.findByText('$7.00')).toBeInTheDocument()
+    expect(screen.queryByText(/Daily snapshot/)).toBeNull()
+    expect(screen.queryByText('$30.00')).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: '6M' }))
+    expect(await screen.findByText('$180.00')).toBeInTheDocument()
+    finishWeek({ ...initial, current: { ...initial.current, cost: 77 } })
+    await waitFor(() => expect(screen.queryByText('$77.00')).toBeNull())
+    expect(screen.getByText('$180.00')).toBeInTheDocument()
+  })
+
+  it('retains a wide exact headline when a later narrow result omits it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const captured = new Date(2026, 10, 4, 10, 0)
+    vi.setSystemTime(captured)
+    const wide = overviewPayload()
+    wide.current = { ...wide.current, cost: 30 }
+    wide.periodTotals = { week: { cost: 7, calls: 70 }, all: { cost: 180, calls: 1800 } }
+    const narrow = { ...wide, current: { ...wide.current, label: 'Last 7 days', cost: 8 }, periodTotals: { week: { cost: 8, calls: 80 } } }
+    mocks.getOverview.mockImplementation(period => period === 'week' ? Promise.resolve(narrow)
+      : period === 'all' ? new Promise<MenubarPayload>(() => {}) : Promise.resolve(wide))
+    render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    vi.setSystemTime(new Date(2026, 10, 4, 11, 0))
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    expect(await screen.findByText('$8.00')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '6M' }))
+    expect(await screen.findByText('$180.00')).toBeInTheDocument()
+    expect(screen.queryByText('$8.00')).toBeNull()
+    expect(screen.getByText(`exact at ${captured.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`)).toBeInTheDocument()
+  })
+
+  it('shows a dated daily estimate for first week and six-month switches without persisting it', async () => {
+    const payload = overviewPayload()
+    payload.current = { ...payload.current, cost: 30 }
+    payload.periodTotals = { '30days': { cost: 30, calls: 12 } }
+    mocks.getOverview.mockImplementation(period => period === '30days' ? Promise.resolve(payload) : new Promise<MenubarPayload>(() => {}))
+    const { container } = render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    expect(await screen.findByText(/Daily snapshot at .* · Checking/)).toBeInTheDocument()
+    expect(container.querySelector('[aria-label="Cached usage summary"]')).toHaveTextContent('Last 7 days')
+    expect(container.querySelector('.snapshot-hero')).toHaveTextContent('$12.34')
+    expect(container.querySelector('.snapshot-hero')).toHaveTextContent('12 calls')
+    expect(readOverviewHeadline(overviewMemoKey('all', 'week', null, null))).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: '6M' }))
+    expect(container.querySelector('[aria-label="Cached usage summary"]')).toHaveTextContent('Last 6 months')
+    expect(screen.getByText(/Daily snapshot at .* · Checking/)).toBeInTheDocument()
+    expect(readOverviewHeadline(overviewMemoKey('all', 'all', null, null))).toBeNull()
+  })
+
+  it.each(['partial', 'stale'] as const)('does not produce a daily estimate from %s history', async state => {
+    const payload = overviewPayload()
+    payload.current = { ...payload.current, cost: 30 }
+    payload.periodTotals = { '30days': { cost: 30, calls: 12 } }
+    if (state === 'partial') payload.hydration = { complete: false, indexedFiles: 1, totalFiles: 2 }
+    else payload.stale = true
+    mocks.getOverview.mockImplementation(period => period === '30days' ? Promise.resolve(payload) : new Promise<MenubarPayload>(() => {}))
+    render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    await waitFor(() => expect(mocks.getOverview).toHaveBeenCalledWith('week', 'all'))
+    expect(screen.queryByText(/Daily snapshot/)).toBeNull()
+  })
+
+  it('does not infer a zero estimate when the requested window has no daily rows', async () => {
+    const payload = overviewPayload()
+    payload.current = { ...payload.current, cost: 30 }
+    payload.periodTotals = { '30days': { cost: 30, calls: 12 } }
+    const older = new Date()
+    older.setDate(older.getDate() - 15)
+    payload.history.daily[0]!.date = dateKey(older)
+    mocks.getOverview.mockImplementation(period => period === '30days' ? Promise.resolve(payload) : new Promise<MenubarPayload>(() => {}))
+    render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    await waitFor(() => expect(mocks.getOverview).toHaveBeenCalledWith('week', 'all'))
+    expect(screen.queryByText(/Daily snapshot/)).toBeNull()
+  })
+
+  it('drops the daily preview when the device scope changes', async () => {
+    const payload = overviewPayload()
+    payload.current = { ...payload.current, cost: 30 }
+    payload.periodTotals = { '30days': { cost: 30, calls: 12 } }
+    payload.availableDevices = [
+      { id: 'mac-work', name: 'Work MBP', local: true, online: true },
+      { id: 'home-mini', name: 'Home Mini', online: true },
+    ]
+    mocks.getOverview.mockImplementation((period, _provider, _range, _config, _background, _scope, da) =>
+      period !== '30days' || da?.devices?.includes('home-mini')
+        ? new Promise<MenubarPayload>(() => {}) : Promise.resolve(payload))
+    render(<App />)
+    await waitFor(() => expect(mocks.getOverview).toHaveBeenCalledWith('30days', 'all', undefined, undefined, undefined, 'local', { devices: ['all'] }))
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    expect(await screen.findByText(/Daily snapshot at .* · Checking/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Devices' }))
+    fireEvent.click(await screen.findByRole('option', { name: /Home Mini/ }))
+    await waitFor(() => expect(screen.queryByText(/Daily snapshot/)).toBeNull())
+  })
+
+  it('never promotes the local bootstrap placeholder into an all-device period preview', async () => {
+    localStorage.setItem('codeburn.defaultPeriod', 'today')
+    const local = overviewPayload()
+    local.current = { ...local.current, label: 'Today', cost: 30 }
+    local.periodTotals = { today: { cost: 30, calls: 12 } }
+    local.availableDevices = [
+      { id: 'mac-work', name: 'Work MBP', local: true, online: true },
+      { id: 'home-mini', name: 'Home Mini', online: true },
+    ]
+    const all = { ...local, current: { ...local.current, cost: 40 }, periodTotals: { today: { cost: 40, calls: 20 }, week: { cost: 80, calls: 80 } } }
+    const pendingToday: Array<(value: MenubarPayload) => void> = []
+    mocks.getOverview.mockImplementation((period, _provider, _range, _config, _background, _scope, da) => {
+      if (!da && period === 'today') return Promise.resolve(local)
+      if (da?.devices?.includes('all') && period === 'today') return new Promise(resolve => { pendingToday.push(resolve) })
+      return new Promise<MenubarPayload>(() => {})
+    })
+    render(<App />)
+    await waitFor(() => expect(pendingToday.length).toBeGreaterThan(0))
+    expect(readOverviewHeadline(overviewMemoKey('all', 'today', null, null, 'local', new Date(), { devices: ['all'] }))).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    await waitFor(() => expect(mocks.getOverview).toHaveBeenCalledWith('week', 'all', undefined, undefined, undefined, 'local', { devices: ['all'] }))
+    expect(screen.queryByText(/Daily snapshot/)).toBeNull()
+    expect(screen.queryByText('$12.34')).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: 'Today' }))
+    await waitFor(() => expect(pendingToday.length).toBeGreaterThan(1))
+    await act(async () => { pendingToday.at(-1)!(all) })
+    expect(await screen.findByText('$40.00')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    expect(await screen.findByText('$80.00')).toBeInTheDocument()
+    expect(screen.queryByText(/Daily snapshot/)).toBeNull()
+  })
+
+  it('explains a prolonged pending switch and lets the user return without claiming cancellation', async () => {
+    const payload = overviewPayload()
+    payload.current = { ...payload.current, label: 'Last 30 Days', cost: 30 }
+    mocks.getOverview.mockImplementation(period => period === 'all'
+      ? new Promise<MenubarPayload>(() => {}) : Promise.resolve(payload))
+    render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('tab', { name: '6M' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(screen.getByText('This request is taking longer than expected and is still running. Returning does not stop it.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Return to Last 30 days' }))
+    expect(screen.queryByText('This request is taking longer than expected and is still running. Returning does not stop it.')).toBeNull()
+    expect(screen.getByRole('tab', { name: '30D' })).toHaveAttribute('aria-selected', 'true')
+    vi.useRealTimers()
+  })
+
+  it('replaces the old period and slow notice with the actual request error', async () => {
+    const payload = overviewPayload()
+    payload.current = { ...payload.current, label: 'Last 30 Days', cost: 30 }
+    let fail!: (reason: unknown) => void
+    mocks.getOverview.mockImplementation(period => period === 'all'
+      ? new Promise<MenubarPayload>((_resolve, reject) => { fail = reject }) : Promise.resolve(payload))
+    render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('tab', { name: '6M' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(screen.getByText(/taking longer than expected/)).toBeInTheDocument()
+    await act(async () => { fail({ kind: 'timeout', message: 'request timed out' }) })
+    expect(screen.getByText('request timed out')).toBeInTheDocument()
+    expect(screen.queryByText(/taking longer than expected/)).toBeNull()
+    expect(screen.queryByText('$30.00')).toBeNull()
+    mocks.getOverview.mockResolvedValue({ ...payload, current: { ...payload.current, label: 'Last 6 months', cost: 180 } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh' })) })
+    expect(screen.getByText('$180.00')).toBeInTheDocument()
+    expect(screen.queryByText(/taking longer than expected/)).toBeNull()
+    vi.useRealTimers()
+  })
+
+  it('does not promote a partially indexed generation to an exact headline', async () => {
+    const partial = overviewPayload()
+    partial.periodTotals = { week: { cost: 7, calls: 70 } }
+    partial.hydration = { complete: false, indexedFiles: 1, totalFiles: 2 }
+    mocks.getOverview.mockImplementation((period: string) => period === 'week'
+      ? new Promise<MenubarPayload>(() => {}) : Promise.resolve(partial))
+    render(<App />)
+    expect((await screen.findAllByText('$12.34')).length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    await waitFor(() => expect(mocks.getOverview).toHaveBeenCalledWith('week', 'all'))
+    expect(screen.queryByText('$7.00')).toBeNull()
+  })
+
+  it('uses all-device totals only for that exact device and account scope', async () => {
+    const payload = overviewPayload()
+    payload.availableDevices = [
+      { id: 'mac-work', name: 'Work MBP', local: true, online: true },
+      { id: 'home-mini', name: 'Home Mini', online: true },
+    ]
+    payload.periodTotals = { week: { cost: 7, calls: 70 } }
+    mocks.getOverview.mockImplementation((period, _provider, _range, _config, _background, _scope, da) =>
+      period === 'week' || da?.devices?.includes('home-mini')
+        ? new Promise<MenubarPayload>(() => {}) : Promise.resolve(payload))
+    render(<App />)
+    await waitFor(() => expect(mocks.getOverview).toHaveBeenCalledWith('30days', 'all', undefined, undefined, undefined, 'local', { devices: ['all'] }))
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    expect(await screen.findByText('$7.00')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Devices' }))
+    fireEvent.click(await screen.findByRole('option', { name: /Home Mini/ }))
+    await waitFor(() => expect(screen.queryByText('$7.00')).toBeNull())
   })
 
   it('rolls Today and Month cache identities at their local calendar boundaries', () => {
@@ -344,10 +568,11 @@ describe('App shortcuts', () => {
     expect(refreshedLabel(0, false, 3 * 24 * 60 * 60 * 1000)).toBe('refreshed 3d ago')
   })
 
-  it('releases the sections when the overview fails for a real reason', async () => {
+  it('keeps Overview secondary work gated when its data fails', async () => {
     mocks.getOverview.mockRejectedValue({ kind: 'nonzero', message: 'permission denied' })
     render(<App />)
-    await waitFor(() => expect(mocks.getActReport).toHaveBeenCalled())
+    await waitFor(() => expect(screen.getByText(/permission denied/)).toBeInTheDocument())
+    expect(mocks.getActReport).not.toHaveBeenCalled()
   })
 
   it('does not fan out secondary analysis after the bounded overview timeout', async () => {
@@ -900,6 +1125,15 @@ describe('App shortcuts', () => {
     expect(localStorage.getItem('codeburn.dailyBudget.dismissed')).toBe(dateKey(new Date()))
   })
 
+  it('counts cache reads and writes in the daily token budget', async () => {
+    const payload = overviewPayload()
+    Object.assign(payload.history.daily[0]!, { inputTokens: 10_000, outputTokens: 10_000, cacheReadTokens: 60_000, cacheWriteTokens: 20_000 })
+    mocks.getOverview.mockResolvedValue(payload)
+    localStorage.setItem('codeburn.dailyBudget', JSON.stringify({ kind: 'tokens', value: 90_000 }))
+    render(<App />)
+    expect(await screen.findByText('Daily budget exceeded: 100K of 90K')).toBeInTheDocument()
+  })
+
   it('evaluates a token budget only on the all-providers view', async () => {
     const payload = overviewPayload()
     payload.history.daily[0]!.inputTokens = 60_000
@@ -1237,10 +1471,11 @@ describe('freshness: hidden-window polling', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000 * 8) })
       // The overview headline is the LIVE tier; yield is a slow tier and must
       // not move on a live tick.
-      const beforeCadence = mocks.getOverview.mock.calls.length
+      const foregroundCount = () => mocks.getOverview.mock.calls.filter(call => call[4] !== true).length
+      const beforeCadence = foregroundCount()
       const beforeYield = mocks.getYield.mock.calls.length
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
-      const perCadence = mocks.getOverview.mock.calls.length - beforeCadence
+      const perCadence = foregroundCount() - beforeCadence
       expect(perCadence).toBeGreaterThan(0) // polling while visible
       expect(mocks.getYield.mock.calls.length).toBe(beforeYield)
 
@@ -1265,9 +1500,9 @@ describe('freshness: hidden-window polling', () => {
 
       // The resumed timer is single: one cadence adds exactly the baseline count,
       // proving the hide/show cycle did not stack a second interval.
-      const afterCatchup = mocks.getOverview.mock.calls.length
+      const afterCatchup = foregroundCount()
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
-      expect(mocks.getOverview.mock.calls.length - afterCatchup).toBe(perCadence)
+      expect(foregroundCount() - afterCatchup).toBe(perCadence)
     } finally {
       setVisibility('visible')
       vi.useRealTimers()
@@ -1647,6 +1882,82 @@ describe('refresh indicators', () => {
     expect(container.querySelector('.switch-line')).not.toBeNull()
   })
 
+  it('finishes the Overview switch indicator while its secondary report is still pending', async () => {
+    const thirty = overviewPayload()
+    thirty.current = { ...thirty.current, label: 'Last 30 days', cost: 30 }
+    const week = { ...thirty, current: { ...thirty.current, label: 'Last 7 days', cost: 7 } }
+    let settleWeek!: (payload: MenubarPayload) => void
+    let rejectYield!: (reason: unknown) => void
+    mocks.getOverview.mockImplementation(period => period === 'week'
+      ? new Promise<MenubarPayload>(resolve => { settleWeek = resolve }) : Promise.resolve(thirty))
+    mocks.getYield.mockImplementation(period => period === 'week'
+      ? new Promise((_resolve, reject) => { rejectYield = reject }) : Promise.resolve({ summary: {} }))
+    const { container, unmount } = render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    await waitFor(() => expect(container.querySelector('.switch-line.on')).not.toBeNull())
+    expect(container.querySelector('.ct')).toHaveAttribute('aria-busy', 'true')
+    await act(async () => { settleWeek(week) })
+    expect(await screen.findByText('$7.00')).toBeInTheDocument()
+    await waitFor(() => expect(mocks.getYield).toHaveBeenCalledWith('week', 'all'))
+    expect(container.querySelector('.switch-line.on')).toBeNull()
+    expect(container.querySelector('.ct')).toHaveAttribute('aria-busy', 'false')
+    expect(container.querySelector('.refresh-mark.spinning')).not.toBeNull()
+    unmount()
+    await act(async () => { rejectYield({ kind: 'nonzero', message: 'cancelled' }) })
+  })
+
+  it('keeps the switch line off during same-period revalidation but shows it for a cold switch', async () => {
+    localStorage.setItem('codeburn.refreshInterval', '30s')
+    const thirty = overviewPayload()
+    thirty.current = { ...thirty.current, cost: 30 }
+    const week = { ...thirty, current: { ...thirty.current, label: 'Last 7 days', cost: 7 } }
+    let rejectPoll!: (reason: unknown) => void
+    let settleWeek!: (value: MenubarPayload) => void
+    let thirtyCalls = 0
+    mocks.getOverview.mockImplementation((period, _provider, _range, _config, background) => {
+      if (background) return Promise.resolve(thirty)
+      if (period === 'week') return new Promise(resolve => { settleWeek = resolve })
+      if (++thirtyCalls === 1) return Promise.resolve(thirty)
+      return new Promise((_resolve, reject) => { rejectPoll = reject })
+    })
+    vi.useFakeTimers()
+    const { container, unmount } = render(<App />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByText('$30.00')).toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    expect(thirtyCalls).toBe(2)
+    expect(container.querySelector('.switch-line.on')).toBeNull()
+    expect(container.querySelector('.ct')).toHaveAttribute('aria-busy', 'false')
+    expect(container.querySelector('.refresh-mark.spinning')).not.toBeNull()
+    fireEvent.keyDown(document, { key: 'r', metaKey: true })
+    expect(thirtyCalls).toBe(2)
+    expect(container.querySelector('.switch-line.on')).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    expect(container.querySelector('.switch-line.on')).not.toBeNull()
+    expect(container.querySelector('.ct')).toHaveAttribute('aria-busy', 'true')
+    await act(async () => { settleWeek(week) })
+    expect(screen.getByText('$7.00')).toBeInTheDocument()
+    expect(container.querySelector('.switch-line.on')).toBeNull()
+    unmount()
+    await act(async () => { rejectPoll({ kind: 'nonzero', message: 'cancelled' }) })
+    vi.useRealTimers()
+  })
+
+  it('keeps the switch line off when a partial refresh preserves the complete report', async () => {
+    const payload = overviewPayload()
+    payload.current = { ...payload.current, cost: 30 }
+    const partial = { ...payload, hydration: { complete: false, indexedFiles: 1, totalFiles: 2 } }
+    mocks.getOverview.mockResolvedValueOnce(payload).mockResolvedValue(partial)
+    const { container } = render(<App />)
+    expect(await screen.findByText('$30.00')).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'r', metaKey: true })
+    expect(await screen.findByText(/Indexing history/)).toBeInTheDocument()
+    expect(screen.getByText('$30.00')).toBeInTheDocument()
+    expect(container.querySelector('.switch-line.on')).toBeNull()
+    expect(container.querySelector('.ct')).toHaveAttribute('aria-busy', 'false')
+  })
+
   it('spins the footer refresh mark only while a fetch is in flight', async () => {
     let settle: (payload: MenubarPayload) => void = () => {}
     mocks.getOverview.mockReturnValue(new Promise<MenubarPayload>(resolve => { settle = resolve }))
@@ -1659,5 +1970,424 @@ describe('refresh indicators', () => {
 
     await waitFor(() => expect(container.querySelector('.refresh-mark.spinning')).toBeNull())
     expect(container.querySelector('.refresh-mark')).not.toBeNull()
+  })
+})
+
+describe('multi-device and account pickers', () => {
+  beforeEach(() => {
+    installDefaultMocks()
+    localStorage.clear()
+    localStorage.setItem('codeburn.defaultPeriod', '30days')
+    setPlatform('darwin')
+    __resetPolledMemo()
+  })
+
+  afterEach(() => {
+    clearPlatform()
+  })
+
+  it('shows the inherited Plans scope and switches from an empty device to all and local quota', async () => {
+    const payload = overviewPayload()
+    payload.availableDevices = [
+      { id: 'mac-work', name: 'Work MBP', local: true, online: true },
+      { id: 'home-mini', name: 'Home Mini', online: true },
+      { id: 'remote-work', name: 'Remote Work', online: true },
+    ]
+    mocks.getOverview.mockResolvedValue(payload)
+    mocks.getQuota.mockResolvedValue([
+      { provider: 'codex', connection: 'connected', primary: null, details: [], planLabel: null, footerLines: [], accountId: 'local-account', accountLabel: 'Local quota', deviceId: 'local' },
+      { provider: 'codex', connection: 'connected', primary: null, details: [], planLabel: null, footerLines: [], accountId: 'remote-account', accountLabel: 'Remote quota', deviceId: 'remote-work' },
+    ])
+
+    render(<App />)
+    expect(await screen.findByText('Most expensive sessions')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Devices' }))
+    fireEvent.click(await screen.findByRole('option', { name: /Home Mini/ }))
+    fireEvent.keyDown(document, { key: '8', metaKey: true })
+    expect(await screen.findByText('No live quota is available for the selected devices and accounts.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Devices' })).toHaveTextContent('Home Mini')
+    expect(screen.queryByText('Local quota')).not.toBeInTheDocument()
+    expect(screen.queryByText('Remote quota')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Devices' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'All devices' }))
+    expect(await screen.findByText('Local quota')).toBeInTheDocument()
+    expect(screen.getByText('Remote quota')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Devices' }))
+    fireEvent.click(await screen.findByRole('option', { name: /Work MBP/ }))
+    expect(screen.getByText('Local quota')).toBeInTheDocument()
+    expect(screen.queryByText('Remote quota')).not.toBeInTheDocument()
+  })
+
+  it('renders DevicePicker and AccountPicker from payload metadata and forwards orthogonal scope', async () => {
+    const payload = overviewPayload()
+    payload.availableDevices = [
+      { id: 'mac-work', name: 'Work MBP', local: true, online: true },
+      { id: 'home-mini', name: 'Home Mini', online: true, lastSyncAt: '2026-09-10T10:00:00.000Z' },
+    ]
+    payload.availableAccounts = [
+      { id: 'claude-work', provider: 'claude', label: 'Work Claude' },
+      { id: 'codex-home', provider: 'codex', label: 'Home Codex' },
+    ]
+    mocks.getOverview.mockResolvedValue(payload)
+
+    render(<App />)
+    expect(await screen.findByText('Most expensive sessions')).toBeInTheDocument()
+
+    // Select a device
+    fireEvent.click(screen.getByRole('button', { name: 'Devices' }))
+    fireEvent.click(await screen.findByRole('option', { name: /Home Mini/ }))
+    await waitFor(() => {
+      expect(mocks.getOverview).toHaveBeenCalledWith(
+        '30days', 'all', undefined, undefined, undefined, 'local', { devices: ['home-mini'] },
+      )
+    })
+    expect(localStorage.getItem('codeburn.selectedDevices')).toBe(JSON.stringify(['home-mini']))
+
+    // Select an account orthogonally
+    fireEvent.click(screen.getByRole('button', { name: 'Accounts' }))
+    fireEvent.click(await screen.findByRole('option', { name: /Work Claude/ }))
+    await waitFor(() => {
+      expect(mocks.getOverview).toHaveBeenCalledWith(
+        '30days', 'all', undefined, undefined, undefined, 'local',
+        { devices: ['home-mini'], accounts: ['claude-work'] },
+      )
+    })
+
+    // Provider filter remains orthogonal to device/account selection
+    fireEvent.click(screen.getByRole('button', { name: 'Providers' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Claude' }))
+    await waitFor(() => {
+      expect(mocks.getOverview).toHaveBeenCalledWith(
+        '30days', 'claude', undefined, undefined, undefined, 'local',
+        { devices: ['home-mini'], accounts: ['claude-work'] },
+      )
+    })
+  })
+})
+
+describe('desktop mirror discovery', () => {
+  beforeEach(() => { installDefaultMocks(); localStorage.clear(); localStorage.setItem('codeburn.defaultPeriod', '30days') })
+  afterEach(() => {
+    const bridge = mocks as unknown as { onDataChanged?: unknown; hubStatus?: unknown; getSessionsWithStatus?: unknown }
+    delete bridge.onDataChanged; delete bridge.hubStatus; delete bridge.getSessionsWithStatus
+    localStorage.clear()
+  })
+
+  it('presents one choice per active billing account and scopes the choices when the period changes in Sessions', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void; hubStatus: () => Promise<unknown> }
+    bridge.onDataChanged = () => () => {}
+    bridge.hubStatus = vi.fn().mockResolvedValue({ mirroredDevices: [{ id: 'remote', name: 'Remote', accounts: [{ id: 'inactive', label: 'Unrelated', provider: 'other' }] }] })
+    const initial = overviewPayload()
+    initial.current.accountUsage = []
+    initial.availableAccounts = [{ id: 'billing', provider: 'minimax', label: 'MiniMax', tools: ['opencode', 'pi'] }]
+    const shorter = { ...initial, availableAccounts: [{ id: 'second', provider: 'codex', label: 'Main GPT', tools: ['codex'] }] }
+    mocks.getOverview.mockImplementation(async period => period === 'week' ? shorter : initial)
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Accounts' }))
+    expect(await screen.findByRole('option', { name: /MiniMax/ })).toHaveTextContent('2 tools')
+    fireEvent.click(screen.getByRole('option', { name: /All accounts/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+    fireEvent.click(await screen.findByRole('tab', { name: '7D' }))
+    await waitFor(() => expect(mocks.getOverview.mock.calls.some(args => args[0] === 'week')).toBe(true), { timeout: 2000 })
+    fireEvent.click(screen.getByRole('button', { name: 'Accounts' }))
+    expect(await screen.findByRole('option', { name: /Main GPT/ })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /Unrelated|MiniMax/ })).toBeNull()
+  })
+
+  it('paints the selected trend and only starts secondary scans for the settled period', async () => {
+    const bridge = mocks as unknown as { onDataChanged: () => () => void }
+    bridge.onDataChanged = () => () => {}
+    const payload = overviewPayload()
+    payload.periodTotals = { '30days': { cost: 20, calls: 10 } }
+    let finish!: (value: MenubarPayload) => void
+    mocks.getOverview.mockImplementation(period => period === 'week' ? new Promise(resolve => { finish = resolve }) : Promise.resolve(payload))
+    render(<App />)
+    await waitFor(() => expect(document.querySelector('.ov-hero-figures')).not.toBeNull())
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    await screen.findByText(/Daily snapshot at/)
+    expect(document.querySelector('.ov-chart-widget .col')).not.toBeNull()
+    expect(mocks.getYield).not.toHaveBeenCalled()
+    await act(async () => finish(payload))
+    await waitFor(() => expect(mocks.getYield).toHaveBeenCalledTimes(1))
+    expect(mocks.getYield.mock.calls[0]![0]).toBe('week')
+  })
+
+  it('requests the all-device overview directly when the desktop knows about the hub', async () => {
+    const bridge = mocks as typeof mocks & { hasConfiguredHubs?: boolean }
+    bridge.hasConfiguredHubs = true
+    try {
+      const payload = overviewPayload()
+      payload.availableDevices = [{ id: 'local', name: 'Local', local: true }, { id: 'peer', name: 'Peer' }]
+      mocks.getOverview.mockResolvedValue(payload)
+      render(<App />)
+      await screen.findByRole('button', { name: 'Devices' })
+      expect(mocks.getOverview.mock.calls.map(args => args[6])).toEqual([{ devices: ['all'] }])
+    } finally { delete bridge.hasConfiguredHubs }
+  })
+
+  it('discovers mirrors when starting directly in Sessions', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void; hubStatus: () => Promise<unknown> }
+    bridge.onDataChanged = () => () => {}
+    bridge.hubStatus = vi.fn().mockResolvedValue({ mirroredDevices: [{ id: 'remote', name: 'Remote' }] })
+    const initial = overviewPayload()
+    initial.availableDevices = [{ id: 'local', name: 'Local', local: true }]
+    mocks.getOverview.mockResolvedValue(initial)
+    localStorage.setItem('codeburn.navState.v1', JSON.stringify({ section: 'sessions', period: '30days', provider: 'all', range: null, filters: EMPTY_FILTERS, sessionId: null, sort: 'cost', visibleCount: INITIAL_VISIBLE }))
+    render(<App />)
+    await waitFor(() => expect(bridge.hubStatus).toHaveBeenCalled())
+    await waitFor(() => expect(mocks.getSessions.mock.calls.some(args => args.some((arg: unknown) => typeof arg === 'object' && arg !== null && JSON.stringify(arg).includes('"devices":["all"]')))).toBe(true))
+  })
+
+  it('loads the account catalog after cold Sessions without delaying its first report', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void; getSessionsWithStatus?: ReturnType<typeof vi.fn> }
+    bridge.onDataChanged = () => () => {}
+    let finish!: (value: unknown) => void
+    bridge.getSessionsWithStatus = vi.fn().mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const payload = overviewPayload()
+    payload.availableAccounts = [{ id: 'ag', provider: 'antigravity', label: 'Antigravity' }]
+    mocks.getOverview.mockResolvedValue(payload)
+    localStorage.setItem('codeburn.defaultPeriod', 'today')
+    localStorage.setItem('codeburn.navState.v1', JSON.stringify({ section: 'sessions', period: 'today', provider: 'all', range: null, filters: EMPTY_FILTERS, sessionId: null, sort: 'cost', visibleCount: INITIAL_VISIBLE }))
+    render(<App />)
+    await waitFor(() => expect(bridge.getSessionsWithStatus).toHaveBeenCalled())
+    expect(mocks.getOverview).not.toHaveBeenCalled()
+    await act(async () => finish({ rows: [], reportComplete: true }))
+    expect(await screen.findByRole('button', { name: 'Antigravity' })).toBeInTheDocument()
+    expect(mocks.getOverview).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries missing or failed cold catalogs and retries again on user refresh', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void; getSessionsWithStatus?: ReturnType<typeof vi.fn> }
+    bridge.onDataChanged = () => () => {}
+    bridge.getSessionsWithStatus = vi.fn().mockResolvedValue({ rows: [], reportComplete: true })
+    const empty = overviewPayload()
+    const complete = overviewPayload()
+    complete.availableAccounts = [{ id: 'ag', provider: 'antigravity', label: 'Antigravity' }]
+    let backgroundCalls = 0
+    mocks.getOverview.mockImplementation(async (_period, _provider, _range, _config, background) => {
+      if (!background) return empty
+      backgroundCalls++
+      if (backgroundCalls === 1) throw new Error('unavailable')
+      return backgroundCalls <= 3 ? empty : complete
+    })
+    localStorage.setItem('codeburn.defaultPeriod', 'today')
+    localStorage.setItem('codeburn.navState.v1', JSON.stringify({ section: 'sessions', period: 'today', provider: 'all', range: null, filters: EMPTY_FILTERS, sessionId: null, sort: 'cost', visibleCount: INITIAL_VISIBLE }))
+    render(<App />)
+    await waitFor(() => expect(backgroundCalls).toBe(3), { timeout: 4000 })
+    expect(screen.queryByRole('button', { name: 'Antigravity' })).not.toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'r', ctrlKey: true })
+    expect(await screen.findByRole('button', { name: 'Antigravity' })).toBeInTheDocument()
+    expect(backgroundCalls).toBe(4)
+  }, 6000)
+
+  it('keeps a selected device through a period change on cold Sessions', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void; getSessionsWithStatus?: ReturnType<typeof vi.fn> }
+    bridge.onDataChanged = () => () => {}
+    bridge.getSessionsWithStatus = vi.fn().mockResolvedValue({ rows: [], reportComplete: true })
+    localStorage.setItem('codeburn.defaultPeriod', 'today')
+    localStorage.setItem('codeburn.selectedDevices', JSON.stringify(['local-device']))
+    localStorage.setItem('codeburn.navState.v1', JSON.stringify({ section: 'sessions', period: 'today', provider: 'all', range: null, filters: EMPTY_FILTERS, sessionId: null, sort: 'cost', visibleCount: INITIAL_VISIBLE, devices: ['local-device'] }))
+    render(<App />)
+    await waitFor(() => expect(bridge.getSessionsWithStatus).toHaveBeenCalled())
+    expect(bridge.getSessionsWithStatus.mock.calls[0]![4]).toEqual({ devices: ['local-device'] })
+    fireEvent.click(screen.getByRole('tab', { name: '7D' }))
+    await waitFor(() => expect(bridge.getSessionsWithStatus!.mock.calls.some(args => args[0] === 'week' && JSON.stringify(args[4]) === JSON.stringify({ devices: ['local-device'] }))).toBe(true))
+  })
+
+  it('prioritizes all-device today Sessions when a cold overview has not resolved', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void; getSessionsWithStatus?: ReturnType<typeof vi.fn> }
+    bridge.onDataChanged = () => () => {}
+    bridge.getSessionsWithStatus = vi.fn().mockResolvedValue({ rows: [], reportComplete: true })
+    localStorage.setItem('codeburn.defaultPeriod', 'today')
+    mocks.getOverview.mockReturnValue(new Promise(() => {}))
+    render(<App />)
+    await waitFor(() => expect(mocks.getOverview).toHaveBeenCalled())
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+    await waitFor(() => expect(bridge.getSessionsWithStatus).toHaveBeenCalled())
+    expect(bridge.getSessionsWithStatus.mock.calls[0]![4]).toEqual({ devices: ['all'] })
+    await screen.findByText('No sessions in this range yet.')
+    expect(bridge.getSessionsWithStatus.mock.calls.every(args => JSON.stringify(args[4]) === JSON.stringify({ devices: ['all'] }))).toBe(true)
+    delete bridge.getSessionsWithStatus
+  })
+
+  it('never leaves an old period visible during multiple slow desktop switches', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    localStorage.setItem('codeburn.defaultPeriod', 'week')
+    const week = overviewPayload()
+    week.current = { ...week.current, label: 'Last 7 days', cost: 7 }
+    week.history.daily = []
+    mocks.getOverview.mockImplementation(period => period === 'week' ? Promise.resolve(week) : new Promise(() => {}))
+    render(<App />)
+    await screen.findAllByText('$7.00')
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('tab', { name: '30D' }))
+    expect(screen.queryByText('$7.00')).toBeNull()
+    expect(screen.queryByText(/Showing Last 7 days/)).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(screen.getByText('This request is taking longer than expected and is still running.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: 'Month' }))
+    expect(screen.queryByText('$7.00')).toBeNull()
+    expect(screen.queryByText(/Showing Last 7 days/)).toBeNull()
+    vi.useRealTimers()
+  })
+
+  it('does not let a newly received old today snapshot replace a newer verified session cache', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2026, 5, 20, 12, 0, 0))
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    localStorage.setItem('codeburn.defaultPeriod', 'today')
+    const overview = overviewPayload()
+    const row = { sessionId: 'synthetic', project: 'demo', provider: 'codex', models: ['model'], cost: 2, savingsUSD: 0, calls: 1, turns: 1, inputTokens: 3, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0, startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), durationMs: 0 }
+    overview.desktopSessions = [{ ...row, title: 'Old snapshot' }]
+    overview.desktopSessionsAsOf = new Date(Date.now() - 60_000).toISOString()
+    primePolledMemo(reportMemoKey('sessions', 'today', 'all'), [{ ...row, title: 'Verified session' }])
+    mocks.getOverview.mockResolvedValue(overview)
+    mocks.getSessions.mockReturnValue(new Promise(() => {}))
+    render(<App />)
+    await screen.findAllByText('$12.34')
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+    expect(await screen.findByText('Verified session')).toBeInTheDocument()
+    expect(screen.queryByText('Old snapshot')).toBeNull()
+    expect(screen.queryByText(/Overview snapshot at/)).toBeNull()
+    vi.useRealTimers()
+  })
+
+  it('does not carry a local today preview into a newly discovered all-device scope', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    localStorage.setItem('codeburn.defaultPeriod', 'week')
+    const local = overviewPayload()
+    const now = new Date().toISOString()
+    local.availableDevices = [{ id: 'local', name: 'Local', local: true }, { id: 'remote', name: 'Remote' }]
+    local.desktopTodaySessions = [{ sessionId: 'local-only', project: 'local-only', provider: 'codex', models: ['model'], cost: 2, savingsUSD: 0, calls: 1, turns: 1, inputTokens: 3, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0, startedAt: now, endedAt: now, durationMs: 0 }]
+    local.desktopTodaySessionsAsOf = now
+    mocks.getOverview.mockImplementation((_period, _provider, _range, _config, _background, _scope, da) => da?.devices?.includes('all') ? new Promise(() => {}) : Promise.resolve(local))
+    mocks.getSessions.mockReturnValue(new Promise(() => {}))
+    render(<App />)
+    await waitFor(() => expect(mocks.getOverview.mock.calls.some(args => args[6]?.devices?.includes('all'))).toBe(true))
+    fireEvent.click(screen.getByRole('tab', { name: 'Today' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+    expect(screen.queryByText('local/only')).toBeNull()
+    expect(screen.queryByText(/Overview snapshot at/)).toBeNull()
+  })
+
+  it('uses explicitly dated today sessions from a complete same-scope overview', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    localStorage.setItem('codeburn.defaultPeriod', 'week')
+    const week = overviewPayload()
+    week.current = { ...week.current, label: 'Last 7 days', cost: 7 }
+    const now = new Date().toISOString()
+    week.desktopTodaySessions = [{ sessionId: 'synthetic', project: 'demo', provider: 'codex', models: ['model'], cost: 2, savingsUSD: 0, calls: 1, turns: 1, inputTokens: 3, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0, startedAt: now, endedAt: now, durationMs: 0 }]
+    week.desktopTodaySessionsAsOf = now
+    mocks.getOverview.mockImplementation(period => period === 'week' ? Promise.resolve(week) : new Promise(() => {}))
+    mocks.getSessions.mockReturnValue(new Promise(() => {}))
+    render(<App />)
+    await screen.findAllByText('$7.00')
+    fireEvent.click(screen.getByRole('tab', { name: 'Today' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+    expect(await screen.findByText(/Overview snapshot at .*report not yet verified/)).toBeInTheDocument()
+    expect(screen.getByText('demo').closest('button')).toBeDisabled()
+  })
+
+  it('uses complete same-scope overview previews while the three reports load independently', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    const overview = overviewPayload()
+    overview.desktopModels = [{ provider: 'codex', providerDisplayName: 'Codex', model: 'synthetic-model', modelDisplayName: 'Synthetic model', rawModels: ['synthetic-model'], category: null, inputTokens: 1, outputTokens: 2, cacheWriteTokens: 0, cacheReadTokens: 0, totalTokens: 3, costUSD: 2, savingsUSD: 0, savingsBaselineModel: '', calls: 1, credits: null }]
+    overview.desktopSessions = []
+    overview.desktopSpendFlow = { period: { label: '30 days', start: '', end: '' }, models: [], projects: [], links: [] }
+    mocks.getOverview.mockResolvedValue(overview)
+    mocks.getModels.mockReturnValue(new Promise(() => {}))
+    mocks.getSessions.mockReturnValue(new Promise(() => {}))
+    mocks.getSpendFlow.mockReturnValue(new Promise(() => {}))
+    render(<App />)
+    await screen.findAllByText('$12.34')
+    fireEvent.click(screen.getByRole('button', { name: 'Models' }))
+    expect(await screen.findByText('Synthetic model')).toBeInTheDocument()
+    expect(screen.getByText('Overview snapshot · model report not yet available')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+    expect(await screen.findByText('Overview snapshot · report not yet verified')).toBeInTheDocument()
+    expect(screen.getByText('No sessions in this range yet.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Spend' }))
+    expect(await screen.findByText('Overview snapshot · report not yet verified')).toBeInTheDocument()
+  })
+
+  it('avoids cold Sessions and Spend requests during rapid navigation to Models', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    render(<App />)
+    await screen.findAllByText('$12.34')
+    mocks.getSessions.mockClear(); mocks.getSpendFlow.mockClear(); mocks.getBranchSpend.mockClear(); mocks.getTimeline.mockClear(); mocks.getModels.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 210)) })
+    fireEvent.click(screen.getByRole('button', { name: 'Spend' }))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 210)) })
+    fireEvent.click(screen.getByRole('button', { name: 'Models' }))
+    await waitFor(() => expect(mocks.getModels).toHaveBeenCalled())
+    expect(mocks.getSessions).not.toHaveBeenCalled()
+    expect(mocks.getSpendFlow).not.toHaveBeenCalled()
+    expect(mocks.getBranchSpend).not.toHaveBeenCalled()
+    expect(mocks.getTimeline).not.toHaveBeenCalled()
+  })
+
+  it('does not start cached Spend work during a brief visit from Sessions', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    render(<App />)
+    await screen.findAllByText('$12.34')
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions' }))
+    await waitFor(() => expect(mocks.getSessions).toHaveBeenCalled())
+    mocks.getOverview.mockClear(); mocks.getSpendFlow.mockClear(); mocks.getBranchSpend.mockClear(); mocks.getTimeline.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: 'Spend' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Models' }))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+    expect(mocks.getOverview).not.toHaveBeenCalled()
+    expect(mocks.getSpendFlow).not.toHaveBeenCalled()
+    expect(mocks.getBranchSpend).not.toHaveBeenCalled()
+    expect(mocks.getTimeline).not.toHaveBeenCalled()
+    expect(mocks.getModels).toHaveBeenCalled()
+  })
+
+  it('marks the lifetime pull request probe for desktop scheduling', async () => {
+    const bridge = mocks as unknown as { onDataChanged: (cb: () => void) => () => void }
+    bridge.onDataChanged = () => () => {}
+    render(<App />)
+    await screen.findAllByText('$12.34')
+    fireEvent.click(screen.getByRole('button', { name: 'Pull requests' }))
+    await waitFor(() => expect(mocks.getOverview.mock.calls.some(args => args[0] === 'lifetime' && (args as unknown[])[7] === 'pr-probe')).toBe(true))
+  })
+
+  it.each(['sessions', 'models'] as const)('discovers the first mirror while %s is visible and reloads its all-device report', async section => {
+    const listeners = new Set<(event: { source: 'local' | 'mirror' }) => void>()
+    const bridge = mocks as unknown as {
+      onDataChanged: (cb: (event: { source: 'local' | 'mirror' }) => void) => () => void
+      hubStatus: () => Promise<{ mirroredDevices: Array<{ id: string; name: string; accounts?: Array<{ id: string; provider: string; label: string }> }> }>
+    }
+    bridge.onDataChanged = cb => { listeners.add(cb); return () => { listeners.delete(cb) } }
+    let mirrors: Array<{ id: string; name: string; accounts?: Array<{ id: string; provider: string; label: string }> }> = []
+    bridge.hubStatus = vi.fn(async () => ({ mirroredDevices: mirrors }))
+    const initial = overviewPayload()
+    initial.availableDevices = [{ id: 'local', name: 'Local', local: true }]
+    initial.availableAccounts = [{ id: 'local-account', provider: 'codex', label: 'Local account' }]
+    mocks.getOverview.mockResolvedValue(initial)
+    render(<App />)
+    await screen.findAllByText('$12.34')
+    fireEvent.click(screen.getByRole('button', { name: section === 'sessions' ? 'Sessions' : 'Models' }))
+    await waitFor(() => expect(bridge.hubStatus).toHaveBeenCalled())
+    mirrors = [{ id: 'remote', name: 'Remote', accounts: [{ id: 'remote-account', provider: 'codex', label: 'Remote account' }] }]
+    act(() => { for (const cb of listeners) cb({ source: 'mirror' }) })
+    expect(await screen.findByRole('button', { name: 'Devices' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Devices' }))
+    expect(await screen.findByRole('option', { name: /Remote/ })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Accounts' }))
+    expect(await screen.findByRole('option', { name: 'Remote account' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Local account' })).toBeInTheDocument()
+    const report = section === 'sessions' ? mocks.getSessions : mocks.getModels
+    await waitFor(() => expect(report.mock.calls.some(args => args.some((arg: unknown) => typeof arg === 'object' && arg !== null && JSON.stringify(arg).includes('"devices":["all"]')))).toBe(true))
   })
 })

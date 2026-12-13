@@ -20,17 +20,26 @@ struct MenubarPayloadCombinedTests {
         #expect(payload.combined?.combined.reachableCount == 1)
     }
 
-    @Test("combined hero token total excludes cache tokens")
-    func combinedHeroTokenTotalExcludesCacheTokens() throws {
+    @Test("combined hero token total includes cache tokens")
+    func combinedHeroTokenTotalIncludesCacheTokens() throws {
         let payload = try JSONDecoder().decode(MenubarPayload.self, from: combinedPayloadJSON())
         let totals = HeroTotals(payload: payload, activeScope: .combined)
 
         #expect(payload.combined?.combined.totalTokens == 2000)
         #expect(totals.inputTokens == 1000)
         #expect(totals.outputTokens == 500)
-        #expect(totals.totalTokens == 1500)
+        #expect(totals.totalTokens == 2000)
         #expect(totals.sessions == 3)
         #expect(SessionCountLabel.combinedText == "Session count unavailable")
+    }
+
+    @Test("local hero includes both cache fields")
+    func localHeroIncludesCache() throws {
+        let payload = try JSONDecoder().decode(MenubarPayload.self, from: combinedPayloadJSON())
+        let totals = HeroTotals(payload: payload, activeScope: .local)
+        #expect(totals.inputTokens == 100)
+        #expect(totals.outputTokens == 50)
+        #expect(totals.totalTokens == 200)
     }
 
     @Test("combined block is nil when absent")
@@ -61,6 +70,51 @@ struct MenubarPayloadCombinedTests {
 
         #expect(payload.combined == nil)
     }
+
+    @Test("decodes availableDevices, availableAccounts, activeFilter and session device/account")
+    func decodesDeviceAccountMetadata() throws {
+        let json = Data("""
+        {
+          "generated": "2026-06-24T00:00:00Z",
+          "current": {
+            "label": "Today",
+            "cost": 3.5,
+            "calls": 5,
+            "sessions": 2,
+            "inputTokens": 400,
+            "outputTokens": 200,
+            "topSessions": [
+              {
+                "project": "codeburn",
+                "cost": 2.0,
+                "calls": 3,
+                "date": "2026-06-24",
+                "device": { "id": "dev-mbp", "name": "MacBook Pro" },
+                "account": { "id": "acc-1", "provider": "codex", "label": "Work", "plan": "Pro" }
+              }
+            ]
+          },
+          "optimize": { "findingCount": 0, "savingsUSD": 0, "topFindings": [] },
+          "history": { "daily": [] },
+          "availableDevices": [
+            { "id": "dev-mbp", "name": "MacBook Pro" },
+            { "id": "dev-home", "name": "Home Mini" }
+          ],
+          "availableAccounts": [
+            { "id": "acc-1", "provider": "codex", "label": "Work", "plan": "Pro" }
+          ],
+          "activeFilter": { "devices": ["dev-mbp"], "accounts": ["acc-1"] }
+        }
+        """.utf8)
+
+        let payload = try JSONDecoder().decode(MenubarPayload.self, from: json)
+
+        #expect(payload.availableDevices?.count == 2)
+        #expect(payload.availableAccounts?.first?.label == "Work")
+        #expect(payload.activeFilter?.devices == ["dev-mbp"])
+        #expect(payload.current.topSessions.first?.device?.name == "MacBook Pro")
+        #expect(payload.current.topSessions.first?.account?.label == "Work")
+    }
 }
 
 private func combinedPayloadJSON() -> Data {
@@ -73,7 +127,9 @@ private func combinedPayloadJSON() -> Data {
         "calls": 2,
         "sessions": 1,
         "inputTokens": 100,
-        "outputTokens": 50
+        "outputTokens": 50,
+        "cacheReadTokens": 30,
+        "cacheWriteTokens": 20
       },
       "optimize": {
         "findingCount": 0,

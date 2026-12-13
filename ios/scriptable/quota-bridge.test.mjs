@@ -99,6 +99,56 @@ test('private endpoint projects only quota fields and fails closed without a usa
     await chmod(file, 0o600)
     await writeFile(file, JSON.stringify({ version: 1, quota: null }))
     assert.equal((await fetch(url, { headers })).status, 503)
+
+    const v2 = {
+      version: 2,
+      updatedAt,
+      devices: [
+        { id: 'dev-a', name: 'MacBook Pro', online: true, lastSyncAt: updatedAt },
+        { id: 'dev-b', name: 'Home Mini', online: true, lastSyncAt: updatedAt },
+      ],
+      accounts: [
+        { id: 'acc-1', provider: 'codex', label: 'Work' },
+        { id: 'acc-2', provider: 'codex', label: 'Personal' },
+      ],
+      usage: {
+        updatedAt,
+        day: '2026-11-20',
+        agents: [
+          { id: 'codex', tokens: 1500, input: 1200, cached: 600 },
+          { id: 'zcode', tokens: 0, input: 0, cached: 0 },
+          { id: 'antigravity', tokens: 0, input: 0, cached: 0 },
+        ],
+        days: Array.from({ length: 7 }, (_, i) => ({ day: `2026-11-${14 + i}`, tokens: i === 6 ? 1500 : 0 })),
+        records: [
+          { day: '2026-11-20', deviceId: 'dev-a', accountId: 'acc-1', agent: 'codex', tokens: 1000, input: 800, cached: 400 },
+          { day: '2026-11-20', deviceId: 'dev-b', accountId: 'acc-2', agent: 'codex', tokens: 500, input: 400, cached: 200 },
+        ],
+      },
+      quota: {
+        updatedAt,
+        agents: [
+          { id: 'codex', windows: [{ label: 'Weekly', percent: 0.3, resetsAt: null }] },
+          { id: 'zcode', windows: [{ label: 'Weekly', percent: 0.1, resetsAt: null }] },
+        ],
+        entries: [
+          { agent: 'codex', accountId: 'acc-1', accountLabel: 'Work', deviceId: 'dev-a', deviceIds: ['dev-b', 'dev-a', 'dev-b'], updatedAt, windows: [{ label: 'Weekly', percent: 0.3, resetsAt: null }] },
+          { agent: 'codex', accountId: 'acc-2', accountLabel: 'Personal', deviceId: 'dev-b', updatedAt, windows: [{ label: 'Weekly', percent: 0.8, resetsAt: null }] },
+        ],
+      },
+    }
+    await save(v2)
+    const filteredRes = await fetch(`${snapshotUrl}?device=dev-b&account=Personal`, { headers })
+    assert.equal(filteredRes.status, 200)
+    const filtered = await filteredRes.json()
+    assert.equal(filtered.version, 2)
+    assert.equal(filtered.usage.agents.find(a => a.id === 'codex').tokens, 500)
+    assert.equal(filtered.quota.entries.length, 1)
+    assert.equal(filtered.quota.entries[0].accountId, 'acc-2')
+    const sharedRes = await fetch(`${snapshotUrl}?device=Home%20Mini&account=Work`, { headers })
+    const shared = await sharedRes.json()
+    assert.deepEqual(shared.quota.entries[0].deviceIds, ['dev-a', 'dev-b'])
+    assert.equal(shared.quota.agents.find(a => a.id === 'codex').windows[0].percent, 0.3)
   } finally {
     if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
     await rm(dir, { recursive: true, force: true })

@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { setActiveCurrency } from '../lib/format'
 import { __resetPolledMemo } from '../hooks/usePolled'
 import type { JsonPlanSummary, QuotaProvider, StatusJson } from '../lib/types'
-import { Plans } from './Plans'
+import { Plans, stabilizeQuota } from './Plans'
 
 const { getPlans, getQuota } = vi.hoisted(() => ({
   getPlans: vi.fn<(period: string) => Promise<StatusJson>>(),
@@ -99,6 +99,24 @@ function quotaProviders(): QuotaProvider[] {
 }
 
 describe('Plans', () => {
+  it('replaces an older accountless device row when a fresh identified row covers that device', () => {
+    const base: QuotaProvider = { provider: 'codex', connection: 'connected', primary: { label: '5-hour', percent: 0.2, resetsAt: null }, details: [], planLabel: 'Pro Lite', footerLines: [] }
+    const known = new Map()
+    stabilizeQuota([{ ...base, deviceId: 'work-id' }, { ...base, accountId: 'codex-a', accountLabel: 'Personal', deviceId: 'home' }], known, 0, ['work-id'])
+    const result = stabilizeQuota([{ ...base, accountId: 'codex-a', deviceIds: ['home', 'local'] }, { ...base, accountId: 'codex-b', deviceId: 'other' }], known, 1, ['work-id'])
+    expect(result).toHaveLength(2)
+    expect(result.find(row => row.accountId === 'codex-a')?.accountLabel).toBe('Personal')
+    expect(result.find(row => row.accountId === 'codex-b')).toBeDefined()
+    expect(stabilizeQuota([], known, 2, ['work-id']).map(row => row.accountId).sort()).toEqual(['codex-a', 'codex-b'])
+  })
+
+  it('does not discard a currently reported unknown account or unrelated missing provider', () => {
+    const base: QuotaProvider = { provider: 'codex', connection: 'connected', primary: null, details: [], planLabel: null, footerLines: [] }
+    const known = new Map()
+    stabilizeQuota([{ ...base, deviceId: 'local' }, { ...base, provider: 'claude', deviceId: 'local' }], known, 0)
+    const rows = stabilizeQuota([{ ...base, deviceId: 'local' }, { ...base, accountId: 'codex-a', deviceIds: ['local'] }], known, 1)
+    expect(rows).toHaveLength(3)
+  })
   beforeEach(() => {
     setActiveCurrency({ code: 'USD', symbol: '$', rate: 1 })
     getPlans.mockReset()
@@ -491,5 +509,60 @@ describe('Plans', () => {
     expect(await screen.findByText("Couldn't reach the Gemini CLI.")).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'How to connect' })).toBeInTheDocument()
     nowSpy.mockRestore()
+  })
+
+  it('renders multiple deduplicated accounts per provider with account/device badges and filters by deviceAccountScope', async () => {
+    __resetPolledMemo()
+    getPlans.mockResolvedValue(statusWithPlans)
+    getQuota.mockResolvedValue([
+      {
+        provider: 'codex',
+        connection: 'connected',
+        primary: { label: 'Weekly', percent: 0.3, resetsAt: null },
+        details: [{ label: 'Weekly', percent: 0.3, resetsAt: null }],
+        planLabel: 'Pro',
+        footerLines: [],
+        accountId: 'codex:work11111111',
+        accountLabel: 'Work Codex',
+        deviceId: 'home-intel',
+        deviceIds: ['home-intel', 'local'],
+        deviceName: 'home',
+        updatedAt: '2026-12-09T10:00:00.000Z',
+      },
+      {
+        provider: 'codex',
+        connection: 'connected',
+        primary: { label: 'Weekly', percent: 0.65, resetsAt: null },
+        details: [{ label: 'Weekly', percent: 0.65, resetsAt: null }],
+        planLabel: 'Plus',
+        footerLines: [],
+        accountId: 'codex:pers22222222',
+        accountLabel: 'Personal Codex',
+        deviceId: 'mbp-m4',
+        deviceName: 'MacBook Pro',
+        updatedAt: '2026-12-09T10:05:00.000Z',
+      },
+    ])
+
+    const { rerender } = render(<Plans period="30days" />)
+    expect(await screen.findByText('Work Codex')).toBeInTheDocument()
+    expect(screen.getByText('Personal Codex')).toBeInTheDocument()
+    expect(screen.getByText('home')).toBeInTheDocument()
+    expect(screen.getByText('MacBook Pro')).toBeInTheDocument()
+
+    rerender(<Plans period="30days" deviceAccountScope={{ devices: ['all'], accounts: ['all'] }} />)
+    expect(screen.getByText('Work Codex')).toBeInTheDocument()
+    expect(screen.getByText('Personal Codex')).toBeInTheDocument()
+
+    rerender(<Plans period="30days" deviceAccountScope={{ devices: ['local'] }} />)
+    expect(screen.getByText('Work Codex')).toBeInTheDocument()
+    expect(screen.queryByText('Personal Codex')).not.toBeInTheDocument()
+
+    // Filter to a single device + account scope
+    const scope = { devices: ['home-intel'], accounts: ['codex:work11111111'] }
+    rerender(<Plans period="30days" deviceAccountScope={scope} />)
+    await waitFor(() => expect(getPlans).toHaveBeenCalledWith('30days', undefined, scope))
+    expect(screen.getByText('Work Codex')).toBeInTheDocument()
+    expect(screen.queryByText('Personal Codex')).not.toBeInTheDocument()
   })
 })

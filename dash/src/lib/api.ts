@@ -6,6 +6,8 @@ export type ModelDay = {
   calls: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
 }
 
 export type DailyEntry = {
@@ -16,6 +18,7 @@ export type DailyEntry = {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  tokenDataComplete?: boolean
   topModels: ModelDay[]
 }
 
@@ -46,6 +49,9 @@ export type Current = {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  tokenDataComplete?: boolean
+  cacheReadAvailable?: boolean
+  cacheWriteAvailable?: boolean
   cacheHitPercent: number
   codexCredits: number
   topActivities: Array<{ name: string; cost: number; turns: number; oneShotRate: number | null }>
@@ -145,6 +151,9 @@ function normalizePayload(p?: Payload): Payload | undefined {
       outputTokens: c.outputTokens ?? 0,
       cacheReadTokens: c.cacheReadTokens ?? 0,
       cacheWriteTokens: c.cacheWriteTokens ?? 0,
+      tokenDataComplete: [c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens].every(Number.isFinite),
+      cacheReadAvailable: Number.isFinite(c.cacheReadTokens),
+      cacheWriteAvailable: Number.isFinite(c.cacheWriteTokens),
       cacheHitPercent: c.cacheHitPercent ?? 0,
       codexCredits: c.codexCredits ?? 0,
       topActivities: c.topActivities ?? [],
@@ -183,12 +192,15 @@ function normalizePayload(p?: Payload): Payload | undefined {
         outputTokens: d.outputTokens ?? 0,
         cacheReadTokens: d.cacheReadTokens ?? 0,
         cacheWriteTokens: d.cacheWriteTokens ?? 0,
+        tokenDataComplete: [d.inputTokens, d.outputTokens, d.cacheReadTokens, d.cacheWriteTokens].every(Number.isFinite),
         topModels: (d.topModels ?? []).map((m) => ({
           name: m.name,
           cost: m.cost ?? 0,
           calls: m.calls ?? 0,
           inputTokens: m.inputTokens ?? 0,
           outputTokens: m.outputTokens ?? 0,
+          cacheReadTokens: m.cacheReadTokens,
+          cacheWriteTokens: m.cacheWriteTokens,
         })),
       })),
       ...(timeline ? { timeline } : {}),
