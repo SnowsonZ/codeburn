@@ -568,6 +568,13 @@ Connect API key, verifies them, and uploads a `CodeBurn-macOS` artifact
 `build.mac` carries the entitlements; the workflow passes the identity and
 hardened runtime as overrides.
 
+Running **Build macOS desktop** manually on a branch uses the ad-hoc
+identity without the release environment or Apple credentials. Download
+`CodeBurn-macOS-adhoc` for the arm64 and x64 DMGs. These personal test
+builds lack Apple notarization and may be blocked by Gatekeeper. Keep
+them out of releases and update feeds. Manual runs on tags still require
+the release credentials.
+
 ### Release builds vs. the committed config
 
 `app/package.json`'s committed `build.mac` still declares `identity: "-"`
